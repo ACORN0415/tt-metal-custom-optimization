@@ -227,7 +227,9 @@ Tensor conv2d(
     bool config_tensors_in_dram,
     std::optional<bool> force_split_reader,
     const std::optional<Tensor>& dram_out,
-    const std::optional<Tensor>& residual) {
+    const std::optional<Tensor>& residual,
+    const std::optional<Tensor>& halo_input,
+    const std::optional<tt::tt_metal::MemoryConfig>& halo_input_memory_config) {
     using OperationType = Conv2dDeviceOperation;
 
     TT_FATAL(b.layout() == Layout::TILE, "Weights should be in TILE layout.");
@@ -251,6 +253,7 @@ Tensor conv2d(
         .enable_activation_reuse = enable_activation_reuse,
         .config_tensors_in_dram = config_tensors_in_dram,
         .force_split_reader = force_split_reader,
+        .halo_input_memory_config = halo_input_memory_config,
     };
     auto tensor_args = OperationType::tensor_args_t{
         .a = a,
@@ -258,6 +261,7 @@ Tensor conv2d(
         .bias = bias,
         .dram_out = dram_out,
         .residual = residual,
+        .halo_input = halo_input,
     };
 
     auto* device = a.device();

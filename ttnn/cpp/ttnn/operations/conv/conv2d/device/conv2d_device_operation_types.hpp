@@ -218,6 +218,8 @@ struct Conv2dParams {
     bool config_tensors_in_dram = false;
     uint32_t pre_op_l1_allocation_size_bytes = 0;
     std::optional<bool> force_split_reader;
+    // With Conv2dInputs::halo_input: the height-sharded config the halo treats an interleaved halo_input as having.
+    std::optional<tt::tt_metal::MemoryConfig> halo_input_memory_config;
 
     static constexpr auto attribute_names = std::make_tuple(
         "sliding_window_config",
@@ -237,7 +239,8 @@ struct Conv2dParams {
         "full_inner_dim",
         "enable_activation_reuse",
         "config_tensors_in_dram",
-        "force_split_reader");
+        "force_split_reader",
+        "halo_input_memory_config");
 
     auto attribute_values() const {
         return std::make_tuple(
@@ -258,7 +261,8 @@ struct Conv2dParams {
             this->full_inner_dim,
             this->enable_activation_reuse,
             this->config_tensors_in_dram,
-            this->force_split_reader);
+            this->force_split_reader,
+            std::cref(this->halo_input_memory_config));
     }
 };
 
@@ -292,6 +296,10 @@ struct Conv2dInputs {
     // Set (with dram_out): an interleaved TILE tensor of the output's shape added to the activated conv output
     // before it is written (the residual of a YOLO bottleneck), replacing a separate add op.
     std::optional<Tensor> residual;
+    // Set: the conv runs the halo itself (kernels/fused_halo.hpp).  `a` is then the (unwritten) halo output and
+    // this the halo's input, a TILE tensor either height-sharded in L1 or interleaved
+    // (Conv2dParams::halo_input_memory_config).
+    std::optional<Tensor> halo_input;
 };
 
 // Both CB and tensor allocation sizes are per per tensix core and in bytes.

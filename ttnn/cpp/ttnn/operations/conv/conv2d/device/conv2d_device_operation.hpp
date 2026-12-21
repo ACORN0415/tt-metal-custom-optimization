@@ -94,6 +94,8 @@ Tensor conv2d(
     bool config_tensors_in_dram,
     std::optional<bool> force_split_reader,
     const std::optional<Tensor>& dram_out = std::nullopt,
-    const std::optional<Tensor>& residual = std::nullopt);
+    const std::optional<Tensor>& residual = std::nullopt,
+    const std::optional<Tensor>& halo_input = std::nullopt,
+    const std::optional<tt::tt_metal::MemoryConfig>& halo_input_memory_config = std::nullopt);
 
 }  // namespace ttnn::prim

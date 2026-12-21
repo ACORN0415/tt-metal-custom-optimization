@@ -293,6 +293,35 @@ void kernel_main() {
     DataflowBuffer dfb_bias(bias_cb_id);
     DataflowBuffer dfb_untilize_mode_out(untilize_mode_out_cb_id);
 
+#ifdef FUSED_HALO
+    // Fused halo (fused_halo.hpp): untilize the input shard block by block for the two gather kernels, as the
+    // halo op's compute kernel would, before the conv itself starts.
+    {
+        const uint32_t nblocks = get_arg_val<uint32_t>(FH_RT);
+        compute_kernel_hw_startup(FH_SRC_CB, FH_IN_CB0);
+        compute_kernel_lib::untilize_init<FH_BLOCK_WT, FH_SRC_CB, FH_IN_CB0>();
+        for (uint32_t b = 0; b < nblocks; ++b) {
+            if (b % 2 == 0) {
+                compute_kernel_lib::untilize<
+                    FH_BLOCK_WT,
+                    FH_SRC_CB,
+                    FH_IN_CB0,
+                    compute_kernel_lib::untilize_config::InitUninitMode::Neither,
+                    compute_kernel_lib::untilize_config::WaitMode::WaitBlock,
+                    compute_kernel_lib::untilize_config::ReconfigureRegisterDatatypeMode::NoReconfigure>(FH_BLOCK_HT);
+            } else {
+                compute_kernel_lib::untilize<
+                    FH_BLOCK_WT,
+                    FH_SRC_CB,
+                    FH_IN_CB1,
+                    compute_kernel_lib::untilize_config::InitUninitMode::Neither,
+                    compute_kernel_lib::untilize_config::WaitMode::WaitBlock,
+                    compute_kernel_lib::untilize_config::ReconfigureRegisterDatatypeMode::NoReconfigure>(FH_BLOCK_HT);
+            }
+        }
+        compute_kernel_lib::untilize_uninit<FH_BLOCK_WT, FH_SRC_CB, FH_IN_CB0>();
+    }
+#endif
     compute_kernel_hw_startup<SrcOrder::Reverse>(mm_in0_cb_id, in1_cb_id, out_cb_id);
     matmul_block_init(mm_in0_cb_id, in1_cb_id, false, out_subblock_w, out_subblock_h, in0_block_w);
 #ifdef SFPU_OP_INIT_ACTIVATION

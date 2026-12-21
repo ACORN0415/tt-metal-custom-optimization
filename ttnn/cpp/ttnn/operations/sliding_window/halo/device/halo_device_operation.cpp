@@ -113,6 +113,46 @@ HaloDeviceOperation::tensor_return_value_t HaloDeviceOperation::create_output_te
     return create_device_tensor(output_spec, tensor_args.device());
 }
 
+HaloParams make_halo_params(
+    const Tensor& input_tensor,
+    const ttnn::operations::sliding_window::SlidingWindowConfig& config,
+    const DeviceComputeKernelConfig& compute_kernel_config,
+    const std::optional<tt::tt_metal::MemoryConfig>& input_memory_config_override) {
+    using OperationType = HaloDeviceOperation;
+    const auto in_mc = input_memory_config_override.value_or(input_tensor.memory_config());
+    auto sliding_window_hash = config.get_hash();
+    if (!OperationType::sliding_window_max_out_nsticks_per_core.contains(sliding_window_hash)) {
+        auto op_trace_metadata = ttnn::operations::sliding_window::generate_op_trace_metadata(config);
+        auto shard_boundaries = ttnn::operations::sliding_window::generate_shard_boundaries(config);
+        OperationType::sliding_window_max_out_nsticks_per_core.emplace(
+            sliding_window_hash, ttnn::operations::sliding_window::generate_max_out_nsticks_per_core(shard_boundaries));
+    }
+
+    uint32_t max_out_nsticks_per_core = OperationType::sliding_window_max_out_nsticks_per_core.at(sliding_window_hash);
+    uint32_t in_nsticks_per_core = in_mc.shard_spec()->shape[0];
+    ttnn::operations::sliding_window::ParallelConfig p_config;
+    p_config.grid = in_mc.shard_spec().value().grid;
+    p_config.shard_scheme = in_mc.memory_layout();
+    p_config.shard_orientation = in_mc.shard_spec().value().orientation;
+
+    return HaloParams{
+        .config = config,
+        .parallel_config = p_config,
+        .pad_val = 0,
+        .remote_read = false,
+        .transpose_mcast = false,
+        .max_out_nsticks_per_core = max_out_nsticks_per_core,
+        .in_nsticks_per_core = in_nsticks_per_core,
+        .is_out_tiled = true,
+        .config_tensors_in_dram = false,
+        .compute_kernel_config = compute_kernel_config,
+        .input_memory_config_override = input_memory_config_override};
+}
+
+tt::tt_metal::TensorSpec halo_output_spec(const HaloParams& params, const Tensor& input_tensor) {
+    return HaloDeviceOperation::compute_output_specs(params, input_tensor);
+}
+
 Tensor halo(
     const Tensor& input_tensor,
     const ttnn::operations::sliding_window::SlidingWindowConfig& config,

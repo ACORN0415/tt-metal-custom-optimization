@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include "ttnn/operations/sliding_window/halo/device/halo_device_operation.hpp"
+#include "ttnn/operations/sliding_window/halo/device/untilize_with_halo_program_factory.hpp"
 #include <functional>
 #include <array>
 #include <cstdint>
@@ -193,7 +195,8 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor_sharded(
     const Conv2dParams& operation_attributes,
     const Conv2dInputs& tensor_args,
     Tensor& output_tensor,
-    tt::tt_metal::Buffer* conv_reader_indices_buffer) {
+    tt::tt_metal::Buffer* conv_reader_indices_buffer,
+    const ttnn::prim::FusedHaloConfigs* fused_halo) {
     using tt::tt_metal::CBDescriptor;
     using tt::tt_metal::CBFormatDescriptor;
     using tt::tt_metal::ComputeConfigDescriptor;
@@ -1537,6 +1540,93 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor_sharded(
         compute_kernel_desc.defines.emplace_back("FUSED_RESIDUAL_NTILES", std::to_string(ntiles));
     }
 
+    // Fused halo (Conv2dInputs::halo_input, kernels/fused_halo.hpp): the reader gathers the even input blocks
+    // (and reads an interleaved input), the writer the odd ones, the compute kernel untilizes first.
+    if (fused_halo != nullptr) {
+        TT_FATAL(
+            height_sharded && !is_conv_1d_depthwise_conv && !enable_activation_reuse && !populate_skipped_work_cores &&
+                input_cores == output_cores && compute_kernel_desc.runtime_args.empty(),
+            "conv2d fused halo: unsupported configuration");
+        const auto& halo_in = *tensor_args.halo_input;
+        const auto halo_params = ttnn::prim::make_halo_params(
+            halo_in,
+            sliding_window_config,
+            operation_attributes.compute_kernel_config,
+            operation_attributes.halo_input_memory_config);
+        uint32_t first_cb = 0;
+        for (const auto& cb : desc.cbs) {
+            for (const auto& f : cb.format_descriptors) {
+                first_cb = std::max<uint32_t>(first_cb, f.buffer_index + 1);
+            }
+        }
+        if (residual_buffer != nullptr) {
+            first_cb = std::max(first_cb, sum_cb_index + 1);
+        }
+        const uint32_t sem = push_semaphore(all_cores);
+        auto fh = ttnn::prim::append_fused_halo(
+            desc, halo_params, halo_in, a, *fused_halo, first_cb, get_cb_info_by_name(cb_info, Conv2dCb::ACT_SHARDED).index, sem);
+
+        auto rt_base = [](const KernelDescriptor& kd) {
+            TT_FATAL(!kd.runtime_args.empty(), "conv2d fused halo: kernel without runtime args");
+            const size_t n = kd.runtime_args.front().second.size();
+            for (const auto& [c, v] : kd.runtime_args) {
+                TT_FATAL(v.size() == n, "conv2d fused halo: runtime arg counts differ across cores");
+            }
+            return static_cast<uint32_t>(n);
+        };
+        auto append_rt = [](KernelDescriptor& kd, const CoreCoord& core, std::vector<std::variant<uint32_t, Buffer*>> vals) {
+            for (auto& [c, args] : kd.runtime_args) {
+                if (c != core) {
+                    continue;
+                }
+                for (const auto& v : vals) {
+                    if (const auto* b = std::get_if<Buffer*>(&v)) {
+                        kd.buffer_bindings.push_back({core, static_cast<uint32_t>(args.size()), *b});
+                        args.push_back((*b)->address());
+                    } else {
+                        args.push_back(std::get<uint32_t>(v));
+                    }
+                }
+                return;
+            }
+            TT_THROW("conv2d fused halo: no runtime args for core {}", core.str());
+        };
+        auto add_defines = [](KernelDescriptor& kd, const std::vector<std::pair<std::string, std::string>>& d, uint32_t rt) {
+            kd.defines.insert(kd.defines.end(), d.begin(), d.end());
+            kd.defines.emplace_back("FH_RT", std::to_string(rt));
+        };
+
+        // Reader: block offset 0.
+        add_defines(reader_desc, fh.dm_defines[0], rt_base(reader_desc));
+        if (fh.src_dram_buffer != nullptr) {
+            reader_desc.defines.emplace_back("FH_SRC_CTA", std::to_string(reader_desc.compile_time_args.size()));
+            tt::tt_metal::TensorAccessorArgs(*fh.src_dram_buffer).append_to(reader_desc.compile_time_args);
+        }
+        for (const auto& [core, pc] : fh.per_core) {
+            std::vector<std::variant<uint32_t, Buffer*>> v{pc.expected};
+            if (fh.src_dram_buffer != nullptr) {
+                v.insert(v.end(), {fh.src_dram_buffer, pc.first_page, pc.npages});
+            }
+            append_rt(reader_desc, core, std::move(v));
+        }
+        // Writers: block offset 1.
+        std::vector<KernelDescriptor*> writers{&writer_mcast_sender_desc};
+        if (create_writer_mcast_receiver) {
+            writers.push_back(&writer_mcast_receiver_desc);
+        }
+        for (auto* w : writers) {
+            add_defines(*w, fh.dm_defines[1], rt_base(*w));
+            for (const auto& [core, args] : w->runtime_args) {
+                const auto it = fh.per_core.find(core);
+                append_rt(*w, core, {it == fh.per_core.end() ? 0u : it->second.expected});
+            }
+        }
+        add_defines(compute_kernel_desc, fh.compute_defines, 0);
+        for (const auto& [core, pc] : fh.per_core) {
+            compute_kernel_desc.runtime_args.emplace_back(core, std::vector<uint32_t>{pc.nblocks});
+        }
+    }
+
     // Allocate weights resources after the operation's activation and split-reader semaphores.
     if (skip_weights_mcast) {
         // No receiver kernel exists when weights multicast is skipped.
@@ -1674,8 +1764,26 @@ tt::tt_metal::WorkloadDescriptor Conv2dShardedProgramFactory::create_workload_de
     // Single-device op: per-coord program is structurally identical for every
     // coord in `tensor_coords` (conv2d doesn't depend on cluster position).
     // Build the ProgramDescriptor once and copy into each range entry.
-    tt::tt_metal::ProgramDescriptor desc =
-        build_program_descriptor_sharded(operation_attributes, tensor_args, output_tensor, conv_reader_indices_buffer);
+    std::optional<ttnn::prim::FusedHaloConfigs> fused_halo;
+    if (tensor_args.halo_input.has_value()) {
+        fused_halo = ttnn::prim::make_fused_halo_configs(
+            ttnn::prim::make_halo_params(
+                *tensor_args.halo_input,
+                operation_attributes.sliding_window_config,
+                operation_attributes.compute_kernel_config,
+                operation_attributes.halo_input_memory_config),
+            *tensor_args.halo_input);
+        for (auto& owner : fused_halo->owners) {
+            Buffer* buf = owner->buffer();
+            workload_descriptor.buffers.push_back({owner, buf});
+        }
+    }
+    tt::tt_metal::ProgramDescriptor desc = build_program_descriptor_sharded(
+        operation_attributes,
+        tensor_args,
+        output_tensor,
+        conv_reader_indices_buffer,
+        fused_halo.has_value() ? &*fused_halo : nullptr);
 
     auto ranges = tensor_coords.ranges();
     workload_descriptor.programs.reserve(ranges.size());

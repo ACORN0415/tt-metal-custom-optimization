@@ -4,6 +4,7 @@
 
 #include <api/dataflow/dataflow_api.h>
 #include "conv_reader_common.hpp"
+#include "fused_halo.hpp"
 
 void kernel_main() {
     constexpr uint32_t dilation_h = get_compile_time_arg_val(0);
@@ -35,6 +36,10 @@ void kernel_main() {
     volatile tt_l1_ptr uint32_t* packed_reader_indices_ptr =
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dfb_reader_idx.get_write_ptr());
 
+#ifdef FUSED_HALO
+    fused_halo_gather();
+    fused_halo_wait();
+#endif
     uint32_t runtime_arg_idx = 0;
     uint32_t core_index = get_arg_val<uint32_t>(runtime_arg_idx++);
     load_config_tensor_if_in_dram<29, 30, 31, cb_reader_indices>(Noc(), dfb_reader_idx, core_index);

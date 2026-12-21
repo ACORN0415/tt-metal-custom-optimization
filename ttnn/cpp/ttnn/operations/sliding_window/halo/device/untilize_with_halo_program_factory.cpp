@@ -550,3 +550,170 @@ tt::tt_metal::WorkloadDescriptor UntilizeWithHaloProgramFactory::create_workload
 }
 
 }  // namespace ttnn::prim
+
+namespace ttnn::prim {
+
+FusedHaloConfigs make_fused_halo_configs(const HaloParams& params, const Tensor& input_tensor) {
+    using namespace ttnn::operations;
+    auto* device = input_tensor.device();
+    const MemoryConfig in_mc = params.input_memory_config_override.value_or(input_tensor.memory_config());
+    const auto& shard_spec = in_mc.shard_spec().value();
+    auto pad_metadata = sliding_window::generate_pad_metadata(params.config);
+    auto shard_boundaries = sliding_window::generate_shard_boundaries(params.config);
+    auto tensor_metadata = sliding_window::generate_tensor_metadata(pad_metadata, params.config, shard_spec.shape[0]);
+    auto kernel_config = sliding_window::generate_halo_kernel_config_tensors(
+        tensor_metadata,
+        shard_boundaries,
+        /*is_block_sharded=*/false,
+        params.transpose_mcast,
+        params.remote_read,
+        *device,
+        /*is_in_tiled=*/true,
+        UNTILIZE_BLOCK_SIZE,
+        shard_spec.grid,
+        shard_spec.orientation);
+
+    FusedHaloConfigs out;
+    const std::vector<std::vector<uint16_t>>* host[4] = {
+        &kernel_config.pad_config0, &kernel_config.pad_config1, &kernel_config.gather_config0, &kernel_config.gather_config1};
+    for (int i = 0; i < 4; ++i) {
+        auto t = sliding_window::move_config_tensor_to_device(
+            sliding_window::construct_on_host_config_tensor(*host[i], params.parallel_config, false),
+            params.parallel_config,
+            false,
+            device,
+            false);
+        auto owner = std::make_shared<Tensor>(std::move(t));
+        (i < 2 ? out.pad_config[i] : out.gather_config[i - 2]) = owner->buffer();
+        out.owners.push_back(std::move(owner));
+    }
+    out.gather_config_host[0] = kernel_config.gather_config0;
+    out.gather_config_host[1] = kernel_config.gather_config1;
+    out.number_of_blocks_per_core = sliding_window::remap_nhw_scalar_argument_across_full_grid(
+        kernel_config.number_of_blocks_per_core, params.parallel_config);
+    return out;
+}
+
+FusedHaloKernelArgs append_fused_halo(
+    ProgramDescriptor& desc,
+    const HaloParams& params,
+    const Tensor& input_tensor,
+    const Tensor& halo_output,
+    const FusedHaloConfigs& configs,
+    uint32_t first_cb,
+    uint32_t out_cb,
+    uint32_t sem_id) {
+    auto* device = input_tensor.device();
+    const bool fused_input = params.input_memory_config_override.has_value();
+    const MemoryConfig in_mc = params.input_memory_config_override.value_or(input_tensor.memory_config());
+    TT_FATAL(
+        input_tensor.layout() == Layout::TILE && in_mc.memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED &&
+            params.pad_val == 0 && !params.config_tensors_in_dram && !params.remote_read,
+        "fused halo: needs a height-sharded TILE input, zero padding and L1 config tensors");
+
+    const auto& input_shape = input_tensor.padded_shape();
+    const tt::DataFormat in_df = datatype_to_dataformat_converter(input_tensor.dtype());
+    const tt::DataFormat out_df = datatype_to_dataformat_converter(halo_output.dtype());
+    const CoreRangeSet all_cores = halo_output.shard_spec().value().grid;
+    const auto input_shard_shape = in_mc.shard_spec().value().shape;
+    const auto output_shard_shape = halo_output.shard_spec().value().shape;
+    const uint32_t ncores_nhw = params.config.num_cores_nhw;
+
+    const uint32_t input_nhw_height = input_shape[0] * input_shape[1] * input_shape[2];
+    const uint32_t ntiles_per_block = tt::div_up(input_shard_shape[1], TILE_WIDTH);
+    const uint32_t input_nblocks_per_core = tt::div_up(tt::div_up(input_nhw_height, ncores_nhw), TILE_HEIGHT);
+    const uint32_t input_npages = ntiles_per_block * input_nblocks_per_core;
+    const uint32_t stick_nbytes = output_shard_shape[1] * datum_size(out_df);
+    const uint32_t aligned_stick_nbytes = tt::round_up(stick_nbytes, tt::tt_metal::hal::get_l1_alignment());
+    const uint32_t block_h = std::min<uint32_t>(UNTILIZE_BLOCK_SIZE, input_nblocks_per_core * TILE_HEIGHT);
+    if (fused_input) {
+        TT_FATAL(input_nblocks_per_core * TILE_HEIGHT == input_shard_shape[0], "fused halo: shard height mismatch");
+    }
+
+    uint32_t cb = first_cb;
+    const uint32_t src_cb = cb++;
+    add_cb(desc, all_cores, src_cb, in_df, input_npages, tt::tile_size(in_df), fused_input ? nullptr : input_tensor.buffer());
+    const uint32_t untilize_cb[2] = {cb++, cb++};
+    const uint32_t block_ntiles = (block_h / TILE_HEIGHT) * ntiles_per_block;
+    for (uint32_t c : untilize_cb) {
+        add_cb(desc, all_cores, c, out_df, 2 * block_ntiles, tt::tile_size(out_df));
+    }
+    const tt::DataFormat cfg_df = tt::DataFormat::RawUInt16;
+    uint32_t pad_cb[2], gather_cb[2];
+    for (int k = 0; k < 2; ++k) {
+        pad_cb[k] = cb++;
+        add_cb(desc, all_cores, pad_cb[k], cfg_df, 1, configs.pad_config[k]->page_size(), configs.pad_config[k]);
+        gather_cb[k] = cb++;
+        add_cb(desc, all_cores, gather_cb[k], cfg_df, 1, configs.gather_config[k]->page_size(), configs.gather_config[k]);
+    }
+    TT_FATAL(cb <= NUM_CIRCULAR_BUFFERS, "fused halo: no free circular buffer indices");
+    constexpr uint32_t EMPTY_PADDING_CONFIG_BUFFER_SIZE = 4;
+    const bool enable_padding = configs.pad_config[0]->page_size() != EMPTY_PADDING_CONFIG_BUFFER_SIZE ||
+                                configs.pad_config[1]->page_size() != EMPTY_PADDING_CONFIG_BUFFER_SIZE;
+
+    FusedHaloKernelArgs out;
+    for (int k = 0; k < 2; ++k) {
+        out.dm_defines[k] = {
+            {"FUSED_HALO", "1"},
+            {"FH_PAD_CFG_CB", std::to_string(enable_padding ? pad_cb[k] : 0)},
+            {"FH_GATHER_CFG_CB", std::to_string(gather_cb[k])},
+            {"FH_SRC_CB", std::to_string(src_cb)},
+            {"FH_IN_CB", std::to_string(untilize_cb[k])},
+            {"FH_OUT_CB", std::to_string(out_cb)},
+            {"FH_STICK_NBYTES", std::to_string(aligned_stick_nbytes)},
+            {"FH_IN_NPAGES", std::to_string(input_npages)},
+            {"FH_BLOCK_H", std::to_string(block_h)},
+            {"FH_BLOCK_WT", std::to_string(ntiles_per_block)},
+            {"FH_BLOCK_OFFSET", std::to_string(k)},
+            {"FH_SEM", std::to_string(sem_id)}};
+    }
+    out.compute_defines = {
+        {"FUSED_HALO", "1"},
+        {"FH_SRC_CB", std::to_string(src_cb)},
+        {"FH_IN_CB0", std::to_string(untilize_cb[0])},
+        {"FH_IN_CB1", std::to_string(untilize_cb[1])},
+        {"FH_BLOCK_WT", std::to_string(ntiles_per_block)},
+        {"FH_BLOCK_HT", std::to_string(block_h / TILE_HEIGHT)}};
+
+    const bool is_rm_orientation = halo_output.shard_spec()->orientation == ShardOrientation::ROW_MAJOR;
+    const auto cores = corerange_to_cores(all_cores, std::nullopt, is_rm_orientation);
+    TT_FATAL(
+        configs.gather_config_host[0].size() == cores.size() && configs.gather_config_host[1].size() == cores.size() &&
+            configs.number_of_blocks_per_core.size() == cores.size(),
+        "fused halo: config/core count mismatch");
+    std::map<std::pair<uint32_t, uint32_t>, CoreCoord> by_noc;
+    for (const auto& c : cores) {
+        const auto v = device->worker_core_from_logical_core(c);
+        by_noc[{v.x, v.y}] = c;
+        out.per_core[c].expected = 2;  // each gather kernel's own increment
+    }
+    for (size_t i = 0; i < cores.size(); ++i) {
+        for (int k = 0; k < 2; ++k) {
+            const auto& g = configs.gather_config_host[k][i];
+            size_t idx = 0;
+            uint16_t nseg = g.empty() ? 0 : g[idx++];
+            while (nseg--) {
+                const uint16_t x = g[idx++], y = g[idx++], nt = g[idx++];
+                idx += 3 * nt;
+                const auto it = by_noc.find({x, y});
+                TT_FATAL(it != by_noc.end(), "fused halo: gather destination ({}, {}) outside the conv grid", x, y);
+                out.per_core[it->second].expected++;
+            }
+        }
+        out.per_core[cores[i]].nblocks = configs.number_of_blocks_per_core[i];
+    }
+    if (fused_input) {
+        out.src_dram_buffer = input_tensor.buffer();
+        const uint32_t total_tile_rows = input_tensor.physical_volume() / input_shape[-1] / TILE_HEIGHT;
+        for (size_t i = 0; i < cores.size(); ++i) {
+            const uint32_t start = i * input_nblocks_per_core;
+            const uint32_t nrows =
+                start >= total_tile_rows ? 0 : std::min(input_nblocks_per_core, total_tile_rows - start);
+            out.per_core[cores[i]].first_page = start * ntiles_per_block;
+            out.per_core[cores[i]].npages = nrows * ntiles_per_block;
+        }
+    }
+    return out;
+}
+
+}  // namespace ttnn::prim

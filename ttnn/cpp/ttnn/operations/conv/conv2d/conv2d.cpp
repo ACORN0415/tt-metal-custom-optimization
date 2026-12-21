@@ -30,6 +30,7 @@
 #include "ttnn/operations/data_movement/move/move.hpp"
 #include "ttnn/operations/matmul/matmul.hpp"
 #include "ttnn/operations/sliding_window/halo/halo.hpp"
+#include "ttnn/operations/sliding_window/halo/device/halo_device_operation.hpp"
 #include "ttnn/operations/sliding_window/sliding_window.hpp"
 
 namespace ttnn::operations::conv::conv2d {
@@ -55,6 +56,10 @@ namespace {
 // Residual handed from ttnn::conv2d to the conv2d_L1 call that produces the whole output (see residual_tensor).
 // conv2d_L1 clears it when it fuses the add; ttnn::conv2d adds it separately otherwise.
 thread_local std::optional<ttnn::Tensor> g_pending_residual;
+// Set by Conv2dSliceAttr::run_L1_op around its conv2d_L1 call when L1 has ample headroom (the case that skips the
+// halo-output move): conv2d_L1 may then run the halo inside the conv (Conv2dInputs::halo_input), whose extra
+// circular buffers need that headroom.
+thread_local bool g_halo_fusion_ok = false;
 }  // namespace
 
 Result conv2d_L1(
@@ -309,9 +314,50 @@ Result conv2d_L1(
             .padding_mode = conv_config.padding_mode,
         };
 
-        if (parallel_config.shard_scheme != TensorMemoryLayout::WIDTH_SHARDED ||
+        // A DRAM-interleaved output is written by the conv's own writer kernels (Conv2dInputs::dram_out) instead
+        // of a separate sharded-to-interleaved op: ttsim, 20 cores, ~1.3k clocks per conv.
+        // TT_CONV_FUSED_DRAM_OUT=0 disables.
+        std::optional<Tensor> fused_dram_out;
+        {
+            const char* env = std::getenv("TT_CONV_FUSED_DRAM_OUT");
+            if ((env == nullptr || std::string_view(env) != "0") && memory_config.has_value() &&
+                memory_config->is_dram() && !memory_config->is_sharded() &&
+                conv_config.output_layout == Layout::TILE && !conv_config.enable_activation_reuse &&
+                conv_out_memory_config.memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED &&
+                parallel_config.shard_scheme == TensorMemoryLayout::HEIGHT_SHARDED &&
+                output_parallel_config.grid == parallel_config.grid && groups == 1) {
+                fused_dram_out = ttnn::create_device_tensor(
+                    tt::tt_metal::TensorSpec(
+                        ttnn::Shape({1, 1, batch_size * output_height * output_width, out_channels}),
+                        tt::tt_metal::TensorLayout(output_dtype, tt::tt_metal::PageConfig(Layout::TILE), *memory_config)),
+                    device);
+            }
+        }
+
+        // The halo runs inside the conv (Conv2dInputs::halo_input, conv kernels/fused_halo.hpp) instead of as its own
+        // op: ttsim, 20 cores, ~1.4k clocks per 3x3 conv.  Needs the fused DRAM output (same conv shape limits)
+        // and ample L1.  TT_CONV_FUSED_HALO=0 disables.
+        std::optional<Tensor> fused_halo_input;
+        std::optional<MemoryConfig> fused_halo_input_mc;
+        {
+            const char* env = std::getenv("TT_CONV_FUSED_HALO");
+            if ((env == nullptr || std::string_view(env) != "0") && g_halo_fusion_ok && fused_dram_out.has_value() &&
+                !conv_is_1d_depthwise && input_tensor_post_tm.layout() == Layout::TILE &&
+                post_tm_mc.memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED &&
+                sliding_window_config.padding_mode == sliding_window::PaddingMode::Zeros &&
+                !conv_config.config_tensors_in_dram && opt_conv_op_parallel_config.num_cores_nhw > 1) {
+                fused_halo_input = input_tensor_post_tm;
+                fused_halo_input_mc = deferred_input_mc;
+                const auto params = ttnn::prim::make_halo_params(
+                    input_tensor_post_tm, sliding_window_config, compute_config, deferred_input_mc);
+                input_tensor_post_tm =
+                    ttnn::create_device_tensor(ttnn::prim::halo_output_spec(params, *fused_halo_input), device);
+            }
+        }
+
+        if (!fused_halo_input.has_value() && (parallel_config.shard_scheme != TensorMemoryLayout::WIDTH_SHARDED ||
             input_tensor_post_tm.layout() != Layout::ROW_MAJOR || sliding_window_config.get_pad_h() != 0 ||
-            sliding_window_config.get_pad_w() != 0) {
+            sliding_window_config.get_pad_w() != 0)) {
             ttnn::Tensor halo_output = ttnn::halo(
                 input_tensor_post_tm,
                 sliding_window_config,
@@ -343,26 +389,6 @@ Result conv2d_L1(
             input_width,
             in_channels,
         };
-
-        // A DRAM-interleaved output is written by the conv's own writer kernels (Conv2dInputs::dram_out) instead
-        // of a separate sharded-to-interleaved op: ttsim, 20 cores, ~1.3k clocks per conv.
-        // TT_CONV_FUSED_DRAM_OUT=0 disables.
-        std::optional<Tensor> fused_dram_out;
-        {
-            const char* env = std::getenv("TT_CONV_FUSED_DRAM_OUT");
-            if ((env == nullptr || std::string_view(env) != "0") && memory_config.has_value() &&
-                memory_config->is_dram() && !memory_config->is_sharded() &&
-                conv_config.output_layout == Layout::TILE && !conv_config.enable_activation_reuse &&
-                conv_out_memory_config.memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED &&
-                parallel_config.shard_scheme == TensorMemoryLayout::HEIGHT_SHARDED &&
-                output_parallel_config.grid == parallel_config.grid && groups == 1) {
-                fused_dram_out = ttnn::create_device_tensor(
-                    tt::tt_metal::TensorSpec(
-                        ttnn::Shape({1, 1, batch_size * output_height * output_width, out_channels}),
-                        tt::tt_metal::TensorLayout(output_dtype, tt::tt_metal::PageConfig(Layout::TILE), *memory_config)),
-                    device);
-            }
-        }
 
         std::optional<Tensor> fused_residual;
         if (fused_dram_out.has_value() && g_pending_residual.has_value() &&
@@ -396,7 +422,15 @@ Result conv2d_L1(
             conv_config.config_tensors_in_dram,
             conv_config.force_split_reader,
             fused_dram_out,
-            fused_residual);
+            fused_residual,
+            fused_halo_input,
+            fused_halo_input_mc);
+        if (fused_halo_input.has_value()) {
+            input_tensor_post_tm.deallocate(/*force*/ true);
+            if (conv_config.deallocate_activation && !fused_halo_input->memory_config().is_dram()) {
+                fused_halo_input->deallocate(/*force*/ true);
+            }
+        }
 
         if (fused_dram_out.has_value()) {
             conv_output.deallocate(/*force*/ true);
@@ -769,6 +803,10 @@ public:
         // Force Conv2d_L1 to always output tiled layout to reduce CB Memory usage.
         conv_config_l1.output_layout = Layout::TILE;
 
+        struct HaloFusionGuard {
+            explicit HaloFusionGuard(bool ok) { g_halo_fusion_ok = ok; }
+            ~HaloFusionGuard() { g_halo_fusion_ok = false; }
+        } halo_fusion_guard(!reallocate_halo_output);
         auto conv2d_result = conv2d_L1(
             sliced_input_tensor,
             weight_tensor,

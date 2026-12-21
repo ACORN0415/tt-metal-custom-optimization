@@ -4,6 +4,7 @@
 
 #include <api/dataflow/dataflow_api.h>
 #include "conv_reader_common.hpp"
+#include "fused_halo.hpp"
 #include "debug/debug.h"
 #include "ttnn/cpp/ttnn/kernel_lib/mcast/kernel/mcast_args.hpp"
 
@@ -53,6 +54,12 @@ void kernel_main() {
     const uint32_t noop = get_arg_val<uint32_t>(i++);
     const uint32_t remaining_tiles_to_push = get_arg_val<uint32_t>(i++);
 
+#ifdef FUSED_HALO
+    fused_halo_gather();
+    if constexpr (split_reader_enabled) {
+        fused_halo_wait();
+    }
+#endif
 #ifdef FUSED_RESIDUAL_CTA
     // Fused residual: read this core's residual shard (the same tile pages as its output) into the residual CB for
     // the compute kernel's final add.  Rows past the tensor end stay unread; they are never written out.

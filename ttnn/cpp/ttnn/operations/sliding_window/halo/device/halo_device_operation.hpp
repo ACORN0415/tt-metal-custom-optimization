@@ -30,6 +30,15 @@ struct HaloDeviceOperation {
         const operation_attributes_t& args, const tensor_args_t& tensor_args);
 };
 
+// The attributes halo() launches with, and its output spec: for a conv that runs the halo itself
+// (Conv2dInputs::halo_input).
+HaloParams make_halo_params(
+    const Tensor& input_tensor,
+    const ttnn::operations::sliding_window::SlidingWindowConfig& config,
+    const DeviceComputeKernelConfig& compute_kernel_config,
+    const std::optional<tt::tt_metal::MemoryConfig>& input_memory_config_override);
+tt::tt_metal::TensorSpec halo_output_spec(const HaloParams& params, const Tensor& input_tensor);
+
 Tensor halo(
     const Tensor& input_tensor,
     const ttnn::operations::sliding_window::SlidingWindowConfig& config,
