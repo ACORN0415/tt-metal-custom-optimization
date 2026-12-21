@@ -1,7 +1,7 @@
 # tt-opt — Blackhole(TensixNeo)용 tt-metal 최적화 브랜치
 
 [tenstorrent/tt-metal](https://github.com/tenstorrent/tt-metal) 위에 YOLO 계열 비전 모델이 많이 쓰는 연산
-(conv2d, concat, slice, max_pool2d, matmul)을 빠르게 만드는 패치 27개(+ 정확성 보완 1개)를 얹은 브랜치입니다.
+(conv2d, concat, slice, max_pool2d, matmul)을 빠르게 만드는 패치 26개(+ 정확성 보완 1개)를 얹은 브랜치입니다.
 원본 README 는 [README.upstream.md](README.upstream.md) 에 있습니다.
 
 - 기준 커밋: `4c605266` (upstream main)
