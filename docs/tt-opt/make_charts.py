@@ -18,7 +18,7 @@ def bar(x, y, w, h, color, r=4):
 
 def speedup():
     rows = [("slice 16채널 분할 @80", 31.2), ("concat 80x80 [16,16,16]", 10.1), ("stem conv 3→16 @320", 3.57),
-            ("matmul K=48", 3.2), ("SPPF maxpool @640", 3.1), ("C2f 블록 @80 전체", 4.36),
+            ("matmul K=48", 3.2), ("SPPF maxpool @640", 3.1), ("C2f 블록 @80 전체", 4.63),
             ("YOLOv8n conv 20개 (120코어)", 2.75), ("YOLOv8n conv 20개 (20코어)", 2.60), ("matmul K=40", 2.5),
             ("3x3 conv DRAM 입력 @80", 2.86), ("1x1 conv 6개 + SiLU (120코어)", 1.92), ("1x1 conv 6개 + SiLU (20코어)", 1.56),
             ("SPPF 블록 @10", 1.12)]
@@ -38,7 +38,7 @@ def speedup():
     open(f"{OUT}/speedup.svg", "w").write(svg(L + W + 60, top + rh * len(rows) + 30, b, "항목별 속도 향상"))
 
 def c2f_progress():
-    rows = [("원본", 136105), ("1~8번", 44032), ("9~11번", 38912), ("12번", 38147), ("13번", 35838), ("14번", 34302), ("15번", 31234)]
+    rows = [("원본", 136105), ("1~8번", 44032), ("9~11번", 38912), ("12번", 38147), ("13번", 35838), ("14번", 34302), ("15번", 31234), ("16번", 29366)]
     L, H, top, bw, gap = 70, 240, 60, 70, 34
     mx = 140000; sy = lambda v: H * v / mx
     b = f"<text x='16' y='44' font-size='12' fill='{INK2}'>YOLOv8n C2f 블록 @80, 20코어 — 패치를 쌓을 때마다의 전체 클럭 (작을수록 좋음)</text>"
@@ -54,7 +54,7 @@ def c2f_progress():
         b += f"<text x='{x+bw/2}' y='{y-6}' font-size='12' fill='{INK}' text-anchor='middle'>{v:,}</text>"
         b += f"<text x='{x+bw/2}' y='{base+18}' font-size='12' fill='{INK}' text-anchor='middle'>{n}</text>"
     b += f"<line x1='{L}' y1='{base}' x2='{L+len(rows)*(bw+gap)}' y2='{base}' stroke='{INK2}'/>"
-    b += f"<text x='{L+len(rows)*(bw+gap)-4}' y='{top-2}' font-size='12' fill='{INK}' text-anchor='end'>136,105 → 31,234 (4.36×)</text>"
+    b += f"<text x='{L+len(rows)*(bw+gap)-4}' y='{top-2}' font-size='12' fill='{INK}' text-anchor='end'>136,105 → 29,366 (4.63×)</text>"
     open(f"{OUT}/c2f_progress.svg", "w").write(svg(L + len(rows) * (bw + gap) + 30, base + 34, b, "C2f 블록 누적 개선"))
 
 def conv_ops():
