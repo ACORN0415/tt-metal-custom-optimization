@@ -914,7 +914,8 @@ std::tuple<ttnn::Tensor, ParallelConfig, ParallelConfig> shard_or_reshard_tensor
     uint32_t in_channels,
     uint32_t out_channels,
     bool is_mm_conv,
-    bool auto_shard) {
+    bool auto_shard,
+    std::optional<tt::tt_metal::MemoryConfig>* deferred_shard_mc) {
     ttnn::Tensor input_tensor = input_tensor_;  // tensor to return
     bool input_tensor_on_device = ttnn::is_device_tensor(input_tensor_);
     auto compute_grid_size = device->compute_with_storage_grid_size();
@@ -958,7 +959,17 @@ std::tuple<ttnn::Tensor, ParallelConfig, ParallelConfig> shard_or_reshard_tensor
                 }
                 input_tensor = input_tensor_tilized;
             }
-            if (!auto_shard_mm) {
+            // The halo can read an interleaved TILE input itself (HaloParams::input_memory_config_override): leave
+            // the tensor interleaved and hand the target config back instead of running interleaved-to-sharded.
+            const auto& target_shard = input_tensor_sharded_memory_config.shard_spec();
+            const bool defer = deferred_shard_mc != nullptr && !auto_shard_mm && !input_tensor.is_sharded() &&
+                               input_tensor.layout() == Layout::TILE && input_tensor.dtype() == DataType::BFLOAT16 &&
+                               input_tensor_sharded_memory_config.memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED &&
+                               target_shard.has_value() && target_shard->shape[1] == input_tensor.padded_shape()[-1] &&
+                               target_shard->shape[0] % tt::constants::TILE_HEIGHT == 0;
+            if (defer) {
+                *deferred_shard_mc = input_tensor_sharded_memory_config;
+            } else if (!auto_shard_mm) {
                 ttnn::MemoryConfig input_tensor_sharded_memory_config_to_layout = input_tensor_sharded_memory_config;
                 tt::tt_metal::Alignment alignment = {};
                 if (!input_tensor.is_sharded()) {

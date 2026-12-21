@@ -14,6 +14,7 @@
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <tt-metalium/workload/legacy/workload_descriptor.hpp>
 #include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/discovery/hal.hpp>
 
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 #include "ttnn/common/constants.hpp"
@@ -97,8 +98,11 @@ ProgramDescriptor build_halo_program(
     const bool config_tensors_in_dram = operation_attributes.config_tensors_in_dram;
     const bool remote_read = operation_attributes.remote_read;
     const bool transpose_mcast = operation_attributes.transpose_mcast;
+    // Fused interleaved-to-sharded input: see HaloParams::input_memory_config_override.
+    const bool fused_input = operation_attributes.input_memory_config_override.has_value();
+    const MemoryConfig in_mc = operation_attributes.input_memory_config_override.value_or(input_tensor.memory_config());
 
-    const bool is_block_sharded = input_tensor.memory_config().memory_layout() == TensorMemoryLayout::BLOCK_SHARDED;
+    const bool is_block_sharded = in_mc.memory_layout() == TensorMemoryLayout::BLOCK_SHARDED;
 
     Buffer* src_buffer = input_tensor.buffer();
     Buffer* dst_buffer = output_tensor.buffer();
@@ -115,7 +119,7 @@ ProgramDescriptor build_halo_program(
     const CoreRangeSet all_cores = output_tensor.shard_spec().value().grid;
 
     const ShardOrientation shard_orientation = output_tensor.shard_spec().value().orientation;
-    const auto input_shard_shape = input_tensor.shard_spec().value().shape;
+    const auto input_shard_shape = in_mc.shard_spec().value().shape;
     const auto output_shard_shape = output_tensor.shard_spec().value().shape;
     TT_ASSERT(input_shard_shape[1] == output_shard_shape[1], "Expected input and output shard widths to match");
 
@@ -131,8 +135,10 @@ ProgramDescriptor build_halo_program(
     // Calculate aligned stick size - used for both input and output since channels don't change
     const uint32_t stick_nbytes = output_shard_shape[1] * out_nbytes;
     uint32_t aligned_stick_nbytes = stick_nbytes;
-    if (stick_nbytes % input_tensor.buffer()->alignment() != 0) {
-        aligned_stick_nbytes = tt::round_up(stick_nbytes, input_tensor.buffer()->alignment());
+    // A fused input lives in DRAM; the shard it stands for would be in L1, so align like L1.
+    const uint32_t in_align = fused_input ? tt::tt_metal::hal::get_l1_alignment() : input_tensor.buffer()->alignment();
+    if (stick_nbytes % in_align != 0) {
+        aligned_stick_nbytes = tt::round_up(stick_nbytes, in_align);
     }
     const uint32_t out_tile_size = tt::tile_size(out_df);
 
@@ -150,7 +156,7 @@ ProgramDescriptor build_halo_program(
 
     // The input CB can either be tiled or row-major
     cb_indices.src_cb_id = cb_indices.get_next_cb_id();
-    add_cb(desc, all_cores, cb_indices.src_cb_id, in_df, input_npages, in_page_size, src_buffer);
+    add_cb(desc, all_cores, cb_indices.src_cb_id, in_df, input_npages, in_page_size, fused_input ? nullptr : src_buffer);
 
     // We need to clamp in the case that the block size is larger than the nhw input size
     TT_FATAL(block_size % TILE_HEIGHT == 0, "Block size must be a multiple of tile height (was {})", block_size);
@@ -269,7 +275,7 @@ ProgramDescriptor build_halo_program(
         config_tensors_in_dram ? nullptr : gather_config_buffer1);
 
     const bool is_height_sharded = output_tensor.memory_config().memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED;
-    const bool is_width_sharded = input_tensor.memory_config().memory_layout() == TensorMemoryLayout::WIDTH_SHARDED;
+    const bool is_width_sharded = in_mc.memory_layout() == TensorMemoryLayout::WIDTH_SHARDED;
 
     const uint32_t block_stride = 2;  // Skip every 2nd block because of split reader
     const std::string reader_kernel_name =
@@ -338,12 +344,37 @@ ProgramDescriptor build_halo_program(
     core_1_reader_ct_args[5] = cb_indices.pad_cb_id1;
     core_1_reader_ct_args[16] = 1;  // Block start offset
 
+    if (fused_input) {
+        TT_FATAL(!skip_untilize && !config_tensors_in_dram && is_height_sharded, "fused halo input: unsupported config");
+        TT_FATAL(
+            input_nblocks_per_core * TILE_HEIGHT == input_shard_shape[0],
+            "fused halo input: shard height {} != {} tile rows",
+            input_shard_shape[0],
+            input_nblocks_per_core);
+        tt::tt_metal::TensorAccessorArgs(*src_buffer).append_to(core_0_reader_ct_args);
+    }
+
     KernelDescriptor reader_0_desc;
     reader_0_desc.kernel_source = reader_kernel_name;
     reader_0_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
     reader_0_desc.core_ranges = all_cores;
     reader_0_desc.compile_time_args = std::move(core_0_reader_ct_args);
     reader_0_desc.defines = reader_defines;
+    if (fused_input) {
+        reader_0_desc.defines.emplace_back("FUSED_TILE_INPUT", "1");
+        // Each core reads the tile rows of its shard; rows past the tensor end stay unread, as an
+        // interleaved-to-sharded copy would leave them.
+        const uint32_t total_tile_rows = input_tensor.physical_volume() / input_shape[-1] / TILE_HEIGHT;
+        for (size_t core_id = 0; core_id < cores.size(); core_id++) {
+            const uint32_t start = core_id * input_nblocks_per_core;
+            const uint32_t nrows = start >= total_tile_rows ? 0 : std::min(input_nblocks_per_core, total_tile_rows - start);
+            reader_0_desc.emplace_runtime_args(
+                cores[core_id],
+                {std::variant<uint32_t, Buffer*>{src_buffer},
+                 std::variant<uint32_t, Buffer*>{start * ntiles_per_block},
+                 std::variant<uint32_t, Buffer*>{nrows * ntiles_per_block}});
+        }
+    }
     reader_0_desc.config = DataMovementConfigDescriptor{
         .processor = DataMovementProcessor::RISCV_0,
         .noc = NOC::RISCV_0_default,
@@ -393,9 +424,10 @@ tt::tt_metal::WorkloadDescriptor UntilizeWithHaloProgramFactory::create_workload
     const ttnn::MeshCoordinateRangeSet& tensor_coords) {
     const auto& input_tensor = tensor_args;
     auto* device = input_tensor.device();
+    const MemoryConfig in_mc = operation_attributes.input_memory_config_override.value_or(input_tensor.memory_config());
 
     const bool is_in_tiled = input_tensor.layout() == Layout::TILE;
-    const bool is_block_sharded = input_tensor.memory_config().memory_layout() == TensorMemoryLayout::BLOCK_SHARDED;
+    const bool is_block_sharded = in_mc.memory_layout() == TensorMemoryLayout::BLOCK_SHARDED;
     const bool remote_read = operation_attributes.remote_read;
     const bool transpose_mcast = operation_attributes.transpose_mcast;
 
@@ -403,11 +435,11 @@ tt::tt_metal::WorkloadDescriptor UntilizeWithHaloProgramFactory::create_workload
     auto pad_metadata = sliding_window::generate_pad_metadata(operation_attributes.config);
     auto op_trace_metadata = sliding_window::generate_op_trace_metadata(operation_attributes.config);
     auto shard_boundaries = sliding_window::generate_shard_boundaries(operation_attributes.config);
-    const uint32_t input_shard_height = input_tensor.memory_config().shard_spec()->shape[0];
+    const uint32_t input_shard_height = in_mc.shard_spec()->shape[0];
     auto tensor_metadata =
         sliding_window::generate_tensor_metadata(pad_metadata, operation_attributes.config, input_shard_height);
 
-    const auto& shard_spec = input_tensor.shard_spec().value();
+    const auto& shard_spec = in_mc.shard_spec().value();
     const auto& shard_grid = shard_spec.grid;
 
     auto kernel_config = sliding_window::generate_halo_kernel_config_tensors(

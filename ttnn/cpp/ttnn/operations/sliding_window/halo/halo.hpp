@@ -18,6 +18,7 @@ Tensor halo(
     bool remote_read = false,
     bool transpose_mcast = true,
     bool is_out_tiled = true,
-    bool config_tensors_in_dram = false);
+    bool config_tensors_in_dram = false,
+    const std::optional<MemoryConfig>& input_memory_config_override = std::nullopt);
 
 }  // namespace ttnn

@@ -38,6 +38,7 @@ Tensor halo(
     bool remote_read,
     bool transpose_mcast,
     bool is_out_tiled,
-    bool config_tensors_in_dram);
+    bool config_tensors_in_dram,
+    const std::optional<tt::tt_metal::MemoryConfig>& input_memory_config_override = std::nullopt);
 
 }  // namespace ttnn::prim

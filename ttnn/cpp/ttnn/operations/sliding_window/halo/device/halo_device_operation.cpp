@@ -21,8 +21,18 @@ thread_local std::unordered_map<std::size_t, std::uint32_t>
 // TODO: Look into increasing this to tradeoff some L1 for performance (#19980)
 
 void HaloDeviceOperation::validate_on_program_cache_miss(
-    const operation_attributes_t& /*args*/, const tensor_args_t& tensor_args) {
+    const operation_attributes_t& args, const tensor_args_t& tensor_args) {
     const auto& input_tensor = tensor_args;
+    if (args.input_memory_config_override.has_value()) {
+        const auto& mc = *args.input_memory_config_override;
+        TT_FATAL(
+            input_tensor.layout() == Layout::TILE && !input_tensor.memory_config().is_sharded() &&
+                mc.memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED && mc.shard_spec().has_value() &&
+                mc.shard_spec()->shape[1] == input_tensor.padded_shape()[-1] &&
+                mc.shard_spec()->shape[0] % tt::constants::TILE_HEIGHT == 0,
+            "Halo input override: needs an interleaved TILE input and a full-width height-sharded config");
+        return;
+    }
 
     // validate input data tensor
     if (input_tensor.layout() == Layout::ROW_MAJOR) {
@@ -50,6 +60,7 @@ void HaloDeviceOperation::validate_on_program_cache_miss(
 HaloDeviceOperation::spec_return_value_t HaloDeviceOperation::compute_output_specs(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
     const auto& input_tensor = tensor_args;
+    const auto in_mc = args.input_memory_config_override.value_or(input_tensor.memory_config());
     const auto& input_shape = input_tensor.padded_shape();
     ttnn::Shape output_shape = ttnn::Shape(input_shape.to_array_4D());
 
@@ -66,7 +77,7 @@ HaloDeviceOperation::spec_return_value_t HaloDeviceOperation::compute_output_spe
         tt::LogOp, "output_shape: [{} {} {} {}]", output_shape[0], output_shape[1], output_shape[2], output_shape[3]);
     log_debug(tt::LogOp, "max_out_nsticks_per_core: {}", args.max_out_nsticks_per_core);
     log_debug(
-        tt::LogOp, "size : {}", args.in_nsticks_per_core * input_tensor.memory_config().shard_spec()->shape[1] * 2);
+        tt::LogOp, "size : {}", args.in_nsticks_per_core * in_mc.shard_spec()->shape[1] * 2);
     log_debug(tt::LogOp, "num_cores_nhw: {}", args.config.num_cores_nhw);
 
     tt::tt_metal::DataType output_dtype;
@@ -78,15 +89,15 @@ HaloDeviceOperation::spec_return_value_t HaloDeviceOperation::compute_output_spe
 
     std::array<uint32_t, 2> shard_shape = {
         tt::div_up(output_shape[0] * output_shape[2], args.config.num_cores_nhw),
-        input_tensor.memory_config().shard_spec()->shape[1]};
+        in_mc.shard_spec()->shape[1]};
 
     auto out_mem_config = MemoryConfig(
-        input_tensor.memory_config().memory_layout(),
-        input_tensor.memory_config().buffer_type(),
+        in_mc.memory_layout(),
+        in_mc.buffer_type(),
         ShardSpec{
-            input_tensor.memory_config().shard_spec()->grid,
+            in_mc.shard_spec()->grid,
             shard_shape,
-            input_tensor.memory_config().shard_spec()->orientation});
+            in_mc.shard_spec()->orientation});
     auto padded_output_shape = output_shape;
     padded_output_shape[-2] = tt::round_up(padded_output_shape[-2], shard_shape[0]);
     padded_output_shape[-1] = tt::round_up(padded_output_shape[-1], shard_shape[1]);
@@ -110,14 +121,16 @@ Tensor halo(
     bool remote_read,
     bool transpose_mcast,
     bool is_out_tiled,
-    bool config_tensors_in_dram) {
+    bool config_tensors_in_dram,
+    const std::optional<tt::tt_metal::MemoryConfig>& input_memory_config_override) {
     using OperationType = HaloDeviceOperation;
+    const auto in_mc = input_memory_config_override.value_or(input_tensor.memory_config());
 
-    TT_FATAL(input_tensor.memory_config().is_sharded(), "Halo expects sharded input tensor");
+    TT_FATAL(in_mc.is_sharded(), "Halo expects sharded input tensor");
     TT_FATAL(
-        input_tensor.memory_config().memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED ||
-            input_tensor.memory_config().memory_layout() == TensorMemoryLayout::BLOCK_SHARDED ||
-            input_tensor.memory_config().memory_layout() == TensorMemoryLayout::WIDTH_SHARDED,
+        in_mc.memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED ||
+            in_mc.memory_layout() == TensorMemoryLayout::BLOCK_SHARDED ||
+            in_mc.memory_layout() == TensorMemoryLayout::WIDTH_SHARDED,
         "Only height, width or block sharded tensors are supported.");
     // NOTE: for HEIGHT_SHARDED, ncores_nhw == ncores
     //       for BLOCK_SHARDED, ncores_nhw is just the ncores along height dim (last tensor dim is split along
@@ -131,11 +144,11 @@ Tensor halo(
     }
 
     uint32_t max_out_nsticks_per_core = OperationType::sliding_window_max_out_nsticks_per_core.at(sliding_window_hash);
-    uint32_t in_nsticks_per_core = input_tensor.memory_config().shard_spec()->shape[0];
+    uint32_t in_nsticks_per_core = in_mc.shard_spec()->shape[0];
     ttnn::operations::sliding_window::ParallelConfig p_config;
-    p_config.grid = input_tensor.shard_spec().value().grid;
-    p_config.shard_scheme = input_tensor.memory_config().memory_layout();
-    p_config.shard_orientation = input_tensor.shard_spec().value().orientation;
+    p_config.grid = in_mc.shard_spec().value().grid;
+    p_config.shard_scheme = in_mc.memory_layout();
+    p_config.shard_orientation = in_mc.shard_spec().value().orientation;
 
     return ttnn::device_operation::launch<OperationType>(
         OperationType::operation_attributes_t{
@@ -148,7 +161,8 @@ Tensor halo(
             .in_nsticks_per_core = in_nsticks_per_core,
             .is_out_tiled = is_out_tiled,
             .config_tensors_in_dram = config_tensors_in_dram,
-            .compute_kernel_config = compute_kernel_config},
+            .compute_kernel_config = compute_kernel_config,
+            .input_memory_config_override = input_memory_config_override},
         input_tensor);
 }
 }  // namespace ttnn::prim

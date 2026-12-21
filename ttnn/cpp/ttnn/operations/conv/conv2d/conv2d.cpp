@@ -154,6 +154,11 @@ Result conv2d_L1(
         auto_shard = true;
     }
     const bool should_deallocate_act = conv_config.deallocate_activation && !input_tensor.memory_config().is_dram();
+    // Fold the interleaved-to-sharded copy of a TILE input into the halo (ttsim, 20 cores: one ~1k-clock op per
+    // 3x3 conv on an interleaved input).  TT_CONV_HALO_FUSED_INPUT=0 disables.
+    std::optional<MemoryConfig> deferred_input_mc;
+    const char* fuse_env = std::getenv("TT_CONV_HALO_FUSED_INPUT");
+    const bool try_fuse_input = !mm_conv && !conv_config.config_tensors_in_dram && (fuse_env == nullptr || std::string_view(fuse_env) != "0");
     auto [input_tensor_post_tm, parallel_config, output_parallel_config] = shard_or_reshard_tensor_if_required(
         device,
         input_tensor,
@@ -164,15 +169,17 @@ Result conv2d_L1(
         in_channels,
         out_channels,
         mm_conv,
-        auto_shard);
+        auto_shard,
+        try_fuse_input ? &deferred_input_mc : nullptr);
+    const MemoryConfig post_tm_mc = deferred_input_mc.value_or(input_tensor_post_tm.memory_config());
 
     const auto device_props = tt::tt_metal::experimental::get_device_properties(*device);
     const uint32_t input_channels_alignment = get_input_channels_alignment(
-        input_tensor_post_tm.memory_config().memory_layout(),
+        post_tm_mc.memory_layout(),
         input_tensor_post_tm.layout(),
         false,
         mm_conv,
-        input_tensor_post_tm.memory_config(),
+        post_tm_mc,
         device_props.node_local_mem_alignment());
     const uint32_t in_channels_padded = tt::round_up(
         in_channels, get_num_cores_channels_from_parallel_config(parallel_config) * input_channels_alignment);
@@ -290,7 +297,7 @@ Result conv2d_L1(
             .padding = {{padding_n4[0], padding_n4[1], padding_n4[2], padding_n4[3]}},
             .dilation_hw = {dilation[0], dilation[1]},
             .num_cores_nhw = opt_conv_op_parallel_config.num_cores_nhw,
-            .core_range_set = input_tensor_post_tm.memory_config().shard_spec().value().grid,
+            .core_range_set = post_tm_mc.shard_spec().value().grid,
             .snap_to_tile = true,
             .padding_mode = conv_config.padding_mode,
         };
@@ -306,7 +313,8 @@ Result conv2d_L1(
                 false,
                 parallel_config.shard_orientation == ShardOrientation::COL_MAJOR,
                 true,
-                conv_config.config_tensors_in_dram);
+                conv_config.config_tensors_in_dram,
+                deferred_input_mc);
 
             // In cases where input tensor is in DRAM and it gets sharded, we need to deallocate the sharded input
             // tensor at this point (it will be deallocated automatically because nothing is using it, but reallocating

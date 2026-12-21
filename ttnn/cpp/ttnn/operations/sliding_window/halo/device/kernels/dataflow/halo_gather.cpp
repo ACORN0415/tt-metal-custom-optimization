@@ -315,6 +315,23 @@ void kernel_main() {
     // Only one of the cores should push the input
     if constexpr (block_start_offset == 0) {
         src_cb.reserve_back(in_nsticks);
+#ifdef FUSED_TILE_INPUT
+        // The input is interleaved: read this core's shard (consecutive tile pages) into the input CB, which
+        // here is a plain CB rather than an alias of a sharded buffer.
+        {
+            constexpr auto src_args = TensorAccessorArgs<18>();
+            const uint32_t src_addr = get_arg_val<uint32_t>(0);
+            const uint32_t first_page = get_arg_val<uint32_t>(1);
+            const uint32_t npages = get_arg_val<uint32_t>(2);
+            const uint32_t page_bytes = get_tile_size(src_cb_id);
+            const auto src = TensorAccessor(src_args, src_addr, page_bytes);
+            uint32_t dst = src_cb.get_write_ptr();
+            for (uint32_t i = 0; i < npages; ++i, dst += page_bytes) {
+                noc_async_read_page(first_page + i, src, dst);
+            }
+            noc_async_read_barrier();
+        }
+#endif
         src_cb.push_back(in_nsticks);
     }
 

@@ -24,6 +24,10 @@ struct HaloParams {
     // Required: caller must pass compute_kernel_config so the halo's untilize
     // compute kernel runs with the correct fp32_dest_acc_en (see issue #43229).
     DeviceComputeKernelConfig compute_kernel_config;
+    // Set: the input is an interleaved TILE tensor and the halo program reads each core's shard of it directly, as
+    // if the input had been converted to this (height-sharded) memory config first.  Saves the interleaved-to-sharded
+    // op in front of the halo.
+    std::optional<tt::tt_metal::MemoryConfig> input_memory_config_override;
 };
 
 }  // namespace ttnn::prim

@@ -297,7 +297,8 @@ shard_or_reshard_tensor_if_required(
     uint32_t in_channels,
     uint32_t out_channels,
     bool is_mm_conv,
-    bool auto_shard);
+    bool auto_shard,
+    std::optional<tt::tt_metal::MemoryConfig>* deferred_shard_mc = nullptr);
 
 bool auto_enable_kernel_folding(
     const ttnn::MemoryConfig& input_memory_config,
