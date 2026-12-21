@@ -1,7 +1,7 @@
 # tt-opt — Blackhole(TensixNeo)용 tt-metal 최적화 브랜치
 
 [tenstorrent/tt-metal](https://github.com/tenstorrent/tt-metal) 위에 YOLO 계열 비전 모델이 많이 쓰는 연산
-(conv2d, concat, slice, max_pool2d, matmul)을 빠르게 만드는 패치 18개(+ 정확성 보완 1개)를 얹은 브랜치입니다.
+(conv2d, concat, slice, max_pool2d, matmul)을 빠르게 만드는 패치 19개(+ 정확성 보완 1개)를 얹은 브랜치입니다.
 원본 README 는 [README.upstream.md](README.upstream.md) 에 있습니다.
 
 - 기준 커밋: `4c605266` (upstream main)
@@ -14,10 +14,12 @@
 
 | 대상 (20코어) | 원본 | tt-opt | 배수 |
 |---|---:|---:|---:|
+| **YOLOv8n 전체 forward @320 (호스트 입력)** | 1,626,112* | 292,096 | **5.57×** |
 | **YOLOv8n C2f 블록 @80 전체** | 136,105 | 29,366 | **4.63×** |
 | YOLOv8n conv 20개 레이어 @320 | 981,583 | 377,956 | 2.60× |
 | 같은 것, 120코어 | 454,142 | 165,397 | 2.75× |
 
+- \* 전체 모델의 기준값은 순수 원본이 아니라 "환경변수로 끌 수 있는 패치를 모두 끈" 같은 빌드입니다(1·2·10·11·15번은 켜진 채). 연산 수 375 → 155, 출력 PCC 0.99998 이상. 벤치: `bench/yolo.py`(무작위 가중치, 백본+SPPF+넥+검출 헤드).
 - 단위는 모두 **시뮬레이터 클럭**입니다(2장 참고). 실제 칩의 시간과 같지 않습니다.
 - 결과가 원본과 비트 단위로 같은 패치는 표에 "비트 동일"로 적었습니다. 나머지는 PCC(상관계수) 0.9998 이상입니다.
 
@@ -54,6 +56,7 @@
 | 16 | `b4d92041` | 잔차 덧셈(bottleneck shortcut) | conv 뒤에 add 연산이 따로 실행 | `ttnn.conv2d(..., residual_tensor=x)` 추가. writer 가 잔차 샤드를 읽고 compute 가 활성화 뒤 출력에 더해 14번 경로로 DRAM 에 씀. 합칠 수 없으면 따로 add | conv+add 770~1,530 감소(비트 동일), C2f 31,234 → 29,366 | `TT_CONV_FUSED_RESIDUAL=0` |
 | 17 | `de2e5403` | stride 1 max pool (TILE 출력) | 출력 한 행마다 창을 tilize·reduce | 출력 32개씩: 창 위치마다 연속 32행을 모아 tilize, 창 타일들의 원소별 SFPU max | 5x5 풀 80x80 TILE 50,688 → 40,192, SPPF @10 34,559 → 32,255 (정확히 같음) | `TT_POOL_SLIDE=0` |
 | 18 | `db192a65` | max_pool2d | 채널이 8타일로 나누어떨어지지 않으면 마지막 블록을 8타일 폭으로 써 출력 버퍼를 넘침(원본 버그). halo 뒤 Move | 마지막 블록을 실제 폭으로 다시 초기화(버그 수정). max pool 은 가장 낮은 L1 버퍼 아래 공간이 추정치의 2배 이상이면 Move 생략 | SPPF @10 32,255 → 31,231 | `TT_POOL_HALO_MOVE=1` |
+| 19 | `ee03cb9d` | 입력(stem) conv | 호스트에서 접은 입력을 DRAM 에 올린 뒤 장치에서 샤딩(행 24바이트, 느린 경로) | 접은 입력을 평탄한 호스트 텐서로 두고 L1 conv 가 샤딩된 형태로 바로 업로드 | stem 3→16 @320 약 165k → 17.7k (비트 동일) | `TT_CONV_STEM_HOST_SHARD=0` |
 
 ### conv 하나가 어떻게 바뀌었나 (8·12·13·14번)
 
@@ -105,7 +108,7 @@
 
 | 묶음 | 결과 | 실패 설명 |
 |---|---|---|
-| conv (`test_conv2d`, `test_prepare_conv_weights`, `test_conv_transpose2d`) | 457 통과 / 3 실패 (16번 후) | 2904채널 `test_conv_dram` 2개의 300초 시간 초과(시뮬레이터 속도). 원본 경로에서도 똑같이 실패. 세 번째는 512채널 배치 2 `test_conv_dram` 의 300초 시간 초과로, 따로 돌리면 켬 216초·끔 218초로 둘 다 통과 |
+| conv (`test_conv2d`, `test_prepare_conv_weights`, `test_conv_transpose2d`) | 457 통과 / 3 실패 (19번 후) | 2904채널 `test_conv_dram` 2개의 300초 시간 초과(시뮬레이터 속도). 원본 경로에서도 똑같이 실패. 세 번째는 512채널 배치 2 `test_conv_dram` 의 300초 시간 초과로, 따로 돌리면 켬 216초·끔 218초로 둘 다 통과 |
 | pool 전체 (17번 후) | 1,247 통과 / 1 실패 | `test_rotate`: 컨테이너에 uid 사용자가 없어서. 코드와 무관 |
 | matmul 6개 파일 | 1,658 통과 / 0 실패 | — |
 | slice·concat·slice_write (15번 후) | 1,667 통과 / 1 실패 | `test_slice_write_nd` TILE rank 8 의 300초 시간 초과. 시간 제한을 늘리면 켬·끔 모두 통과(569초 대 571초) |
