@@ -106,6 +106,13 @@ void Conv2dDeviceOperation::validate_on_program_cache_miss(
                 args.memory_config.memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED,
             "conv2d dram_out: needs a height-sharded TILE conv and an interleaved TILE destination");
     }
+    if (tensor_args.residual.has_value()) {
+        const auto& r = *tensor_args.residual;
+        TT_FATAL(
+            tensor_args.dram_out.has_value() && r.layout() == Layout::TILE && !r.memory_config().is_sharded() &&
+                r.dtype() == args.dtype && r.padded_shape() == tensor_args.dram_out->padded_shape(),
+            "conv2d residual: needs dram_out and an interleaved TILE tensor of the output's dtype and shape");
+    }
     if (args.untilize_out) {
         TT_FATAL(
             (args.dtype == DataType::BFLOAT16) || (args.dtype == DataType::FLOAT32),
@@ -219,7 +226,8 @@ Tensor conv2d(
     bool enable_activation_reuse,
     bool config_tensors_in_dram,
     std::optional<bool> force_split_reader,
-    const std::optional<Tensor>& dram_out) {
+    const std::optional<Tensor>& dram_out,
+    const std::optional<Tensor>& residual) {
     using OperationType = Conv2dDeviceOperation;
 
     TT_FATAL(b.layout() == Layout::TILE, "Weights should be in TILE layout.");
@@ -249,6 +257,7 @@ Tensor conv2d(
         .b = b,
         .bias = bias,
         .dram_out = dram_out,
+        .residual = residual,
     };
 
     auto* device = a.device();

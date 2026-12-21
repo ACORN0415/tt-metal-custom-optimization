@@ -289,6 +289,9 @@ struct Conv2dInputs {
     // Set: an interleaved TILE tensor the writer kernels copy the finished output shards into, so the caller needs
     // no separate sharded-to-interleaved op.  Height-sharded convs only.
     std::optional<Tensor> dram_out;
+    // Set (with dram_out): an interleaved TILE tensor of the output's shape added to the activated conv output
+    // before it is written (the residual of a YOLO bottleneck), replacing a separate add op.
+    std::optional<Tensor> residual;
 };
 
 // Both CB and tensor allocation sizes are per per tensix core and in bytes.

@@ -698,6 +698,22 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor_sharded(
     // their addresses on cache hits — no per-op UpdateDynamicCircularBufferAddress
     // override needed.
     emit_cb_descriptors(cb_info, desc, all_cores, a.buffer(), output.buffer(), conv_reader_indices_buffer);
+    // Fused residual add (Conv2dInputs::residual): two extra CBs after the emitted ones, added to the descriptor
+    // after the CB-size check below (that check covers the conv's own CBs only).
+    Buffer* residual_buffer = tensor_args.residual.has_value() ? tensor_args.residual->buffer() : nullptr;
+    uint32_t residual_cb_index = 0;
+    uint32_t sum_cb_index = 0;
+    if (residual_buffer != nullptr) {
+        uint32_t next = 0;
+        for (const auto& cb : cb_info) {
+            if (cb.num_pages > 0) {
+                next = std::max(next, cb.index + 1);
+            }
+        }
+        residual_cb_index = next;
+        sum_cb_index = next + 1;
+        TT_FATAL(sum_cb_index < NUM_CIRCULAR_BUFFERS, "conv2d residual: no free circular buffer index");
+    }
 
     const CoreCoord top_left_core = {(std::size_t)0, (std::size_t)0};
     const CoreCoord top_left_core_physical = device->worker_core_from_logical_core(top_left_core);
@@ -1185,7 +1201,9 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor_sharded(
         tt::tt_metal::TensorAccessorArgs(*dram_out_buffer).append_to(writer_compile_time_args);
         const std::map<std::string, std::string> fused = {
             {"FUSED_DRAM_OUT_CTA", std::to_string(out_cta)},
-            {"FUSED_OUT_CB", std::to_string(get_cb_info_by_name(cb_info, Conv2dCb::OUT).index)},
+            {"FUSED_OUT_CB",
+             std::to_string(
+                 residual_buffer != nullptr ? sum_cb_index : get_cb_info_by_name(cb_info, Conv2dCb::OUT).index)},
             {"FUSED_OUT_NTILES", std::to_string(per_core_out_matrix_height_ntiles * per_core_out_matrix_width_ntiles)}};
         for (const auto& [k, v] : fused) {
             writer_mcast_sender_defines[k] = v;
@@ -1419,6 +1437,9 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor_sharded(
                     sender_rt_args.push_back(dram_out_buffer);  // 5: destination (Buffer* binding)
                     sender_rt_args.push_back(first);
                     sender_rt_args.push_back(count);
+                    if (residual_buffer != nullptr) {
+                        sender_rt_args.push_back(residual_buffer);  // 8: residual (Buffer* binding)
+                    }
                 }
                 writer_mcast_sender_desc.emplace_runtime_args(core, sender_rt_args);
             }
@@ -1454,6 +1475,9 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor_sharded(
                     args.emplace_back(dram_out_buffer);  // 2: destination (Buffer* binding)
                     args.emplace_back(first);
                     args.emplace_back(count);
+                    if (residual_buffer != nullptr) {
+                        args.emplace_back(residual_buffer);  // 5: residual (Buffer* binding)
+                    }
                     writer_mcast_receiver_desc.emplace_runtime_args(core, args);
                     continue;
                 }
@@ -1480,6 +1504,38 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor_sharded(
     // realised Program and so isn't reachable here: the framework realises the Program
     // after this function returns.
     post_conv2d_op_memory_checks_descriptor(desc, operation_attributes, tensor_args, reader_indices_actual_page_size);
+
+    if (residual_buffer != nullptr) {
+        const uint32_t ntiles = per_core_out_matrix_height_ntiles * per_core_out_matrix_width_ntiles;
+        const tt::DataFormat out_df = get_cb_info_by_name(cb_info, Conv2dCb::OUT).data_format;
+        const uint32_t tile_bytes = tt::tile_size(out_df);
+        for (uint32_t idx : {residual_cb_index, sum_cb_index}) {
+            desc.cbs.push_back(tt::tt_metal::CBDescriptor{
+                .total_size = ntiles * tile_bytes,
+                .core_ranges = all_cores,
+                .format_descriptors = {{tt::tt_metal::CBFormatDescriptor{
+                    .buffer_index = static_cast<uint8_t>(idx),
+                    .data_format = out_df,
+                    .page_size = tile_bytes,
+                }}},
+            });
+        }
+        const uint32_t res_cta = writer_mcast_sender_desc.compile_time_args.size();
+        tt::tt_metal::TensorAccessorArgs(*residual_buffer).append_to(writer_mcast_sender_desc.compile_time_args);
+        std::vector<std::pair<std::string, std::string>> wdefs = {
+            {"FUSED_RESIDUAL_CTA", std::to_string(res_cta)}, {"FUSED_RESIDUAL_CB", std::to_string(residual_cb_index)}};
+        writer_mcast_sender_desc.defines.insert(writer_mcast_sender_desc.defines.end(), wdefs.begin(), wdefs.end());
+        if (create_writer_mcast_receiver) {
+            TT_FATAL(
+                writer_mcast_receiver_desc.compile_time_args.size() == res_cta,
+                "conv2d residual: writer compile-time args differ");
+            tt::tt_metal::TensorAccessorArgs(*residual_buffer).append_to(writer_mcast_receiver_desc.compile_time_args);
+            writer_mcast_receiver_desc.defines.insert(writer_mcast_receiver_desc.defines.end(), wdefs.begin(), wdefs.end());
+        }
+        compute_kernel_desc.defines.emplace_back("FUSED_RESIDUAL_CB", std::to_string(residual_cb_index));
+        compute_kernel_desc.defines.emplace_back("FUSED_SUM_CB", std::to_string(sum_cb_index));
+        compute_kernel_desc.defines.emplace_back("FUSED_RESIDUAL_NTILES", std::to_string(ntiles));
+    }
 
     // Allocate weights resources after the operation's activation and split-reader semaphores.
     if (skip_weights_mcast) {

@@ -93,6 +93,7 @@ Tensor conv2d(
     bool enable_activation_reuse,
     bool config_tensors_in_dram,
     std::optional<bool> force_split_reader,
-    const std::optional<Tensor>& dram_out = std::nullopt);
+    const std::optional<Tensor>& dram_out = std::nullopt,
+    const std::optional<Tensor>& residual = std::nullopt);
 
 }  // namespace ttnn::prim

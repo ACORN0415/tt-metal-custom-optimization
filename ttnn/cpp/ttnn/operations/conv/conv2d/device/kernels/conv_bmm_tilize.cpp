@@ -12,6 +12,7 @@
 #include "api/compute/pack_untilize.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/tilize.h"
+#include "api/compute/eltwise_binary.h"
 #include "ttnn/cpp/ttnn/kernel_lib/tilize_helpers.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/untilize_helpers.hpp"
 #include "api/dataflow/dataflow_buffer.h"
@@ -617,4 +618,25 @@ void kernel_main() {
             dfb_bias.pop_front(bias_ntiles_w);
         }
     }
+#ifdef FUSED_RESIDUAL_CB
+    // Fused residual add: output (bias and activation applied) + residual, tile by tile, into the sum CB that the
+    // writer copies out.  Same bf16 add as a separate eltwise op on the two tensors.
+    if (!skip_compute) {
+        reconfig_data_format(out_cb_id, FUSED_RESIDUAL_CB);
+        pack_reconfig_data_format(FUSED_SUM_CB);
+        add_init(out_cb_id, FUSED_RESIDUAL_CB);
+        cb_wait_front(out_cb_id, FUSED_RESIDUAL_NTILES);
+        cb_wait_front(FUSED_RESIDUAL_CB, FUSED_RESIDUAL_NTILES);
+        for (uint32_t t = 0; t < FUSED_RESIDUAL_NTILES; ++t) {
+            cb_reserve_back(FUSED_SUM_CB, 1);
+            tile_regs_acquire();
+            add_tiles(out_cb_id, FUSED_RESIDUAL_CB, t, t, 0);
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_tile(0, FUSED_SUM_CB);
+            tile_regs_release();
+            cb_push_back(FUSED_SUM_CB, 1);
+        }
+    }
+#endif
 }  // void kernel_main()

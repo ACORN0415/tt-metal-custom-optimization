@@ -60,6 +60,7 @@ void bind_conv2d(nb::module_& mod) {
             slice_config (ttnn.Conv2dSliceConfig, optional): Configuration for slicing input & output tensors in DRAM. If set to None and input is in DRAM, DRAM slicing is automatically enabled. Default: None.
             return_output_dim (bool, optional): If true, the op also returns the height and width of the output tensor in [N, H, W, C] format. Default: False
             return_weights_and_bias (bool, optional): If true, the op also returns the preprocessed weight and bias on device. Default: False
+            residual_tensor (ttnn.Tensor, optional): Added to the (activated) output, e.g. a bottleneck shortcut; fused into the conv where possible, otherwise a separate add. Default: None
 
         Returns:
             The output tensor, output height and width, and the preprocessed weights and bias.
@@ -154,7 +155,7 @@ void bind_conv2d(nb::module_& mod) {
     ttnn::bind_function<"conv2d">(
         mod,
         doc,
-        &ttnn::conv2d,
+        &ttnn::conv2d_with_residual,
         nb::kw_only(),
         nb::arg("input_tensor"),
         nb::arg("weight_tensor"),
@@ -176,7 +177,8 @@ void bind_conv2d(nb::module_& mod) {
         nb::arg("memory_config") = nb::none(),
         nb::arg("slice_config") = nb::none(),
         nb::arg("return_output_dim") = false,
-        nb::arg("return_weights_and_bias") = false);
+        nb::arg("return_weights_and_bias") = false,
+        nb::arg("residual_tensor") = nb::none());
 
     mod.def(
         "prepare_conv_weights",

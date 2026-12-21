@@ -25,6 +25,7 @@
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 #include "ttnn/operations/conv/conv2d/conv2d.hpp"
 #include "ttnn/operations/conv/conv2d/conv2d_utils.hpp"
+#include "ttnn/operations/eltwise/binary/binary.hpp"
 #include "ttnn/operations/conv/conv2d/prepare_conv2d_weights.hpp"
 #include "ttnn/operations/data_movement/move/move.hpp"
 #include "ttnn/operations/matmul/matmul.hpp"
@@ -48,6 +49,12 @@ std::optional<const CoreGrid> mm_fused_act_core_grid(
     const auto g = device->compute_with_storage_grid_size();
     return CoreGrid(g.x, g.y);
 }
+}  // namespace
+
+namespace {
+// Residual handed from ttnn::conv2d to the conv2d_L1 call that produces the whole output (see residual_tensor).
+// conv2d_L1 clears it when it fuses the add; ttnn::conv2d adds it separately otherwise.
+thread_local std::optional<ttnn::Tensor> g_pending_residual;
 }  // namespace
 
 Result conv2d_L1(
@@ -357,6 +364,15 @@ Result conv2d_L1(
             }
         }
 
+        std::optional<Tensor> fused_residual;
+        if (fused_dram_out.has_value() && g_pending_residual.has_value() &&
+            g_pending_residual->padded_shape() == fused_dram_out->padded_shape() &&
+            g_pending_residual->layout() == Layout::TILE && !g_pending_residual->memory_config().is_sharded() &&
+            g_pending_residual->dtype() == output_dtype) {
+            fused_residual = g_pending_residual;
+            g_pending_residual.reset();
+        }
+
         // call conv micro op
         auto conv_output = ttnn::prim::conv2d(
             input_tensor_post_tm,
@@ -379,7 +395,8 @@ Result conv2d_L1(
             conv_config.enable_activation_reuse,
             conv_config.config_tensors_in_dram,
             conv_config.force_split_reader,
-            fused_dram_out);
+            fused_dram_out,
+            fused_residual);
 
         if (fused_dram_out.has_value()) {
             conv_output.deallocate(/*force*/ true);
@@ -1023,7 +1040,48 @@ Conv2dResultWithOptions conv2d(
     const std::optional<const Conv2dSliceConfig>& slice_config_,
     bool return_output_dim,
     bool return_weights_and_bias) {
+    return conv2d_with_residual(input_tensor, weight_tensor, device, in_channels, out_channels, batch_size, input_height, input_width, kernel_size, stride, padding, dilation, groups, dtype, bias_tensor, conv_config_, compute_config_, memory_config, slice_config_, return_output_dim, return_weights_and_bias, std::nullopt);
+}
+
+Conv2dResultWithOptions conv2d_with_residual(
+    const ttnn::Tensor& input_tensor,
+    const ttnn::Tensor& weight_tensor,
+    MeshDevice* device,
+    uint32_t in_channels,
+    uint32_t out_channels,
+    uint32_t batch_size,
+    uint32_t input_height,
+    uint32_t input_width,
+    std::array<uint32_t, 2> kernel_size,
+    std::array<uint32_t, 2> stride,
+    std::variant<std::array<uint32_t, 2>, std::array<uint32_t, 4>> padding,
+    std::array<uint32_t, 2> dilation,
+    uint32_t groups,
+    const std::optional<const DataType>& dtype,
+    const std::optional<const ttnn::Tensor>& bias_tensor,
+    const std::optional<const Conv2dConfig>& conv_config_,
+    const std::optional<const DeviceComputeKernelConfig>& compute_config_,
+    const std::optional<const MemoryConfig>& memory_config,
+    const std::optional<const Conv2dSliceConfig>& slice_config_,
+    bool return_output_dim,
+    bool return_weights_and_bias,
+    const std::optional<const ttnn::Tensor>& residual_tensor) {
     using namespace operations::conv::conv2d;
+    // residual_tensor: try to fuse the add into the conv (Conv2dInputs::residual); fall back to a separate add.
+    struct ResidualGuard {
+        ~ResidualGuard() { g_pending_residual.reset(); }
+    } residual_guard;
+    g_pending_residual.reset();
+    const char* fuse_res_env = std::getenv("TT_CONV_FUSED_RESIDUAL");
+    if (residual_tensor.has_value() && (fuse_res_env == nullptr || std::string_view(fuse_res_env) != "0")) {
+        g_pending_residual = *residual_tensor;
+    }
+    auto add_residual = [&](Result r) {
+        if (residual_tensor.has_value() && (g_pending_residual.has_value() || !(fuse_res_env == nullptr || std::string_view(fuse_res_env) != "0"))) {
+            std::get<0>(r) = ttnn::add(std::get<0>(r), *residual_tensor);
+        }
+        return r;
+    };
     using operations::conv::Conv2dExecutionPath;
     using operations::conv::determine_conv2d_execution_path;
     // Kernel-stride folding takes `% stride` before the output size is computed, and the L1 estimate divides
@@ -1036,7 +1094,7 @@ Conv2dResultWithOptions conv2d(
     if (path == Conv2dExecutionPath::L1) {
         log_trace(tt::LogOp, "Conv2d L1 {}", slice_config_.has_value() ? "with slice config" : "without slice config");
         return result_to_result_with_options(
-            conv2d_L1(
+            add_residual(conv2d_L1(
                 input_tensor,
                 weight_tensor,
                 device,
@@ -1054,7 +1112,7 @@ Conv2dResultWithOptions conv2d(
                 bias_tensor,
                 conv_config_,
                 compute_config_,
-                memory_config),
+                memory_config)),
             return_output_dim,
             return_weights_and_bias);
     }
@@ -1062,7 +1120,7 @@ Conv2dResultWithOptions conv2d(
     // Execute DRAM path
     log_trace(tt::LogOp, "Conv2d DRAM {}", slice_config_.has_value() ? "with slice config" : "without slice config");
     return result_to_result_with_options(
-        conv2d_DRAM(
+        add_residual(conv2d_DRAM(
             input_tensor,
             weight_tensor,
             device,
@@ -1081,7 +1139,7 @@ Conv2dResultWithOptions conv2d(
             conv_config_,
             compute_config_,
             memory_config,
-            slice_config_),
+            slice_config_)),
         return_output_dim,
         return_weights_and_bias);
 }

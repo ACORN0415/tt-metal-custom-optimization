@@ -65,6 +65,25 @@ void kernel_main() {
     const uint32_t bias_tile_offset = get_arg_val<uint32_t>(i++);
     const uint32_t remaining_tiles_to_push = get_arg_val<uint32_t>(i++);
 
+#ifdef FUSED_RESIDUAL_CTA
+    // Fused residual: read this core's residual shard (the same tile pages as its output) into the residual CB for
+    // the compute kernel's final add.  Rows past the tensor end stay unread; they are never written out.
+    {
+        constexpr auto res_args = TensorAccessorArgs<FUSED_RESIDUAL_CTA>();
+        const uint32_t res_first = get_arg_val<uint32_t>(FUSED_DRAM_OUT_RT + 1);
+        const uint32_t res_npages = get_arg_val<uint32_t>(FUSED_DRAM_OUT_RT + 2);
+        const uint32_t res_addr = get_arg_val<uint32_t>(FUSED_DRAM_OUT_RT + 3);
+        const uint32_t res_page_bytes = get_tile_size(FUSED_RESIDUAL_CB);
+        const auto res_src = TensorAccessor(res_args, res_addr, res_page_bytes);
+        cb_reserve_back(FUSED_RESIDUAL_CB, FUSED_OUT_NTILES);
+        uint32_t res_dst = get_write_ptr(FUSED_RESIDUAL_CB);
+        for (uint32_t p = 0; p < res_npages; ++p, res_dst += res_page_bytes) {
+            noc_async_read_page(res_first + p, res_src, res_dst);
+        }
+        noc_async_read_barrier();
+        cb_push_back(FUSED_RESIDUAL_CB, FUSED_OUT_NTILES);
+    }
+#endif
     constexpr auto weights_mcast_args = dataflow_kernel_lib::McastArgs<
         get_named_compile_time_arg_val("weights_mcast_ct_offset"),
         get_named_compile_time_arg_val("weights_mcast_rt_offset")>();
