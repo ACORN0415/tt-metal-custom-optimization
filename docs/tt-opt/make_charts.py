@@ -21,7 +21,7 @@ def speedup():
             ("matmul K=48", 3.2), ("SPPF maxpool @640", 3.1), ("C2f 블록 @80 전체", 4.63),
             ("YOLOv8n conv 20개 (120코어)", 2.75), ("YOLOv8n conv 20개 (20코어)", 2.60), ("matmul K=40", 2.5),
             ("3x3 conv DRAM 입력 @80", 2.86), ("1x1 conv 6개 + SiLU (120코어)", 1.92), ("1x1 conv 6개 + SiLU (20코어)", 1.56),
-            ("SPPF 블록 @10", 1.20)]
+            ("SPPF 블록 @10", 1.24)]
     L, W, top, rh = 250, 420, 56, 26
     mx = 32.0; sx = lambda v: W * v / mx
     b = f"<text x='16' y='44' font-size='12' fill='{INK2}'>원본 대비 몇 배 빠른가 (ttsim 시뮬레이터 클럭, 클수록 좋음)</text>"
