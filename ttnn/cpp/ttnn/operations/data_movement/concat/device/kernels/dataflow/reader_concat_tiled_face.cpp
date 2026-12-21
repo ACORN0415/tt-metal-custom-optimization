@@ -41,41 +41,46 @@ void kernel_main() {
     DataflowBuffer dfb_out(cb_out);
     const uint32_t tile_bytes = get_tile_size(cb_out);
     Noc noc;
-    // The CB holds exactly two bands (2 * out_wt tiles) and each band reserves out_wt tiles, so band b always lands
-    // in the same half of the CB as band b-2.  Zero halves sit at fixed positions and nothing else writes them,
-    // so they only need filling during the first two bands.
-    for (uint32_t b = 0; b < num_bands; ++b) {
-        const uint32_t band = band_start + b;
-        dfb_out.reserve_back(out_wt);
-        const uint32_t l1_band = dfb_out.get_write_ptr();
-        for (uint32_t ot = 0; ot < out_wt; ++ot) {
-            const uint32_t l1_tile = l1_band + ot * tile_bytes;
-            for (uint32_t h = 0; h < 2; ++h) {
-                const uint32_t e = half_map[2 * ot + h];
-                for (uint32_t fr = 0; fr < 2; ++fr) {  // fr 0: top faces, 1: bottom faces
-                    const uint32_t dst = l1_tile + (fr * 2 + h) * face_bytes;
-                    if (e == 0xFFFFFFFFu) {
-                        if (b < 2) {
-                            volatile tt_l1_ptr uint32_t* z = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst);
-                            for (uint32_t k = 0; k < face_bytes / 4; ++k) {
-                                z[k] = 0;
+    // Bands are handed to the writer BANDS_PER_CHUNK at a time: one read barrier per chunk.  Padding halves are
+    // NoC-copied from the core's zero region (a face is at most MEM_ZEROS_SIZE bytes for 16-bit data), so their
+    // position in the CB does not matter.
+    const uint64_t zeros = get_noc_addr(MEM_ZEROS_BASE);
+    for (uint32_t b0 = 0; b0 < num_bands; b0 += BANDS_PER_CHUNK) {
+        const uint32_t nb = num_bands - b0 < BANDS_PER_CHUNK ? num_bands - b0 : BANDS_PER_CHUNK;
+        dfb_out.reserve_back(nb * out_wt);
+        uint32_t l1_tile = dfb_out.get_write_ptr();
+        for (uint32_t b = 0; b < nb; ++b) {
+            const uint32_t band = band_start + b0 + b;
+            for (uint32_t ot = 0; ot < out_wt; ++ot, l1_tile += tile_bytes) {
+                for (uint32_t h = 0; h < 2; ++h) {
+                    const uint32_t e = half_map[2 * ot + h];
+                    for (uint32_t fr = 0; fr < 2; ++fr) {  // fr 0: top faces, 1: bottom faces
+                        const uint32_t dst = l1_tile + (fr * 2 + h) * face_bytes;
+                        if (e == 0xFFFFFFFFu) {
+                            if constexpr (face_bytes <= MEM_ZEROS_SIZE) {
+                                noc_async_read(zeros, dst, face_bytes);
+                            } else {
+                                volatile tt_l1_ptr uint32_t* z = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst);
+                                for (uint32_t k = 0; k < face_bytes / 4; ++k) {
+                                    z[k] = 0;
+                                }
                             }
+                            continue;
                         }
-                        continue;
+                        const uint32_t i = e >> 16;
+                        const uint32_t tile = (e >> 1) & 0x7FFF;
+                        const uint32_t src_half = e & 1;
+                        noc.async_read(
+                            accessors[i],
+                            CoreLocalMem<uint8_t>(dst),
+                            face_bytes,
+                            {.page_id = band * wt[i] + tile, .offset_bytes = (fr * 2 + src_half) * face_bytes},
+                            {});
                     }
-                    const uint32_t i = e >> 16;
-                    const uint32_t tile = (e >> 1) & 0x7FFF;
-                    const uint32_t src_half = e & 1;
-                    noc.async_read(
-                        accessors[i],
-                        CoreLocalMem<uint8_t>(dst),
-                        face_bytes,
-                        {.page_id = band * wt[i] + tile, .offset_bytes = (fr * 2 + src_half) * face_bytes},
-                        {});
                 }
             }
         }
         noc.async_read_barrier();
-        dfb_out.push_back(out_wt);
+        dfb_out.push_back(nb * out_wt);
     }
 }

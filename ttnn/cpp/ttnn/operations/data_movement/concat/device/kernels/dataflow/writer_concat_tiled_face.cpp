@@ -21,16 +21,17 @@ void kernel_main() {
     const uint32_t tile_bytes = get_tile_size(cb_out);
     DataflowBuffer dfb_out(cb_out);
     Noc noc;
-    for (uint32_t b = 0; b < num_bands; ++b) {
-        const uint32_t first = (band_start + b) * out_wt;
-        dfb_out.wait_front(out_wt);
+    for (uint32_t b0 = 0; b0 < num_bands; b0 += BANDS_PER_CHUNK) {
+        const uint32_t nb = num_bands - b0 < BANDS_PER_CHUNK ? num_bands - b0 : BANDS_PER_CHUNK;
+        const uint32_t first = (band_start + b0) * out_wt;  // the chunk's bands are consecutive output pages
+        dfb_out.wait_front(nb * out_wt);
         uint32_t l1 = dfb_out.get_read_ptr();
-        for (uint32_t t = 0; t < out_wt; ++t) {
+        for (uint32_t t = 0; t < nb * out_wt; ++t) {
             noc.async_write(CoreLocalMem<uint8_t>(l1), s, tile_bytes, {}, {.page_id = first + t});
             l1 += tile_bytes;
         }
         noc.async_writes_flushed();
-        dfb_out.pop_front(out_wt);
+        dfb_out.pop_front(nb * out_wt);
     }
     noc.async_write_barrier();
 }

@@ -225,9 +225,13 @@ ProgramDescriptor ConcatTiledUnalignedProgramFactory::create_descriptor(
                 }
             }
             constexpr uint32_t cb_face = tt::CBIndex::c_16;
+            // Bands per reader/writer hand-off: up to 8 output tiles, so one read barrier covers several bands
+            // (one band per barrier made the per-band wait dominate small outputs).
+            const uint32_t bands_per_chunk =
+                std::max<uint32_t>(1, std::min<uint32_t>(std::max<uint32_t>(nbands_per_core, 1), 8 / std::max<uint32_t>(g.out_wt, 1)));
             ProgramDescriptor fdesc;
             fdesc.cbs.push_back(CBDescriptor{
-                .total_size = 2 * g.out_wt * tile_bytes,  // exactly two bands (see reader)
+                .total_size = 2 * bands_per_chunk * g.out_wt * tile_bytes,  // two chunks (double buffer)
                 .core_ranges = all_cores,
                 .format_descriptors = {{CBFormatDescriptor{
                     .buffer_index = static_cast<uint8_t>(cb_face),
@@ -247,6 +251,7 @@ ProgramDescriptor ConcatTiledUnalignedProgramFactory::create_descriptor(
                 rd.core_ranges = all_cores;
                 rd.compile_time_args = std::move(ct);
                 rd.config = ReaderConfigDescriptor{};
+                rd.defines.emplace_back("BANDS_PER_CHUNK", std::to_string(bands_per_chunk));
             }
             KernelDescriptor wr;
             {
@@ -256,6 +261,7 @@ ProgramDescriptor ConcatTiledUnalignedProgramFactory::create_descriptor(
                     "ttnn/cpp/ttnn/operations/data_movement/concat/device/kernels/dataflow/writer_concat_tiled_face.cpp";
                 wr.source_type = KernelDescriptor::SourceType::FILE_PATH;
                 wr.core_ranges = all_cores;
+                wr.defines.emplace_back("BANDS_PER_CHUNK", std::to_string(bands_per_chunk));
                 wr.compile_time_args = std::move(ct);
                 wr.config = WriterConfigDescriptor{};
             }
