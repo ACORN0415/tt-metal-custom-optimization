@@ -867,7 +867,13 @@ Result conv2d_DRAM(
         conv_config.enable_kernel_stride_folding = false;
     }
     const ttnn::Tensor& weight_tensor = pre_folded_weight.has_value() ? pre_folded_weight.value() : weight_tensor_arg;
-    if (!is_device_tensor(input_tensor_on_device)) {
+    // A host input (e.g. the host-folded stem image) stays on the host for the direct single-slice path below:
+    // conv2d_L1 then uploads it straight into its sharded layout instead of DRAM + an interleaved-to-sharded copy
+    // (ttsim, 20 cores, YOLOv8n stem @320: that copy was 145k of a 165k conv).  TT_CONV_STEM_HOST_SHARD=0 disables.
+    const char* host_env = std::getenv("TT_CONV_STEM_HOST_SHARD");
+    const bool keep_host_input = !is_device_tensor(input_tensor_on_device) && !mm_conv &&
+                                 (host_env == nullptr || std::string_view(host_env) != "0");
+    if (!is_device_tensor(input_tensor_on_device) && !keep_host_input) {
         input_tensor_on_device =
             ttnn::operations::core::to_device(input_tensor_on_device, device, ttnn::DRAM_MEMORY_CONFIG);
     }
@@ -918,9 +924,11 @@ Result conv2d_DRAM(
     }
 
     const auto unflattened_input_shape = ttnn::Shape{batch_size, input_height, input_width, in_channels};
-    TT_FATAL(input_tensor_on_device.memory_config().is_dram(), "Conv DRAM expects the input tensor to be in DRAM.");
     TT_FATAL(
-        input_tensor_on_device.memory_config().memory_layout() == TensorMemoryLayout::INTERLEAVED,
+        keep_host_input || input_tensor_on_device.memory_config().is_dram(),
+        "Conv DRAM expects the input tensor to be in DRAM.");
+    TT_FATAL(
+        keep_host_input || input_tensor_on_device.memory_config().memory_layout() == TensorMemoryLayout::INTERLEAVED,
         "Input Tensor to Conv DRAM should be in Interleaved Memory Layout");
 
     ttnn::Tensor dram_output_tensor = ttnn::create_device_tensor(
@@ -996,6 +1004,10 @@ Result conv2d_DRAM(
         auto out = slice_attr.run_L1_op(input_tensor_on_device, {0, 0}, {output_height, output_width});
         dram_output_tensor = out[0].memory_config() == dram_mc ? out[0] : ttnn::to_memory_config(out[0], dram_mc);
     } else {
+        if (!is_device_tensor(input_tensor_on_device)) {
+            input_tensor_on_device =
+                ttnn::operations::core::to_device(input_tensor_on_device, device, ttnn::DRAM_MEMORY_CONFIG);
+        }
         input_tensor_on_device =
             ttnn::reshape(input_tensor_on_device, unflattened_input_shape, unflattened_input_shape);
         std::vector<std::reference_wrapper<Tensor>> output_tensors = {std::ref(dram_output_tensor)};

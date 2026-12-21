@@ -1748,10 +1748,18 @@ ttnn::Tensor fold_tensor(
     if (!ttnn::is_device_tensor(tensor) && tensor.layout() == Layout::ROW_MAJOR &&
         (tensor.dtype() == DataType::BFLOAT16 || tensor.dtype() == DataType::FLOAT32) &&
         tensor.logical_shape().volume() == (uint64_t)batch_size * input_height * input_width * in_channels) {
-        return ttnn::to_device(
-            fold_host_input_nhwc(tensor, stride, padding_n4, batch_size, input_height, input_width, in_channels),
-            device,
-            ttnn::DRAM_MEMORY_CONFIG);
+        auto folded = fold_host_input_nhwc(tensor, stride, padding_n4, batch_size, input_height, input_width, in_channels);
+        // Keep the folded tensor on the host: the conv then uploads it straight into its sharded layout
+        // (shard_or_reshard's host path) instead of DRAM followed by an interleaved-to-sharded copy, which is slow for
+        // the narrow, unaligned sticks of a folded image (ttsim, 20 cores, YOLOv8n stem @320: 145k of a 165k conv).
+        // TT_CONV_STEM_HOST_SHARD=0 uploads to DRAM as before.
+        const char* env = std::getenv("TT_CONV_STEM_HOST_SHARD");
+        if (env == nullptr || std::string_view(env) != "0") {
+            // flattened [1, 1, N*H*W, C], as conv2d_DRAM's direct single-slice path expects
+            const auto& fs = folded.logical_shape();
+            return folded.reshape(ttnn::Shape({1, 1, fs[0] * fs[1] * fs[2], fs[3]}));
+        }
+        return ttnn::to_device(folded, device, ttnn::DRAM_MEMORY_CONFIG);
     }
 
     // Move to device if needed
