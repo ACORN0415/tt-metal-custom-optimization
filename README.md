@@ -130,6 +130,5 @@ TT_CONV_HALO_FUSED_INPUT=0 python3 my_model.py
 2. avg pool 은 일부 구성(290채널, 3x3/s2, count_include_pad=False)에서 아직 출력 버퍼를 넘쳐 써서 Move 를 유지합니다.
 3. 13·14번은 HEIGHT 샤딩 conv 에만 적용됩니다. BLOCK·WIDTH 샤딩과 activation reuse 경로는 원래대로 복사 연산을 씁니다.
 4. K 나머지가 16 보다 큰 matmul(K=56: 3,509, K=64 는 1,466)은 아직 CPU 로 0 을 채웁니다. 블록 끝으로 모으기와 NoC 복사 두 방법을 시도했으나 효과가 없거나 더 느렸습니다.
-5. `prepare_conv2d_weights.cpp` 의 `(dtype != BFP8) || (dtype != BFP4)` 는 항상 참인 원본 버그로, 아직 고치지 않았습니다.
 
 그래프는 `python3 docs/tt-opt/make_charts.py` 로 다시 만들 수 있습니다.
