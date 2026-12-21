@@ -1,7 +1,7 @@
 # tt-opt — Blackhole(TensixNeo)용 tt-metal 최적화 브랜치
 
 [tenstorrent/tt-metal](https://github.com/tenstorrent/tt-metal) 위에 YOLO 계열 비전 모델이 많이 쓰는 연산
-(conv2d, concat, slice, max_pool2d, matmul)을 빠르게 만드는 패치 19개(+ 정확성 보완 1개)를 얹은 브랜치입니다.
+(conv2d, concat, slice, max_pool2d, matmul)을 빠르게 만드는 패치 27개(+ 정확성 보완 1개)를 얹은 브랜치입니다.
 원본 README 는 [README.upstream.md](README.upstream.md) 에 있습니다.
 
 - 기준 커밋: `4c605266` (upstream main)
@@ -14,12 +14,12 @@
 
 | 대상 (20코어) | 원본 | tt-opt | 배수 |
 |---|---:|---:|---:|
-| **YOLOv8n 전체 forward @320 (호스트 입력)** | 1,626,112* | 282,112 | **5.76×** |
+| **YOLOv8n 전체 forward @320 (호스트 입력)** | 1,626,112* | 233,984 | **6.95×** |
 | **YOLOv8n C2f 블록 @80 전체** | 136,105 | 29,366 | **4.63×** |
 | YOLOv8n conv 20개 레이어 @320 | 981,583 | 377,956 | 2.60× |
 | 같은 것, 120코어 | 454,142 | 165,397 | 2.75× |
 
-- \* 전체 모델의 기준값은 순수 원본이 아니라 "환경변수로 끌 수 있는 패치를 모두 끈" 같은 빌드입니다(1·2·10·11·15번은 켜진 채). 연산 수 375 → 117, 출력 PCC 0.99998 이상. 벤치: `bench/yolo.py`(무작위 가중치, 백본+SPPF+넥+검출 헤드).
+- \* 전체 모델의 기준값은 순수 원본이 아니라 "환경변수로 끌 수 있는 패치를 모두 끈" 같은 빌드입니다(1·2·10·11·15번은 켜진 채). 연산 수 375 → 98, 출력 PCC 0.99998 이상. 벤치: `bench/yolo.py`(무작위 가중치, 백본+SPPF+넥+검출 헤드).
 - 단위는 모두 **시뮬레이터 클럭**입니다(2장 참고). 실제 칩의 시간과 같지 않습니다.
 - 결과가 원본과 비트 단위로 같은 패치는 표에 "비트 동일"로 적었습니다. 나머지는 PCC(상관계수) 0.9998 이상입니다.
 
@@ -58,6 +58,12 @@
 | 18 | `db192a65` | max_pool2d | 채널이 8타일로 나누어떨어지지 않으면 마지막 블록을 8타일 폭으로 써 출력 버퍼를 넘침(원본 버그). halo 뒤 Move | 마지막 블록을 실제 폭으로 다시 초기화(버그 수정). max pool 은 가장 낮은 L1 버퍼 아래 공간이 추정치의 2배 이상이면 Move 생략 | SPPF @10 32,255 → 31,231 | `TT_POOL_HALO_MOVE=1` |
 | 19 | `ee03cb9d` | 입력(stem) conv | 호스트에서 접은 입력을 DRAM 에 올린 뒤 장치에서 샤딩(행 24바이트, 느린 경로) | 접은 입력을 평탄한 호스트 텐서로 두고 L1 conv 가 샤딩된 형태로 바로 업로드 | stem 3→16 @320 약 165k → 17.7k (비트 동일) | `TT_CONV_STEM_HOST_SHARD=0` |
 | 20 | `b6e417e9` | halo → conv | 3×3 conv 마다 별도 halo 연산(untilize + gather) | conv 의 읽기·쓰기·계산 커널이 halo 일을 먼저 하고 세마포로 코어 간 완료 확인 | YOLO 292,096 → 282,112, 연산 155 → 117 (출력 비트 동일) | `TT_CONV_FUSED_HALO=0` |
+| 21 | `d352e753` | tilize_with_val_padding | 패딩 행을 CPU 가 4바이트씩 채움(400×256 bf16 의 절반이 패딩) | 0 패딩은 L1 의 0 영역에서 NoC 로 복사 | 7,941 → 2,050 (같은 결과) | — |
+| 22 | `b2d42b72` | 20번 halo 단계 | 입력 샤드를 다 읽은 뒤 untilize 시작 | 첫 블록만 먼저 읽어 넘기고 나머지를 읽음 | conv 당 0~280 감소 (비트 동일) | — |
+| 23 | `354dc855` | 업샘플 (넥) | untilize → upsample → tilize 세 연산 | `ttnn.upsample_tiled`: 한 프로그램에서 입력 타일 행을 풀고, 출력 행마다 채널 전체를 한 번에 복사해 다시 타일화 | 10×10×256 5,632 → 2,315, 20×20×128 8,448 → 3,858 (비트 동일) | 새 API |
+| 24 | `07be7fa6` | C2f concat·slice | 각 conv 출력을 slice 로 나누고 concat 으로 다시 붙임 | `ttnn.conv2d(output_tensor=, output_channel_offset=)`: 3×3 conv(14번 쓰기 경로)와 1×1 conv(matmul `out_column_offset`, 1D·2D)가 concat 버퍼의 채널 구간에 바로 씀. 모델 쪽은 concat([y, …]) 로 앞 절반 slice 제거 | YOLO 275,968 → 250,112, concat 14 → 6, slice 15 → 9 (비트 동일) | 새 API |
+| 25 | `07be7fa6` | 입력(stem) conv | 19번: 접은 입력을 샤딩해 sliding-window conv | 채널 ≤ 4 인 호스트 이미지는 호스트에서 im2col(3×3×3 → 32열) 후 matmul 한 번 | stem 16.7k → 약 2.1k, YOLO 250,112 → 234,752 (PCC 0.99999) | `TT_CONV_STEM_HOST_IM2COL=0` |
+| 26 | `07be7fa6` | 1×1 conv matmul | 자동 설정 | 코어당 출력 타일 행 ≥ 2 면 1D in1 멀티캐스트, K(≤ 6타일) 전체를 한 블록으로 | 80×80 32→32 1,290 → 1,094, 40×40 192→64 1,769 → 1,324 (비트 동일) | `TT_CONV_MM_TALL_1D=0` |
 
 ### conv 하나가 어떻게 바뀌었나 (8·12·13·14번)
 

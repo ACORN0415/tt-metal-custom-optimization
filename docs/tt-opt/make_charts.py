@@ -17,8 +17,8 @@ def bar(x, y, w, h, color, r=4):
     return (f"<path d='M{x},{y} H{x+w-r} Q{x+w},{y} {x+w},{y+r} V{y+h-r} Q{x+w},{y+h} {x+w-r},{y+h} H{x} Z' fill='{color}'/>")
 
 def speedup():
-    rows = [("YOLOv8n 전체 @320 *", 5.57), ("slice 16채널 분할 @80", 31.2), ("concat 80x80 [16,16,16]", 10.1), ("stem conv 3→16 @320", 3.57),
-            ("matmul K=48", 3.2), ("SPPF maxpool @640", 3.1), ("C2f 블록 @80 전체", 4.63),
+    rows = [("YOLOv8n 전체 @320 *", 6.95), ("slice 16채널 분할 @80", 31.2), ("concat 80x80 [16,16,16]", 10.1), ("stem conv 3→16 @320", 3.57),
+            ("matmul K=48", 3.2), ("tilize 400행 패딩", 3.87), ("upsample 20x20x128", 2.19), ("SPPF maxpool @640", 3.1), ("C2f 블록 @80 전체", 4.63),
             ("YOLOv8n conv 20개 (120코어)", 2.75), ("YOLOv8n conv 20개 (20코어)", 2.60), ("matmul K=40", 2.5),
             ("3x3 conv DRAM 입력 @80", 2.86), ("1x1 conv 6개 + SiLU (120코어)", 1.92), ("1x1 conv 6개 + SiLU (20코어)", 1.56),
             ("SPPF 블록 @10", 1.24)]
