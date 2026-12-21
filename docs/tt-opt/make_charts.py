@@ -18,9 +18,9 @@ def bar(x, y, w, h, color, r=4):
 
 def speedup():
     rows = [("slice 16채널 분할 @80", 19.5), ("concat 80x80 [16,16,16]", 7.5), ("stem conv 3→16 @320", 3.57),
-            ("matmul K=48", 3.2), ("SPPF maxpool @640", 3.1), ("C2f 블록 @80 전체", 3.80),
+            ("matmul K=48", 3.2), ("SPPF maxpool @640", 3.1), ("C2f 블록 @80 전체", 3.97),
             ("YOLOv8n conv 20개 (120코어)", 2.75), ("YOLOv8n conv 20개 (20코어)", 2.60), ("matmul K=40", 2.5),
-            ("3x3 conv DRAM 입력 @80", 2.48), ("1x1 conv 6개 + SiLU (120코어)", 1.92), ("1x1 conv 6개 + SiLU (20코어)", 1.56),
+            ("3x3 conv DRAM 입력 @80", 2.86), ("1x1 conv 6개 + SiLU (120코어)", 1.92), ("1x1 conv 6개 + SiLU (20코어)", 1.56),
             ("SPPF 블록 @10", 1.12)]
     L, W, top, rh = 250, 420, 56, 26
     mx = 20.0; sx = lambda v: W * v / mx
@@ -38,7 +38,7 @@ def speedup():
     open(f"{OUT}/speedup.svg", "w").write(svg(L + W + 60, top + rh * len(rows) + 30, b, "항목별 속도 향상"))
 
 def c2f_progress():
-    rows = [("원본", 136105), ("1~8번", 44032), ("9~11번", 38912), ("12번", 38147), ("13번", 35838)]
+    rows = [("원본", 136105), ("1~8번", 44032), ("9~11번", 38912), ("12번", 38147), ("13번", 35838), ("14번", 34302)]
     L, H, top, bw, gap = 70, 240, 60, 70, 34
     mx = 140000; sy = lambda v: H * v / mx
     b = f"<text x='16' y='44' font-size='12' fill='{INK2}'>YOLOv8n C2f 블록 @80, 20코어 — 패치를 쌓을 때마다의 전체 클럭 (작을수록 좋음)</text>"
@@ -54,12 +54,12 @@ def c2f_progress():
         b += f"<text x='{x+bw/2}' y='{y-6}' font-size='12' fill='{INK}' text-anchor='middle'>{v:,}</text>"
         b += f"<text x='{x+bw/2}' y='{base+18}' font-size='12' fill='{INK}' text-anchor='middle'>{n}</text>"
     b += f"<line x1='{L}' y1='{base}' x2='{L+len(rows)*(bw+gap)}' y2='{base}' stroke='{INK2}'/>"
-    b += f"<text x='{L+len(rows)*(bw+gap)-4}' y='{top-2}' font-size='12' fill='{INK}' text-anchor='end'>136,105 → 35,838 (3.80×)</text>"
+    b += f"<text x='{L+len(rows)*(bw+gap)-4}' y='{top-2}' font-size='12' fill='{INK}' text-anchor='end'>136,105 → 34,302 (3.97×)</text>"
     open(f"{OUT}/c2f_progress.svg", "w").write(svg(L + len(rows) * (bw + gap) + 30, base + 34, b, "C2f 블록 누적 개선"))
 
 def conv_ops():
     ops = ["InterleavedToSharded", "Halo", "Move", "Conv2d", "ShardedToInterleaved"]
-    rows = [("12·13번 전", [1136, 1211, 720, 3259, 1274]), ("13번 후", [0, 1321, 0, 3437, 1306])]
+    rows = [("12번 전", [1136, 1211, 720, 3259, 1274]), ("13번 후", [0, 1321, 0, 3437, 1306]), ("14번 후", [0, 1321, 0, 3843, 0])]
     L, W, top, rh = 110, 520, 84, 40
     mx = 8000; sx = lambda v: W * v / mx
     b = f"<text x='16' y='44' font-size='12' fill='{INK2}'>C2f 안의 3x3 conv 16→16 @80 하나, DRAM 입력, 20코어 — 연산별 클럭</text>"
@@ -77,11 +77,11 @@ def conv_ops():
             if w > 44: b += f"<text x='{x+w/2-1}' y='{y+rh/2+4}' font-size='11' fill='#ffffff' text-anchor='middle'>{v:,}</text>"
             x += w
         b += f"<text x='{x+6}' y='{y+rh/2+4}' font-size='12' font-weight='600' fill='{INK}'>{sum(segs):,}</text>"
-    end = top + 2 * (rh + 14)
+    end = top + len(rows) * (rh + 14)
     for t in range(0, 8001, 2000):
         X = L + sx(t)
         b += f"<text x='{X}' y='{end+8}' font-size='11' fill='{INK2}' text-anchor='middle'>{t//1000}k</text>"
-    open(f"{OUT}/conv_ops.svg", "w").write(svg(L + W + 80, end + 24, b, "conv 하나의 연산 구성: 복사 연산 두 개 제거"))
+    open(f"{OUT}/conv_ops.svg", "w").write(svg(L + W + 80, end + 24, b, "conv 하나의 연산 구성: 복사 연산 세 개 제거"))
 
 def matmul_k():
     rows = [("K=16", 1025, None), ("K=40", 10742, 4346), ("K=48", 7433, 2312), ("K=56", None, 3509), ("K=64", 1466, None)]
