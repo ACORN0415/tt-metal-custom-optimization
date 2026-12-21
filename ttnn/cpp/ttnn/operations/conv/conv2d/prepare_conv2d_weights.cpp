@@ -189,7 +189,7 @@ Tensor create_tensor_from_owned_buffer(
         }
     } else {
         TT_FATAL(
-            (output_dtype != DataType::BFLOAT8_B) || (output_dtype != DataType::BFLOAT4_B),
+            (output_dtype != DataType::BFLOAT8_B) && (output_dtype != DataType::BFLOAT4_B),
             "Unsupported output datatype");
     }
     auto rm_tensor = Tensor(std::move(buf), output_shape, output_dtype, Layout::ROW_MAJOR);
