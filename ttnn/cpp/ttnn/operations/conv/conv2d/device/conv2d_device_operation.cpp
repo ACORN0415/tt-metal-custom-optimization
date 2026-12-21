@@ -110,7 +110,7 @@ void Conv2dDeviceOperation::validate_on_program_cache_miss(
         const auto& r = *tensor_args.residual;
         TT_FATAL(
             tensor_args.dram_out.has_value() && r.layout() == Layout::TILE && !r.memory_config().is_sharded() &&
-                r.dtype() == args.dtype && r.padded_shape() == tensor_args.dram_out->padded_shape(),
+                r.dtype() == args.dtype && r.padded_shape()[-2] == tensor_args.dram_out->padded_shape()[-2] && r.padded_shape()[-1] == tt::round_up(args.output_channels, tt::constants::TILE_WIDTH),
             "conv2d residual: needs dram_out and an interleaved TILE tensor of the output's dtype and shape");
     }
     if (args.untilize_out) {
@@ -229,7 +229,8 @@ Tensor conv2d(
     const std::optional<Tensor>& dram_out,
     const std::optional<Tensor>& residual,
     const std::optional<Tensor>& halo_input,
-    const std::optional<tt::tt_metal::MemoryConfig>& halo_input_memory_config) {
+    const std::optional<tt::tt_metal::MemoryConfig>& halo_input_memory_config,
+    uint32_t dram_out_column_offset) {
     using OperationType = Conv2dDeviceOperation;
 
     TT_FATAL(b.layout() == Layout::TILE, "Weights should be in TILE layout.");
@@ -254,6 +255,7 @@ Tensor conv2d(
         .config_tensors_in_dram = config_tensors_in_dram,
         .force_split_reader = force_split_reader,
         .halo_input_memory_config = halo_input_memory_config,
+        .dram_out_column_offset = dram_out_column_offset,
     };
     auto tensor_args = OperationType::tensor_args_t{
         .a = a,

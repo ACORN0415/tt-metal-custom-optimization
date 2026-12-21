@@ -59,6 +59,9 @@ struct MatmulParams {
     // manager that lays those out is part of the program-cache key, and a program built under one manager
     // is not reused under another that may split its boxes. Manager ids are never reused.
     std::optional<tt::tt_metal::SubDeviceManagerId> gather_in0_sub_device_manager_id = std::nullopt;
+    // Write the output into this tile-aligned column of a wider interleaved optional output tensor (e.g. a concat
+    // buffer) instead of a tensor of exactly the output's width.  2D multicast program config only.
+    std::optional<uint32_t> out_column_offset = std::nullopt;
 };
 
 struct MatmulInputs {

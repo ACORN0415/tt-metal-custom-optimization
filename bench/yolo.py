@@ -15,23 +15,43 @@ def conv(name, x, H, W, C, K, k, s):
         b = ttnn.from_torch((torch.randn(1, 1, 1, K) * .1).bfloat16(), ttnn.bfloat16)
         convs[key] = (w, b, None)
     w, b, _ = convs[key]
-    def run(t, r=None):
+    def run(t, r=None, o=None):
+        extra = dict(output_tensor=o[0], output_channel_offset=o[1]) if o is not None else {}
         out, [wd, bd] = ttnn.conv2d(input_tensor=t, weight_tensor=w, bias_tensor=b, return_weights_and_bias=True,
-                                     residual_tensor=r, **kw)
+                                     residual_tensor=r, **kw, **extra)
         convs[key] = (wd, bd, None)
         return out
     Ho, Wo = (H + 2 * pad - k) // s + 1, (W + 2 * pad - k) // s + 1
     return run, Ho, Wo
-def C(name, x, H, W, c1, c2, k=3, s=1, r=None):
+def C(name, x, H, W, c1, c2, k=3, s=1, r=None, o=None):
     f, Ho, Wo = conv(name, x, H, W, c1, c2, k, s)
-    return f(x, r), Ho, Wo
+    return f(x, r, o), Ho, Wo
 def tile(t):
     return t if t.layout == ttnn.TILE_LAYOUT else ttnn.to_layout(t, ttnn.TILE_LAYOUT)
 def c2f(name, x, H, W, c1, c2, n, shortcut):
     c = c2 // 2
+    if os.environ.get("C2F_CAT", "1") == "1" and all((2 + i) * c % 32 == 0 for i in range(n)):
+        # The convs write straight into the concat buffer (conv2d output_tensor); only the halves that feed the
+        # bottlenecks are sliced out.
+        cat = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, H * W, (2 + n) * c]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev,
+                                             ttnn.DRAM_MEMORY_CONFIG)
+        C(name + ".cv1", x, H, W, c1, 2 * c, 1, o=(cat, 0))
+        prev = ttnn.slice(cat, [0, 0, 0, c], [1, 1, H * W, 2 * c])
+        for i in range(n):
+            t, _, _ = C(f"{name}.m{i}.cv1", prev, H, W, c, c, 3)
+            off = (2 + i) * c
+            C(f"{name}.m{i}.cv2", tile(t), H, W, c, c, 3, r=prev if (shortcut and USE_RES) else None, o=(cat, off))
+            if shortcut and not USE_RES:
+                raise RuntimeError("C2F_CAT needs RES=1")
+            if i + 1 < n:
+                prev = ttnn.slice(cat, [0, 0, 0, off], [1, 1, H * W, off + c])
+        out, _, _ = C(name + ".cv2", cat, H, W, (2 + n) * c, c2, 1)
+        return tile(out)
     y, _, _ = C(name + ".cv1", x, H, W, c1, 2 * c, 1)
     y = tile(y)
-    parts = [ttnn.slice(y, [0, 0, 0, 0], [1, 1, H * W, c]), ttnn.slice(y, [0, 0, 0, c], [1, 1, H * W, 2 * c])]
+    # concat([y[:, :c], y[:, c:], ...]) == concat([y, ...]): only the second half is needed as a tensor.
+    whole = os.environ.get("C2F_WHOLE", "1") == "1"
+    parts = ([y] if whole else [ttnn.slice(y, [0, 0, 0, 0], [1, 1, H * W, c])]) + [ttnn.slice(y, [0, 0, 0, c], [1, 1, H * W, 2 * c])]
     for i in range(n):
         t, _, _ = C(f"{name}.m{i}.cv1", parts[-1], H, W, c, c, 3)
         if shortcut and USE_RES:
@@ -40,7 +60,7 @@ def c2f(name, x, H, W, c1, c2, n, shortcut):
             t, _, _ = C(f"{name}.m{i}.cv2", tile(t), H, W, c, c, 3)
             if shortcut: t = ttnn.add(tile(t), parts[-1])
         parts.append(tile(t))
-    cat = ttnn.concat(parts, dim=-1)
+    cat = ttnn.concat(parts[:1] + parts[2:] if whole else parts, dim=-1)
     out, _, _ = C(name + ".cv2", cat, H, W, (2 + n) * c, c2, 1)
     return tile(out)
 def sppf(x, H, W, c1, c2):
@@ -53,6 +73,8 @@ def sppf(x, H, W, c1, c2):
     out, _, _ = C("sppf.cv2", ttnn.concat([tile(p) for p in ps], dim=-1), H, W, 4 * c, c2, 1)
     return tile(out)
 def up(x, H, W, Cc):
+    if os.environ.get("UPTILED", "1") == "1":
+        return ttnn.upsample_tiled(tile(x), 1, H, W, [2, 2], memory_config=ttnn.DRAM_MEMORY_CONFIG)
     t = ttnn.reshape(ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT), [1, H, W, Cc])
     t = ttnn.upsample(t, 2)
     return tile(ttnn.reshape(t, [1, 1, 4 * H * W, Cc]))
@@ -91,7 +113,7 @@ ops = [n["params"].get("name", "").split("::")[-1].replace("DeviceOperation", ""
 by = {}
 if len(ops) == len(segs):
     for o, sg in zip(ops, segs): by[o] = by.get(o, 0) + sg
-import collections; print("BYOP", json.dumps(sorted(by.items(), key=lambda kv: -kv[1])), len(ops), len(segs)); print("COUNT", dict(collections.Counter(ops))); print("SEGS", segs)
+json.dump(dict(ops=ops,segs=segs,all=[n["params"].get("name","") for n in g if n.get("node_type")=="function_start"]),open(f"/bench/yolo_prof_{os.environ.get('TAG','x')}.json","w")); import collections; print("BYOP", json.dumps(sorted(by.items(), key=lambda kv: -kv[1])), len(ops), len(segs)); print("COUNT", dict(collections.Counter(ops))); print("SEGS", segs)
 torch.save([ttnn.to_torch(o).float() for o in outs], f"/bench/yolo_out_{os.environ.get('TAG','x')}.pt")
 print("YOLO", json.dumps(dict(size=S, clocks=c, nops=len(segs))))
 ttnn.close_device(dev)

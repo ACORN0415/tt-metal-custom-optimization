@@ -72,6 +72,14 @@ namespace reuse_mcast_1d_optimized_helpers {
 // A rectangular multicast also reaches the unused tail of the final core row.
 // Bind the multicast DFB there so its L1 storage is reserved for this program.
 // These kernels perform no work and do not join the receiver handshake.
+// Output column window of the matmul being built (MatmulParams::out_column_offset), set around the
+// create_program_mcast_in0/in1_artifacts calls: 0 row tiles means rows of N tiles from column 0.
+struct OutWindow {
+    uint32_t row_tiles = 0;
+    uint32_t col_off = 0;
+};
+static thread_local OutWindow t_out_window;
+
 static void reserve_multicast_tail(
     Group<KernelSpec>& kernels,
     Group<WorkUnitSpec>& work_units,
@@ -3254,6 +3262,9 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
     const ttnn::PrefetcherPipeList& prefetcher_pipes = {},
     ttsl::optional_reference<const McastIn0Sparsity> sparsity = std::nullopt,
     const std::optional<operations::matmul::utilities::BatchBroadcast>& batch_broadcast = std::nullopt) {
+    // MatmulParams::out_column_offset (t_out_window): rows of out_row_tiles tiles, from column out_col_off.
+    const uint32_t out_row_tiles = t_out_window.row_tiles != 0 ? t_out_window.row_tiles : N;
+    const uint32_t out_col_off = t_out_window.col_off;
     using tt::tt_metal::num_cores_to_corerangeset_in_subcoregrids;
 
     // currently only support transpose of the full tile
@@ -4155,15 +4166,15 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
                     {"bcast_B", static_cast<uint32_t>(bcast_batch)},
                     {"batchB", use_sparsity ? sparsity->batchB : 0u},
                     {"out_tensor_stride_w", 1u},
-                    {"out_tensor_stride_h", N},
+                    {"out_tensor_stride_h", out_row_tiles},
                     {"out_tensor_next_subblock_stride_w", out_subblock_w},
-                    {"out_tensor_next_subblock_stride_h", out_subblock_h * N},
+                    {"out_tensor_next_subblock_stride_h", out_subblock_h * out_row_tiles},
                     {"out_tensor_next_w_dim_block_stride", out_block_w},
-                    {"out_tensor_next_h_dim_block_stride", out_block_h * N},
+                    {"out_tensor_next_h_dim_block_stride", out_block_h * out_row_tiles},
                     {"out_subblock_w", out_subblock_w},
                     {"out_subblock_h", out_subblock_h},
                     {"out_subblock_tile_count", out_subblock_w * out_subblock_h},
-                    {"MtNt", M * N},
+                    {"MtNt", M * out_row_tiles},
                     {"compact_output", use_sparsity ? static_cast<uint32_t>(sparsity->compact_output) : 0u},
                     {"num_active", use_sparsity ? sparsity->num_active : 0u},
                 },
@@ -4492,7 +4503,7 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
                 in1_sender_run_args.runtime_arg_values,
                 core,
                 {{"in1_tensor_start_tile_id", static_cast<uint32_t>(in1_tensor_start_tile_id_stride * output_idx_x)},
-                 {"out_tensor_start_tile_id", (output_idx_x * per_core_N) + (output_idx_y * per_core_M * N)},
+                 {"out_tensor_start_tile_id", (output_idx_x * per_core_N) + (output_idx_y * per_core_M * out_row_tiles) + out_col_off},
                  // padding args (READER)
                  {"last_block_w", last_x ? last_out_block_w : out_block_w},
                  // padding args (WRITER)
@@ -5386,6 +5397,9 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifac
     bool row_broadcast_bias = true,
     CoreCoord sub_device_start_core = {0, 0},
     const std::optional<operations::matmul::utilities::BatchBroadcast>& batch_broadcast = std::nullopt) {
+    // MatmulParams::out_column_offset (t_out_window): rows of out_row_tiles tiles, from column out_col_off.
+    const uint32_t out_row_tiles = t_out_window.row_tiles != 0 ? t_out_window.row_tiles : N;
+    const uint32_t out_col_off = t_out_window.col_off;
     // currently only support transpose of the full tile
     bool in0_transpose_tile = in0_tile.get_transpose_of_faces() && in0_tile.get_transpose_within_face();
     bool in1_transpose_tile = in1_tile.get_transpose_of_faces() && in1_tile.get_transpose_within_face();
@@ -5975,15 +5989,15 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifac
                     {"bcast_B", static_cast<uint32_t>(bcast_batch)},
                     {"batchB", 0u},
                     {"out_tensor_stride_w", 1u},
-                    {"out_tensor_stride_h", N},
+                    {"out_tensor_stride_h", out_row_tiles},
                     {"out_tensor_next_subblock_stride_w", out_subblock_w},
-                    {"out_tensor_next_subblock_stride_h", out_subblock_h * N},
+                    {"out_tensor_next_subblock_stride_h", out_subblock_h * out_row_tiles},
                     {"out_tensor_next_w_dim_block_stride", out_block_w},
-                    {"out_tensor_next_h_dim_block_stride", out_block_h * N},
+                    {"out_tensor_next_h_dim_block_stride", out_block_h * out_row_tiles},
                     {"out_subblock_w", out_subblock_w},
                     {"out_subblock_h", out_subblock_h},
                     {"out_subblock_tile_count", out_subblock_w * out_subblock_h},
-                    {"MtNt", M * N},
+                    {"MtNt", M * out_row_tiles},
                     {"compact_output", 0u},
                     {"num_active", 0u},
                 },
@@ -6061,15 +6075,15 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifac
                     {"batch", reuse_in0_in_dfb ? in1_B : in0_B},
                     {"out_block_num_tiles", out_block_tiles},
                     {"out_tensor_stride_w", 1u},
-                    {"out_tensor_stride_h", N},
+                    {"out_tensor_stride_h", out_row_tiles},
                     {"out_tensor_next_subblock_stride_w", out_subblock_w},
-                    {"out_tensor_next_subblock_stride_h", out_subblock_h * N},
+                    {"out_tensor_next_subblock_stride_h", out_subblock_h * out_row_tiles},
                     {"out_tensor_next_w_dim_block_stride", out_block_w},
-                    {"out_tensor_next_h_dim_block_stride", out_block_h * N},
+                    {"out_tensor_next_h_dim_block_stride", out_block_h * out_row_tiles},
                     {"out_subblock_w", out_subblock_w},
                     {"out_subblock_h", out_subblock_h},
                     {"out_subblock_tile_count", out_subblock_w * out_subblock_h},
-                    {"MtNt", M * N},
+                    {"MtNt", M * out_row_tiles},
                 },
             .hw_config = in1_writer_hw_config,
         };
@@ -6331,7 +6345,7 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifac
                 in1_sender_run_args.runtime_arg_values,
                 core,
                 {{"in1_tensor_start_tile_id", static_cast<uint32_t>(in1_tensor_start_tile_id_stride * output_idx_x)},
-                 {"out_tensor_start_tile_id", (output_idx_x * per_core_N) + (output_idx_y * per_core_M * N)},
+                 {"out_tensor_start_tile_id", (output_idx_x * per_core_N) + (output_idx_y * per_core_M * out_row_tiles) + out_col_off},
                  // padding args (READER)
                  {"last_block_w", last_x ? last_out_block_w : out_block_w},
                  // padding args (WRITER)
@@ -6361,7 +6375,7 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifac
             AddRuntimeArgsForNode(
                 in1_receiver_run_args.runtime_arg_values,
                 core,
-                {{"out_tensor_start_tile_id", (output_idx_x * per_core_N) + (output_idx_y * per_core_M * N)},
+                {{"out_tensor_start_tile_id", (output_idx_x * per_core_N) + (output_idx_y * per_core_M * out_row_tiles) + out_col_off},
                  {"out_num_nonzero_subblocks_h", out_block_h / out_subblock_h},
                  {"out_last_num_nonzero_subblocks_h",
                   last_y ? last_block_num_nonzero_subblocks_h : out_block_h / out_subblock_h},
@@ -6870,6 +6884,14 @@ ttnn::device_operation::ProgramArtifacts MatmulMultiCoreReuseMcast1DProgramFacto
     const auto& b = tensor_args.input_tensors.at(1);
     const auto& bias = tensor_args.optional_input_tensors.at(0);
     const auto& output = tensor_return_value.at(0).mesh_tensor();
+    struct OutWindowGuard {
+        ~OutWindowGuard() { reuse_mcast_1d_optimized_helpers::t_out_window = {}; }
+    } out_window_guard;
+    reuse_mcast_1d_optimized_helpers::t_out_window = {};
+    if (operation_attributes.out_column_offset.has_value()) {
+        const uint32_t tile_w = tensor_return_value.at(0).tensor_spec().tile().get_width();
+        reuse_mcast_1d_optimized_helpers::t_out_window = {tensor_return_value.at(0).padded_shape()[-1] / tile_w, *operation_attributes.out_column_offset / tile_w};
+    }
 
     TT_FATAL(operation_attributes.bcast_batch.has_value(), "Error: bcast_batch field should have been populated");
     TT_FATAL(operation_attributes.program_config.has_value(), "Error: program_config field should have been populated");

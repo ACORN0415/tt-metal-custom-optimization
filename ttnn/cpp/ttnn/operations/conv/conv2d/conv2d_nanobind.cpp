@@ -61,6 +61,8 @@ void bind_conv2d(nb::module_& mod) {
             return_output_dim (bool, optional): If true, the op also returns the height and width of the output tensor in [N, H, W, C] format. Default: False
             return_weights_and_bias (bool, optional): If true, the op also returns the preprocessed weight and bias on device. Default: False
             residual_tensor (ttnn.Tensor, optional): Added to the (activated) output, e.g. a bottleneck shortcut; fused into the conv where possible, otherwise a separate add. Default: None
+            output_tensor (ttnn.Tensor, optional): A wider interleaved TILE [1, 1, N*H*W, C] tensor (e.g. a concat buffer) the output is written into, at channels [output_channel_offset, output_channel_offset + out_channels), and returned. Tile-aligned channels; 1x1 convs on an interleaved input and convs with the fused DRAM output only. Default: None
+            output_channel_offset (int): See output_tensor. Default: 0
 
         Returns:
             The output tensor, output height and width, and the preprocessed weights and bias.
@@ -178,7 +180,9 @@ void bind_conv2d(nb::module_& mod) {
         nb::arg("slice_config") = nb::none(),
         nb::arg("return_output_dim") = false,
         nb::arg("return_weights_and_bias") = false,
-        nb::arg("residual_tensor") = nb::none());
+        nb::arg("residual_tensor") = nb::none(),
+        nb::arg("output_tensor") = nb::none(),
+        nb::arg("output_channel_offset") = 0);
 
     mod.def(
         "prepare_conv_weights",

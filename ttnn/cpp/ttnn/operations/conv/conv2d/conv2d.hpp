@@ -77,7 +77,9 @@ Conv2dResultWithOptions conv2d_with_residual(
     const std::optional<const Conv2dSliceConfig>& dram_slice_config_ = std::nullopt,
     bool return_output_dim = false,
     bool return_weights_and_bias = false,
-    const std::optional<const ttnn::Tensor>& residual_tensor = std::nullopt);
+    const std::optional<const ttnn::Tensor>& residual_tensor = std::nullopt,
+    const std::optional<const ttnn::Tensor>& output_tensor = std::nullopt,
+    uint32_t output_channel_offset = 0);
 
 }  // namespace ttnn
 

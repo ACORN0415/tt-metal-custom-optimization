@@ -1728,6 +1728,98 @@ ttnn::Tensor fold_host_input_nhwc(
 }
 
 
+// im2col of a host NHWC row-major tensor into a [1, 1, N*Ho*Wo, k_padded] matrix whose column
+// (ky * kw + kx) * C + c holds pad(in)[n, y * sh + ky - pt, x * sw + kx - pl, c] (zero beyond k = kh * kw * C).
+ttnn::Tensor im2col_host_input_nhwc(
+    const ttnn::Tensor& tensor,
+    std::array<uint32_t, 2> kernel_size,
+    std::array<uint32_t, 2> stride,
+    std::array<uint32_t, 4> padding_n4,
+    uint32_t batch_size,
+    uint32_t input_height,
+    uint32_t input_width,
+    uint32_t in_channels,
+    uint32_t k_padded) {
+    const uint32_t kh = kernel_size[0], kw = kernel_size[1], sh = stride[0], sw = stride[1];
+    const uint32_t pt = padding_n4[0], pl = padding_n4[2];
+    const uint32_t oh = (input_height + padding_n4[0] + padding_n4[1] - kh) / sh + 1;
+    const uint32_t ow = (input_width + padding_n4[2] + padding_n4[3] - kw) / sw + 1;
+    const ttnn::Shape output_shape({1, 1, batch_size * oh * ow, k_padded});
+    auto run = [&]<typename T>() {
+        auto out = tensor.host_storage().buffer().transform(
+            [&](const tt::tt_metal::HostBuffer& in_buf) {
+                auto in = tt::tt_metal::host_buffer::get_as<T>(in_buf);
+                std::vector<T> o(output_shape.volume(), T(0));
+                for (uint32_t n = 0; n < batch_size; n++) {
+                    for (uint32_t y = 0; y < oh; y++) {
+                        for (uint32_t x = 0; x < ow; x++) {
+                            const uint64_t row = ((uint64_t)n * oh + y) * ow + x;
+                            for (uint32_t ky = 0; ky < kh; ky++) {
+                                const int64_t iy = (int64_t)y * sh + ky - pt;
+                                if (iy < 0 || iy >= (int64_t)input_height) {
+                                    continue;
+                                }
+                                for (uint32_t kx = 0; kx < kw; kx++) {
+                                    const int64_t ix = (int64_t)x * sw + kx - pl;
+                                    if (ix < 0 || ix >= (int64_t)input_width) {
+                                        continue;
+                                    }
+                                    const uint64_t src =
+                                        (((uint64_t)n * input_height + iy) * input_width + ix) * in_channels;
+                                    std::copy_n(
+                                        in.begin() + src,
+                                        in_channels,
+                                        o.begin() + row * k_padded + (uint64_t)(ky * kw + kx) * in_channels);
+                                }
+                            }
+                        }
+                    }
+                }
+                return tt::tt_metal::HostBuffer(std::move(o));
+            },
+            tt::tt_metal::DistributedHostBuffer::ProcessShardExecutionPolicy::PARALLEL);
+        return Tensor(tt::tt_metal::host_tensor_from_buffer_with_topology(
+            std::move(out),
+            tt::tt_metal::TensorSpec(
+                output_shape,
+                tt::tt_metal::TensorLayout(tensor.dtype(), tt::tt_metal::PageConfig(Layout::ROW_MAJOR), MemoryConfig{})),
+            tensor.tensor_topology()));
+    };
+    return tensor.dtype() == DataType::FLOAT32 ? run.template operator()<float>() : run.template operator()<bfloat16>();
+}
+
+// Host OIHW conv weights as the [1, 1, k_padded, O] matrix im2col_host_input_nhwc's columns multiply.
+ttnn::Tensor im2col_host_weights(const ttnn::Tensor& weights, uint32_t k_padded) {
+    const auto& ws = weights.logical_shape();
+    const uint32_t O = ws[0], C = ws[1], kh = ws[2], kw = ws[3];
+    const ttnn::Shape output_shape({1, 1, k_padded, O});
+    auto run = [&]<typename T>() {
+        auto out = weights.host_storage().buffer().transform(
+            [&](const tt::tt_metal::HostBuffer& in_buf) {
+                auto in = tt::tt_metal::host_buffer::get_as<T>(in_buf);
+                std::vector<T> o(output_shape.volume(), T(0));
+                for (uint32_t oc = 0; oc < O; oc++) {
+                    for (uint32_t c = 0; c < C; c++) {
+                        for (uint32_t ky = 0; ky < kh; ky++) {
+                            for (uint32_t kx = 0; kx < kw; kx++) {
+                                o[(uint64_t)((ky * kw + kx) * C + c) * O + oc] = in[((oc * C + c) * kh + ky) * kw + kx];
+                            }
+                        }
+                    }
+                }
+                return tt::tt_metal::HostBuffer(std::move(o));
+            },
+            tt::tt_metal::DistributedHostBuffer::ProcessShardExecutionPolicy::PARALLEL);
+        return Tensor(tt::tt_metal::host_tensor_from_buffer_with_topology(
+            std::move(out),
+            tt::tt_metal::TensorSpec(
+                output_shape,
+                tt::tt_metal::TensorLayout(weights.dtype(), tt::tt_metal::PageConfig(Layout::ROW_MAJOR), MemoryConfig{})),
+            weights.tensor_topology()));
+    };
+    return weights.dtype() == DataType::FLOAT32 ? run.template operator()<float>() : run.template operator()<bfloat16>();
+}
+
 ttnn::Tensor fold_tensor(
     const ttnn::Tensor& tensor,
     MeshDevice* device,

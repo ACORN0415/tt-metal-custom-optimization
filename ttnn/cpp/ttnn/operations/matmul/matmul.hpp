@@ -83,6 +83,18 @@ Tensor linear(
     const PrefetcherPipeList& prefetcher_pipes = {},
     std::optional<uint32_t> in0_column_offset = std::nullopt);
 
+// ttnn::linear into a tile-aligned column window [out_column_offset, + N) of a wider interleaved output tensor
+// (MatmulParams::out_column_offset; 2D or 1D multicast program config).  C++ only (conv2d's output_tensor).
+Tensor linear_into_columns(
+    const Tensor& input_tensor_a,
+    const Tensor& input_tensor_b,
+    const std::optional<const Tensor>& bias,
+    const MatmulProgramConfig& program_config,
+    std::optional<const DataType> dtype,
+    std::optional<const DeviceComputeKernelConfig> compute_kernel_config,
+    const Tensor& output_tensor,
+    uint32_t out_column_offset);
+
 void addmm_validate(
     const Tensor& input_tensor, const Tensor& mat1_tensor, const Tensor& mat2_tensor, float alpha, float beta);
 
@@ -130,6 +142,7 @@ std::string matmul_model_last_pick();
 // Export to ttnn namespace
 using operations::matmul::addmm;
 using operations::matmul::linear;
+using operations::matmul::linear_into_columns;
 using operations::matmul::matmul;
 using operations::matmul::matmul_batched_weights;
 using operations::matmul::sparse_matmul;

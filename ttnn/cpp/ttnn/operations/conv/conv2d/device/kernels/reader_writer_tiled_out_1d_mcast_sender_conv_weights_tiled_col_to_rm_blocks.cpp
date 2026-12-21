@@ -311,9 +311,19 @@ void kernel_main() {
             cb_wait_front(FUSED_OUT_CB, FUSED_OUT_NTILES);
             const auto fused_dst = TensorAccessor(fused_out_args, fused_out_addr, page_bytes);
             uint32_t src = get_read_ptr(FUSED_OUT_CB);
+#ifdef FUSED_OUT_DST_WT
+            // A wider destination (Conv2dParams::dram_out_column_offset): page p of this output's own numbering is
+            // row p / FUSED_OUT_WT, column p % FUSED_OUT_WT.
+            const uint32_t row0 = fused_first_page / FUSED_OUT_WT;
+            for (uint32_t p = 0; p < fused_npages; ++p, src += page_bytes) {
+                const uint32_t r = row0 + p / FUSED_OUT_WT, c = p % FUSED_OUT_WT;
+                noc_async_write_page(r * FUSED_OUT_DST_WT + FUSED_OUT_COL0 + c, fused_dst, src);
+            }
+#else
             for (uint32_t p = 0; p < fused_npages; ++p, src += page_bytes) {
                 noc_async_write_page(fused_first_page + p, fused_dst, src);
             }
+#endif
             noc_async_write_barrier();
         }
     }

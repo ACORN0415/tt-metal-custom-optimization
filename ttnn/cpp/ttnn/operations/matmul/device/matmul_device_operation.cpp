@@ -243,9 +243,24 @@ void validate_matmul_optional_tensors(
         const bool same_rows =
             optional_output_tensor_shape[-2] == computed_shape[-2] ||
             (computed_shape[-2] % out_tile_h == 0 && optional_output_tensor_shape[-2] % out_tile_h == 0);
+        if (attributes.out_column_offset.has_value()) {
+            const uint32_t off = *attributes.out_column_offset;
+            TT_FATAL(
+                    !optional_output_tensor_c->memory_config().is_sharded() &&
+                    optional_output_tensor_c->layout() == Layout::TILE && off % 32 == 0 &&
+                    off + tt::round_up(computed_shape[-1], 32u) <= optional_output_tensor_c->padded_shape()[-1] &&
+                    optional_output_tensor_shape[-2] == computed_shape[-2] &&
+                    optional_output_tensor_shape.volume() / optional_output_tensor_shape[-1] ==
+                        computed_shape.volume() / computed_shape[-1],
+                "out_column_offset: needs an interleaved TILE output whose rows "
+                "hold the tile-aligned window [{}, {})",
+                off,
+                off + computed_shape[-1]);
+        }
         TT_FATAL(
-            optional_output_tensor_shape[-1] == computed_shape[-1] && same_rows &&
-                optional_output_tensor_shape.volume() == computed_shape.volume(),
+            attributes.out_column_offset.has_value() ||
+            (optional_output_tensor_shape[-1] == computed_shape[-1] && same_rows &&
+                optional_output_tensor_shape.volume() == computed_shape.volume()),
             "Shape of Optional Output Tensor {} doesn't match Output Tensor {}: the volume and the last dimension must "
             "match, and leading dimensions may only be folded into whole tile rows",
             optional_output_tensor_shape,
@@ -2751,6 +2766,12 @@ bool get_broadcast_batch(
 MatmulDeviceOperation::program_factory_t MatmulDeviceOperation::select_program_factory(
     const operation_attributes_t& operation_attributes, const tensor_args_t& /*tensor_args*/) {
     const auto& config = operation_attributes.program_config.value();
+    TT_FATAL(
+        !operation_attributes.out_column_offset.has_value() ||
+            std::holds_alternative<operations::matmul::MatmulMultiCoreReuseMultiCastProgramConfig>(config) ||
+            (std::holds_alternative<operations::matmul::MatmulMultiCoreReuseMultiCast1DProgramConfig>(config) &&
+             !operation_attributes.global_cb.has_value() && operation_attributes.prefetcher_pipes.empty()),
+        "out_column_offset requires the 2D or 1D multicast program config");
 
     return std::visit(
         [&operation_attributes](const auto& c) -> program_factory_t {
@@ -3869,7 +3890,9 @@ MatmulParams create_matmul_attributes(
         parameters.global_cb,
         parameters.sub_device_id,
         parameters.prefetcher_pipes,
-        parameters.in0_column_offset};
+        parameters.in0_column_offset,
+        std::nullopt,
+        parameters.out_column_offset};
 }
 
 namespace {

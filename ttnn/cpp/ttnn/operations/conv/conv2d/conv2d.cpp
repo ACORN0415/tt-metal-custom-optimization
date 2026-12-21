@@ -29,6 +29,9 @@
 #include "ttnn/operations/conv/conv2d/prepare_conv2d_weights.hpp"
 #include "ttnn/operations/data_movement/move/move.hpp"
 #include "ttnn/operations/matmul/matmul.hpp"
+#include "ttnn/operations/copy/typecast/typecast.hpp"
+#include "ttnn/operations/core/core.hpp"
+#include "ttnn/operations/matmul/device/config/matmul_program_config.hpp"
 #include "ttnn/operations/sliding_window/halo/halo.hpp"
 #include "ttnn/operations/sliding_window/halo/device/halo_device_operation.hpp"
 #include "ttnn/operations/sliding_window/sliding_window.hpp"
@@ -50,6 +53,75 @@ std::optional<const CoreGrid> mm_fused_act_core_grid(
     const auto g = device->compute_with_storage_grid_size();
     return CoreGrid(g.x, g.y);
 }
+
+// Program config for the interleaved matmul of a 1x1 conv on the full grid with the activation fused.
+// Tall outputs (at least two tile rows per core, tile-aligned K and N) get a 1D in1-multicast config with the fewest
+// rows per core and the whole K (up to 6 tiles) per block; ttsim, 20 cores, YOLOv8n @320 vs the auto config:
+// 80x80 32->32 1,290 -> 1,094 clocks, 40x40 128->64 1,731 -> 1,391, 40x40 192->64 1,769 -> 1,324 (20x20 outputs
+// got slower, so shorter outputs keep the auto config).  TT_CONV_MM_TALL_1D=0 disables.
+// Returns nullopt (the matmul picks) when neither applies and no output window needs a config.
+std::optional<ttnn::operations::matmul::MatmulProgramConfig> conv_mm_program_config(
+    const ttnn::Tensor& input,
+    const ttnn::Tensor& weight,
+    const std::optional<ttnn::Tensor>& bias,
+    const Conv2dConfig& conv_config,
+    const DeviceComputeKernelConfig& compute_config,
+    DataType output_dtype,
+    MeshDevice* device,
+    bool output_window) {
+    using namespace ttnn::operations::matmul;
+    const auto g = device->compute_with_storage_grid_size();
+    const uint32_t ncores = g.x * g.y;
+    const auto& as = input.padded_shape();
+    const auto& ws = weight.padded_shape();
+    const uint32_t Mt = as.volume() / as[-1] / tt::constants::TILE_HEIGHT;
+    const uint32_t Kt = as[-1] / tt::constants::TILE_WIDTH;
+    const uint32_t Nt = ws[-1] / tt::constants::TILE_WIDTH;
+    const char* env = std::getenv("TT_CONV_MM_TALL_1D");
+    if ((env == nullptr || std::string_view(env) != "0") && conv_config.activation.has_value() && Mt >= 2 * ncores &&
+        input.logical_shape()[-1] % tt::constants::TILE_WIDTH == 0 &&
+        weight.logical_shape()[-1] % tt::constants::TILE_WIDTH == 0) {
+        const bool fp32_acc = std::get<2>(get_compute_kernel_config_args(device->arch(), compute_config));
+        const uint32_t max_sub = fp32_acc ? 4 : 8;
+        uint32_t sub_w = 1;
+        for (uint32_t d = 1; d <= std::min(Nt, max_sub); ++d) {
+            if (Nt % d == 0) {
+                sub_w = d;
+            }
+        }
+        const uint32_t pcm = tt::div_up(Mt, ncores);
+        return MatmulMultiCoreReuseMultiCast1DProgramConfig{
+            .compute_with_storage_grid_size = g,
+            .in0_block_w = Kt <= 6 ? Kt : 1,
+            .out_subblock_h = 1,
+            .out_subblock_w = sub_w,
+            .out_block_h = pcm,
+            .out_block_w = Nt,
+            .per_core_M = pcm,
+            .per_core_N = Nt,
+            .fuse_batch = true,
+            .fused_activation = conv_config.activation,
+            .mcast_in0 = false};
+    }
+    if (!output_window) {
+        return std::nullopt;
+    }
+    ttnn::prim::MatmulParams attrs;
+    attrs.output_mem_config = ttnn::DRAM_MEMORY_CONFIG;
+    attrs.output_dtype = output_dtype;
+    attrs.compute_kernel_config = compute_config;
+    attrs.user_core_coord = CoreCoord(g.x, g.y);
+    attrs.user_fused_activation = conv_config.activation;
+    const uint32_t bias_tile =
+        bias.has_value() ? tt::tile_size(tt::tt_metal::datatype_to_dataformat_converter(bias->dtype())) : 0;
+    auto cfg = get_program_config(input, weight, false, false, bias_tile, attrs);
+    TT_FATAL(
+        std::holds_alternative<MatmulMultiCoreReuseMultiCastProgramConfig>(cfg) ||
+            (std::holds_alternative<MatmulMultiCoreReuseMultiCast1DProgramConfig>(cfg) &&
+             !std::get<MatmulMultiCoreReuseMultiCast1DProgramConfig>(cfg).gather_in0),
+        "conv2d output_tensor: the 1x1 conv's matmul does not use a multicast config");
+    return cfg;
+}
 }  // namespace
 
 namespace {
@@ -60,6 +132,13 @@ thread_local std::optional<ttnn::Tensor> g_pending_residual;
 // halo-output move): conv2d_L1 may then run the halo inside the conv (Conv2dInputs::halo_input), whose extra
 // circular buffers need that headroom.
 thread_local bool g_halo_fusion_ok = false;
+// output_tensor of ttnn::conv2d: the conv writes into its channel window [offset, offset + out_channels).
+// conv2d_L1 clears it once a fused path has taken it.
+struct PendingOutput {
+    ttnn::Tensor tensor;
+    uint32_t channel_offset;
+};
+thread_local std::optional<PendingOutput> g_pending_output;
 }  // namespace
 
 Result conv2d_L1(
@@ -333,6 +412,17 @@ Result conv2d_L1(
                     device);
             }
         }
+        // output_tensor of ttnn::conv2d: the writers put the output straight into its channel window.
+        uint32_t dram_out_column_offset = 0;
+        if (fused_dram_out.has_value() && g_pending_output.has_value() &&
+            g_pending_output->tensor.logical_shape()[-2] == fused_dram_out->logical_shape()[-2] &&
+            g_pending_output->tensor.dtype() == output_dtype &&
+            g_pending_output->tensor.memory_config().buffer_type() == BufferType::DRAM) {
+            fused_dram_out->deallocate(/*force*/ true);
+            fused_dram_out = g_pending_output->tensor;
+            dram_out_column_offset = g_pending_output->channel_offset;
+            g_pending_output.reset();
+        }
 
         // The halo runs inside the conv (Conv2dInputs::halo_input, conv kernels/fused_halo.hpp) instead of as its own
         // op: ttsim, 20 cores, ~1.4k clocks per 3x3 conv.  Needs the fused DRAM output (same conv shape limits)
@@ -392,7 +482,8 @@ Result conv2d_L1(
 
         std::optional<Tensor> fused_residual;
         if (fused_dram_out.has_value() && g_pending_residual.has_value() &&
-            g_pending_residual->padded_shape() == fused_dram_out->padded_shape() &&
+            g_pending_residual->padded_shape()[-2] == fused_dram_out->padded_shape()[-2] &&
+            g_pending_residual->padded_shape()[-1] == tt::round_up(out_channels, tt::constants::TILE_WIDTH) &&
             g_pending_residual->layout() == Layout::TILE && !g_pending_residual->memory_config().is_sharded() &&
             g_pending_residual->dtype() == output_dtype) {
             fused_residual = g_pending_residual;
@@ -424,7 +515,8 @@ Result conv2d_L1(
             fused_dram_out,
             fused_residual,
             fused_halo_input,
-            fused_halo_input_mc);
+            fused_halo_input_mc,
+            dram_out_column_offset);
         if (fused_halo_input.has_value()) {
             input_tensor_post_tm.deallocate(/*force*/ true);
             if (conv_config.deallocate_activation && !fused_halo_input->memory_config().is_dram()) {
@@ -459,22 +551,70 @@ Result conv2d_L1(
         mm_output_memory_config = conv_out_memory_config;
     }
 
-    ttnn::Tensor matmul_output = ttnn::linear(
-        input_tensor_post_tm,
-        weight_tensor_on_device,
-        bias_tensor_on_device,
-        false,
-        false,
-        mm_output_memory_config,
-        output_dtype,
-        program_config,
-        // for sharded input, activation is set on program config
-        input_tensor_post_tm.is_sharded() ? std::nullopt : conv_config.activation,
-        compute_config,
-        // Interleaved input: matmul only fuses a user activation into the kernel when a core grid is given;
-        // otherwise it runs it as a separate unary op after the matmul (ttsim, 20 cores, 1x1 conv 32->32 @80x80:
-        // SiLU 972 clocks on top of a 1,370-clock matmul).  TT_CONV_MM_FUSE_ACT=0 keeps the separate op.
-        mm_fused_act_core_grid(input_tensor_post_tm, conv_config, device));
+    // output_tensor of ttnn::conv2d: write into its channel window (MatmulParams::out_column_offset, which needs
+    // the 2D multicast config); concat buffers then need no concat op.
+    std::optional<Tensor> mm_output_tensor;
+    std::optional<uint32_t> mm_out_column_offset;
+    if (g_pending_output.has_value() && !input_tensor_post_tm.is_sharded() && !program_config.has_value()) {
+        mm_output_tensor = g_pending_output->tensor;
+        mm_out_column_offset = g_pending_output->channel_offset;
+        program_config = conv_mm_program_config(
+            input_tensor_post_tm,
+            weight_tensor_on_device,
+            bias_tensor_on_device,
+            conv_config,
+            compute_config,
+            output_dtype,
+            device,
+            /*output_window=*/true);
+        mm_output_memory_config = mm_output_tensor->memory_config();
+        g_pending_output.reset();
+    }
+    bool mm_config_has_activation = mm_out_column_offset.has_value();
+    if (!program_config.has_value() && !input_tensor_post_tm.is_sharded() && conv_config.activation.has_value() &&
+        (!memory_config.has_value() || !memory_config->is_sharded())) {
+        program_config = conv_mm_program_config(
+            input_tensor_post_tm,
+            weight_tensor_on_device,
+            bias_tensor_on_device,
+            conv_config,
+            compute_config,
+            output_dtype,
+            device,
+            /*output_window=*/false);
+        mm_config_has_activation = program_config.has_value();
+    }
+
+    ttnn::Tensor matmul_output =
+        mm_out_column_offset.has_value()
+            ? ttnn::linear_into_columns(
+                  input_tensor_post_tm,
+                  weight_tensor_on_device,
+                  bias_tensor_on_device,
+                  *program_config,
+                  output_dtype,
+                  compute_config,
+                  *mm_output_tensor,
+                  *mm_out_column_offset)
+            : ttnn::linear(
+                  input_tensor_post_tm,
+                  weight_tensor_on_device,
+                  bias_tensor_on_device,
+                  false,
+                  false,
+                  mm_output_memory_config,
+                  output_dtype,
+                  program_config,
+                  // for sharded input, activation is set on program config
+                  (input_tensor_post_tm.is_sharded() || mm_config_has_activation) ? std::nullopt
+                                                                                    : conv_config.activation,
+                  compute_config,
+                  // Interleaved input: matmul only fuses a user activation into the kernel when a core grid is given;
+                  // otherwise it runs it as a separate unary op after the matmul (ttsim, 20 cores, 1x1 conv 32->32
+                  // @80x80: SiLU 972 clocks on top of a 1,370-clock matmul).  TT_CONV_MM_FUSE_ACT=0 keeps the
+                  // separate op.
+                  mm_config_has_activation ? std::nullopt
+                                           : mm_fused_act_core_grid(input_tensor_post_tm, conv_config, device));
 
     if (should_deallocate_act) {
         input_tensor_post_tm.deallocate(/*force*/ true);
@@ -1115,8 +1255,105 @@ Conv2dResultWithOptions conv2d_with_residual(
     const std::optional<const Conv2dSliceConfig>& slice_config_,
     bool return_output_dim,
     bool return_weights_and_bias,
-    const std::optional<const ttnn::Tensor>& residual_tensor) {
+    const std::optional<const ttnn::Tensor>& residual_tensor,
+    const std::optional<const ttnn::Tensor>& output_tensor,
+    uint32_t output_channel_offset) {
     using namespace operations::conv::conv2d;
+    struct OutputGuard {
+        ~OutputGuard() { g_pending_output.reset(); }
+    } output_guard;
+    g_pending_output.reset();
+    if (output_tensor.has_value()) {
+        TT_FATAL(
+            output_tensor->layout() == Layout::TILE && !output_tensor->memory_config().is_sharded() &&
+                output_channel_offset % tt::constants::TILE_WIDTH == 0 &&
+                output_channel_offset + out_channels <= output_tensor->logical_shape()[-1] &&
+                output_channel_offset + tt::round_up(out_channels, tt::constants::TILE_WIDTH) <=
+                    output_tensor->padded_shape()[-1],
+            "conv2d output_tensor: needs an interleaved TILE tensor holding the tile-aligned channels [{}, {})",
+            output_channel_offset,
+            output_channel_offset + out_channels);
+        g_pending_output = PendingOutput{*output_tensor, output_channel_offset};
+    }
+    // Stem conv on a host image (few channels, so kh * kw * C fits a tile or two): im2col on the host and one
+    // interleaved matmul, instead of a sliding-window conv whose activation reads are 6-24-byte sticks.  ttsim,
+    // 20 cores, YOLOv8n stem 3->16 @320 3x3/s2: 16.7k clocks for the folded conv (patch 19).
+    // TT_CONV_STEM_HOST_IM2COL=0 disables.
+    {
+        const char* env = std::getenv("TT_CONV_STEM_HOST_IM2COL");
+        const uint32_t k = in_channels * kernel_size[0] * kernel_size[1];
+        const uint32_t k_padded = tt::round_up(k, tt::constants::TILE_WIDTH);
+        const auto& ws = weight_tensor.logical_shape();
+        const bool host_weights = !is_device_tensor(weight_tensor) && weight_tensor.layout() == Layout::ROW_MAJOR &&
+                                  ws.rank() == 4 && ws[0] == out_channels && ws[1] == in_channels &&
+                                  ws[2] == kernel_size[0] && ws[3] == kernel_size[1];
+        const bool device_weights = is_device_tensor(weight_tensor) && weight_tensor.layout() == Layout::TILE &&
+                                    ws.rank() == 4 && ws[0] == 1 && ws[1] == 1 && ws[2] == k_padded &&
+                                    ws[3] == out_channels;
+        if ((env == nullptr || std::string_view(env) != "0") && !is_device_tensor(input_tensor) &&
+            input_tensor.layout() == Layout::ROW_MAJOR &&
+            (input_tensor.dtype() == DataType::BFLOAT16 || input_tensor.dtype() == DataType::FLOAT32) &&
+            input_tensor.logical_shape().volume() == (uint64_t)batch_size * input_height * input_width * in_channels &&
+            groups == 1 && dilation[0] == 1 && dilation[1] == 1 && in_channels <= 4 && k_padded <= 64 &&
+            (kernel_size[0] > 1 || kernel_size[1] > 1) && !residual_tensor.has_value() &&
+            !output_tensor.has_value() && memory_config.has_value() && memory_config->is_dram() &&
+            !memory_config->is_sharded() && (host_weights || device_weights) &&
+            (!bias_tensor.has_value() || !is_device_tensor(*bias_tensor) ||
+             bias_tensor->layout() == Layout::TILE)) {
+            const auto padding_n4 = operations::sliding_window::get_pair_n4_padding(padding);
+            auto [oh, ow] = operations::conv::calculate_output_image_size(
+                {input_height, input_width}, kernel_size, stride, padding_n4, dilation);
+            const Conv2dConfig conv_config = conv_config_.value_or(Conv2dConfig());
+            const DataType out_dtype = dtype.value_or(input_tensor.dtype());
+            Tensor a = operations::conv::im2col_host_input_nhwc(
+                input_tensor, kernel_size, stride, padding_n4, batch_size, input_height, input_width, in_channels, k_padded);
+            a = ttnn::to_device(ttnn::to_layout(a, Layout::TILE), device, ttnn::DRAM_MEMORY_CONFIG);
+            Tensor w = weight_tensor;
+            if (host_weights) {
+                w = ttnn::to_device(
+                    ttnn::to_layout(operations::conv::im2col_host_weights(weight_tensor, k_padded), Layout::TILE),
+                    device,
+                    ttnn::DRAM_MEMORY_CONFIG);
+                if (conv_config.weights_dtype.has_value() && *conv_config.weights_dtype != w.dtype()) {
+                    w = ttnn::typecast(w, *conv_config.weights_dtype);
+                }
+            }
+            std::optional<Tensor> b = bias_tensor.has_value() ? std::optional<Tensor>(*bias_tensor) : std::nullopt;
+            if (b.has_value() && !is_device_tensor(*b)) {
+                b = ttnn::to_device(ttnn::to_layout(*b, Layout::TILE), device, ttnn::DRAM_MEMORY_CONFIG);
+                if (b->dtype() != w.dtype()) {
+                    b = ttnn::typecast(*b, w.dtype());
+                }
+            }
+            const DeviceComputeKernelConfig compute_config = compute_config_.value_or(
+                operations::conv::get_conv_default_compute_kernel_config(device, input_tensor.dtype(), w.dtype()));
+            const auto g = device->compute_with_storage_grid_size();
+            Tensor out = ttnn::linear(
+                a,
+                w,
+                b,
+                false,
+                false,
+                *memory_config,
+                out_dtype,
+                std::nullopt,
+                conv_config.activation,
+                compute_config,
+                CoreGrid(g.x, g.y));
+            a.deallocate(/*force*/ true);
+            return result_to_result_with_options(
+                Result{out, oh, ow, w, b}, return_output_dim, return_weights_and_bias);
+        }
+    }
+    auto finish = [&](Result r) {
+        if (output_tensor.has_value()) {
+            TT_FATAL(
+                !g_pending_output.has_value(),
+                "conv2d output_tensor: this conv configuration cannot write into an output tensor");
+            std::get<0>(r) = *output_tensor;
+        }
+        return r;
+    };
     // residual_tensor: try to fuse the add into the conv (Conv2dInputs::residual); fall back to a separate add.
     struct ResidualGuard {
         ~ResidualGuard() { g_pending_residual.reset(); }
@@ -1128,6 +1365,7 @@ Conv2dResultWithOptions conv2d_with_residual(
     }
     auto add_residual = [&](Result r) {
         if (residual_tensor.has_value() && (g_pending_residual.has_value() || !(fuse_res_env == nullptr || std::string_view(fuse_res_env) != "0"))) {
+            TT_FATAL(!output_tensor.has_value(), "conv2d output_tensor: the residual add could not be fused");
             std::get<0>(r) = ttnn::add(std::get<0>(r), *residual_tensor);
         }
         return r;
@@ -1144,7 +1382,7 @@ Conv2dResultWithOptions conv2d_with_residual(
     if (path == Conv2dExecutionPath::L1) {
         log_trace(tt::LogOp, "Conv2d L1 {}", slice_config_.has_value() ? "with slice config" : "without slice config");
         return result_to_result_with_options(
-            add_residual(conv2d_L1(
+            finish(add_residual(conv2d_L1(
                 input_tensor,
                 weight_tensor,
                 device,
@@ -1162,7 +1400,7 @@ Conv2dResultWithOptions conv2d_with_residual(
                 bias_tensor,
                 conv_config_,
                 compute_config_,
-                memory_config)),
+                memory_config))),
             return_output_dim,
             return_weights_and_bias);
     }
@@ -1170,7 +1408,7 @@ Conv2dResultWithOptions conv2d_with_residual(
     // Execute DRAM path
     log_trace(tt::LogOp, "Conv2d DRAM {}", slice_config_.has_value() ? "with slice config" : "without slice config");
     return result_to_result_with_options(
-        add_residual(conv2d_DRAM(
+        finish(add_residual(conv2d_DRAM(
             input_tensor,
             weight_tensor,
             device,
@@ -1189,7 +1427,7 @@ Conv2dResultWithOptions conv2d_with_residual(
             conv_config_,
             compute_config_,
             memory_config,
-            slice_config_)),
+            slice_config_))),
         return_output_dim,
         return_weights_and_bias);
 }

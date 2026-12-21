@@ -663,7 +663,11 @@ static ttnn::Tensor bound_matmul(
                                                         matmul_shape, bias.value().logical_shape())
                                                   : matmul_shape;
 
-    if (optional_output_tensor.has_value()) {
+    if (optional_output_tensor.has_value() && parameters.out_column_offset.has_value()) {
+        // Written into a column window of the optional output tensor (MatmulParams::out_column_offset).
+        TT_FATAL(trailing_activations.empty(), "out_column_offset: the activation must be fused into the matmul");
+        output_tensor = *optional_output_tensor;
+    } else if (optional_output_tensor.has_value()) {
         const auto& desired_shape = optional_output_tensor->logical_shape();
         uint64_t desired_vol = optional_output_tensor->logical_shape().volume();
         uint64_t current_vol = std::accumulate(result_shape.begin(), result_shape.end(), 1ULL, std::multiplies<>());
@@ -798,6 +802,30 @@ Tensor linear(
         prefetcher_pipes,
         in0_column_offset};
     return bound_matmul(input_tensor_a, input_tensor_b, bias, matmul_params, optional_output_tensor);
+}
+
+Tensor linear_into_columns(
+    const Tensor& input_tensor_a,
+    const Tensor& input_tensor_b,
+    const std::optional<const Tensor>& bias,
+    const MatmulProgramConfig& program_config,
+    std::optional<const DataType> dtype,
+    std::optional<const DeviceComputeKernelConfig> compute_kernel_config,
+    const Tensor& output_tensor,
+    uint32_t out_column_offset) {
+    auto matmul_params = ttnn::prim::MatmulParams{
+        program_config,
+        /*bcast_batch=*/std::nullopt,
+        output_tensor.memory_config(),
+        dtype,
+        compute_kernel_config,
+        /*untilize_out=*/false,
+        /*user_core_coord=*/std::nullopt,
+        /*user_fused_activation=*/std::nullopt,
+        detail::is_input_batched(input_tensor_b.logical_shape())};
+    matmul_params.out_column_offset = out_column_offset;
+    std::optional<ttnn::Tensor> out = output_tensor;
+    return bound_matmul(input_tensor_a, input_tensor_b, bias, matmul_params, out);
 }
 
 std::vector<Tensor> matmul_batched_weights(

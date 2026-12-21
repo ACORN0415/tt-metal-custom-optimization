@@ -220,6 +220,8 @@ struct Conv2dParams {
     std::optional<bool> force_split_reader;
     // With Conv2dInputs::halo_input: the height-sharded config the halo treats an interleaved halo_input as having.
     std::optional<tt::tt_metal::MemoryConfig> halo_input_memory_config;
+    // With Conv2dInputs::dram_out wider than the output: the first destination column written (tile aligned).
+    uint32_t dram_out_column_offset = 0;
 
     static constexpr auto attribute_names = std::make_tuple(
         "sliding_window_config",
@@ -240,7 +242,8 @@ struct Conv2dParams {
         "enable_activation_reuse",
         "config_tensors_in_dram",
         "force_split_reader",
-        "halo_input_memory_config");
+        "halo_input_memory_config",
+        "dram_out_column_offset");
 
     auto attribute_values() const {
         return std::make_tuple(
@@ -262,7 +265,8 @@ struct Conv2dParams {
             this->enable_activation_reuse,
             this->config_tensors_in_dram,
             this->force_split_reader,
-            std::cref(this->halo_input_memory_config));
+            std::cref(this->halo_input_memory_config),
+            this->dram_out_column_offset);
     }
 };
 

@@ -326,6 +326,18 @@ Tensor fold_input_tensor_if_required(
     bool& mm_conv,
     Conv2dConfig& conv_config);
 
+ttnn::Tensor im2col_host_input_nhwc(
+    const ttnn::Tensor& tensor,
+    std::array<uint32_t, 2> kernel_size,
+    std::array<uint32_t, 2> stride,
+    std::array<uint32_t, 4> padding_n4,
+    uint32_t batch_size,
+    uint32_t input_height,
+    uint32_t input_width,
+    uint32_t in_channels,
+    uint32_t k_padded);
+ttnn::Tensor im2col_host_weights(const ttnn::Tensor& weights, uint32_t k_padded);
+
 ttnn::Tensor fold_tensor(
     const ttnn::Tensor& tensor,
     MeshDevice* device,

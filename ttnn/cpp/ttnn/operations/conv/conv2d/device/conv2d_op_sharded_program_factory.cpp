@@ -1215,8 +1215,23 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor_sharded(
         writer_mcast_sender_defines["FUSED_DRAM_OUT_RT"] = "5";
         writer_defines["FUSED_DRAM_OUT_RT"] = "2";
         const uint32_t total_rows = tensor_args.dram_out->padded_shape()[-2] / tt::constants::TILE_HEIGHT;
-        const uint32_t width_tiles = tensor_args.dram_out->padded_shape()[-1] / tt::constants::TILE_WIDTH;
-        TT_FATAL(width_tiles == per_core_out_matrix_width_ntiles, "conv2d dram_out: shard must span the full width");
+        // Pages are numbered as in a tensor of the output's own width; the kernel maps them into a wider destination
+        // (Conv2dParams::dram_out_column_offset) when FUSED_OUT_DST_WT differs.
+        const uint32_t width_tiles = per_core_out_matrix_width_ntiles;
+        const uint32_t dst_width_tiles = tensor_args.dram_out->padded_shape()[-1] / tt::constants::TILE_WIDTH;
+        const uint32_t col0 = operation_attributes.dram_out_column_offset / tt::constants::TILE_WIDTH;
+        TT_FATAL(
+            (dst_width_tiles == width_tiles && col0 == 0) ||
+                (col0 + width_tiles <= dst_width_tiles &&
+                 operation_attributes.dram_out_column_offset % tt::constants::TILE_WIDTH == 0),
+            "conv2d dram_out: the output must fill tile-aligned columns of the destination");
+        if (dst_width_tiles != width_tiles || col0 != 0) {
+            for (auto* d : {&writer_mcast_sender_defines, &writer_defines}) {
+                (*d)["FUSED_OUT_WT"] = std::to_string(width_tiles);
+                (*d)["FUSED_OUT_DST_WT"] = std::to_string(dst_width_tiles);
+                (*d)["FUSED_OUT_COL0"] = std::to_string(col0);
+            }
+        }
         const auto out_cores = corerange_to_cores(
             output_cores, std::nullopt, output.shard_spec().value().orientation == ShardOrientation::ROW_MAJOR);
         for (uint32_t k = 0; k < out_cores.size(); ++k) {
