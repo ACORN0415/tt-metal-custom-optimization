@@ -1162,6 +1162,7 @@ tt::tt_metal::WorkloadDescriptor Pool2D::MultiCore::create_workload_descriptor(
         op_attr.config_tensor_in_dram);
 
     tt::tt_metal::WorkloadDescriptor workload_descriptor;
+    std::optional<tt::tt_metal::ProgramDescriptor> slide_desc;
     // Keep the source Tensor alive in the cached workload.  Holding only a
     // shared_ptr<MeshBuffer> would not be enough: when the local Tensor went
     // out of scope here, ~Tensor would call DeviceStorage::deallocate which
@@ -1172,6 +1173,83 @@ tt::tt_metal::WorkloadDescriptor Pool2D::MultiCore::create_workload_descriptor(
     auto reader_indices_tensor_owner = std::make_shared<Tensor>(std::move(reader_indices_on_device));
     tt::tt_metal::Buffer* reader_indices_buffer = reader_indices_tensor_owner->buffer();
     workload_descriptor.buffers.push_back({reader_indices_tensor_owner, reader_indices_buffer});
+
+    // Sliding max pool (kernels/*_slide.cpp): for stride-1 max pools the outputs are pooled 32 at a time: for each
+    // window offset the 32 input sticks are gathered and tilized, and the result tile is the element-wise max over
+    // the window's tiles.  The generic kernel tilizes and reduces each output stick separately, so its cost is per
+    // output regardless of the window (ttsim, 20 cores: a 1x5 pass on 80x80x128 cost as much as a 5x1).
+    // TT_POOL_SLIDE=0 disables.
+    {
+        const char* env = std::getenv("TT_POOL_SLIDE");
+        const auto& out0 = output_tensors[0];
+        const uint32_t in_c = setup.in_c;
+        const uint32_t ntiles_c = in_c / tt::constants::TILE_WIDTH;
+        const uint32_t window = setup.kernel_h * setup.kernel_w;
+        const bool ok = (env == nullptr || std::string_view(env) != "0") &&
+                        op_attr.pool_type_ == Pool2DType::MAX_POOL2D && !op_attr.return_indices_ &&
+                        setup.stride_h == 1 && setup.stride_w == 1 && !setup.ceil_mode &&
+                        op_attr.output_layout_ == Layout::TILE && out0.dtype() == DataType::BFLOAT16 &&
+                        input.dtype() == DataType::BFLOAT16 && input.layout() == Layout::ROW_MAJOR &&
+                        !setup.is_block_sharded && setup.num_shards_c == 1 &&
+                        input.memory_config().memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED &&
+                        !op_attr.config_tensor_in_dram && in_c % tt::constants::TILE_WIDTH == 0 && ntiles_c > 0 &&
+                        input.shard_spec()->shape[1] == in_c && out0.shard_spec().has_value() &&
+                        out0.shard_spec()->shape[1] == in_c &&
+                        out0.shard_spec()->shape[0] % tt::constants::TILE_HEIGHT == 0 && window * ntiles_c <= 32 && window <= 8;
+        if (ok) {
+            const auto grid = input.shard_spec()->grid;
+            const auto cores = corerange_to_cores(grid, std::nullopt, input.shard_spec()->orientation == ShardOrientation::ROW_MAJOR);
+            TT_FATAL(cores.size() == top_left_indices.size(), "pool slide: {} cores, {} index rows", cores.size(), top_left_indices.size());
+            const tt::DataFormat df = tt::DataFormat::Float16_b;
+            const uint32_t tile_bytes = tt::tile_size(df);
+            const uint32_t stick_bytes = in_c * 2;
+            tt::tt_metal::ProgramDescriptor d;
+            auto add_cb = [&](uint32_t id, uint32_t page, uint32_t npages, tt::DataFormat f, tt::tt_metal::Buffer* buf) {
+                d.cbs.push_back(tt::tt_metal::CBDescriptor{
+                    .total_size = page * npages,
+                    .core_ranges = grid,
+                    .format_descriptors = {{tt::tt_metal::CBFormatDescriptor{
+                        .buffer_index = static_cast<uint8_t>(id), .data_format = f, .page_size = page}}},
+                    .buffer = buf,
+                });
+            };
+            constexpr uint32_t in_cb = 0, idx_cb = 1, work_cb = 2, tiled_cb = 3, out_cb = 16;
+            add_cb(in_cb, stick_bytes, input.shard_spec()->shape[0], df, input.buffer());
+            add_cb(idx_cb, tt::round_up<uint32_t>(top_left_indices[0].size() * sizeof(uint16_t), 4), 1,
+                   tt::DataFormat::UInt16, reader_indices_buffer);
+            add_cb(work_cb, tile_bytes, 2 * ntiles_c, df, nullptr);
+            add_cb(tiled_cb, tile_bytes, window * ntiles_c, df, nullptr);
+            add_cb(out_cb, tile_bytes, out0.shard_spec()->shape[0] / tt::constants::TILE_HEIGHT * ntiles_c, df,
+                   out0.buffer());
+            const uint32_t in_w_padded = setup.in_w + setup.pad_l + setup.pad_r;
+            tt::tt_metal::KernelDescriptor rd;
+            rd.kernel_source = "ttnn/cpp/ttnn/operations/pool/generic/device/kernels/dataflow/reader_pool_2d_slide.cpp";
+            rd.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
+            rd.core_ranges = grid;
+            rd.compile_time_args = {in_cb, idx_cb, work_cb, stick_bytes, ntiles_c, setup.kernel_h, setup.kernel_w,
+                                    in_w_padded, setup.dilation_h, setup.dilation_w};
+            rd.config = tt::tt_metal::DataMovementConfigDescriptor{
+                .processor = tt::tt_metal::DataMovementProcessor::RISCV_0, .noc = tt::tt_metal::NOC::RISCV_0_default};
+            tt::tt_metal::KernelDescriptor cd;
+            cd.kernel_source = "ttnn/cpp/ttnn/operations/pool/generic/device/kernels/compute/compute_pool_2d_slide.cpp";
+            cd.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
+            cd.core_ranges = grid;
+            cd.compile_time_args = {work_cb, tiled_cb, out_cb, ntiles_c, window};
+            cd.config = tt::tt_metal::ComputeConfigDescriptor{.math_fidelity = tt::tt_metal::MathFidelity::HiFi4};
+            for (size_t k = 0; k < cores.size(); ++k) {
+                const auto& t = top_left_indices[k];
+                uint32_t n = 0;
+                const uint32_t nseg = t.empty() ? 0 : t[0];
+                for (uint32_t sgi = 0; sgi < nseg; ++sgi) {
+                    n += t[3 + 2 * sgi] - t[2 + 2 * sgi] + 1;
+                }
+                cd.runtime_args.emplace_back(cores[k], std::vector<uint32_t>{tt::div_up(n, tt::constants::TILE_HEIGHT)});
+            }
+            d.kernels.push_back(std::move(rd));
+            d.kernels.push_back(std::move(cd));
+            slide_desc = std::move(d);
+        }
+    }
 
     // For avg-pool, decide whether a single bf16 scalar per core is sufficient.  When it isn't
     // (ceil_mode w/ ceil_pad, or !count_include_pad with non-zero padding, both with no
@@ -1256,6 +1334,13 @@ tt::tt_metal::WorkloadDescriptor Pool2D::MultiCore::create_workload_descriptor(
             generate_core_starting_indices(op_trace_metadata, shard_boundaries, shard_scheme, num_cores_x, ncores);
     }
 
+    if (slide_desc.has_value()) {
+        auto ranges = tensor_coords.ranges();
+        for (const auto& r : ranges) {
+            workload_descriptor.programs.push_back({r, *slide_desc});
+        }
+        return workload_descriptor;
+    }
     tt::tt_metal::ProgramDescriptor desc = pool2d_multi_core_sharded_with_halo_v2_impl_new(
         tensor_args.input_tensor_,
         reader_indices_buffer,
