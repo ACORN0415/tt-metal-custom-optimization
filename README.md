@@ -1,71 +1,126 @@
-# tt-opt — tt-metal 최적화 브랜치
+# tt-opt — Blackhole(TensixNeo)용 tt-metal 최적화 브랜치
 
-[tenstorrent/tt-metal](https://github.com/tenstorrent/tt-metal) 위에 Blackhole(TensixNeo) 계열 칩을 위한
-버그 수정과 연산 최적화를 얹은 개인 작업 브랜치입니다. 원본 README 는 [README.upstream.md](README.upstream.md) 에 있습니다.
+[tenstorrent/tt-metal](https://github.com/tenstorrent/tt-metal) 위에 YOLO 계열 비전 모델이 많이 쓰는 연산
+(conv2d, concat, slice, max_pool2d, matmul)을 빠르게 만드는 패치 13개(+ 정확성 보완 1개)를 얹은 브랜치입니다.
+원본 README 는 [README.upstream.md](README.upstream.md) 에 있습니다.
 
 - 기준 커밋: `4c605266` (upstream main)
 - 라이선스: 원본과 같은 Apache-2.0
-- 모든 변경은 환경변수로 끌 수 있어 원본 동작과 바로 비교(A/B)할 수 있습니다.
+- 바뀐 동작은 대부분 환경변수 하나로 끌 수 있어, 같은 빌드에서 원본 경로와 바로 비교(A/B)할 수 있습니다.
 
-## 1. 측정 방법
+![항목별 속도 향상](docs/tt-opt/speedup.svg)
 
-1. 실제 칩 대신 Tenstorrent 공개 기능 시뮬레이터 **ttsim v1.18.0**(`libttsim_bh.so`)에서 실행했습니다.
-2. 시간은 시뮬레이터 클럭입니다. 시뮬레이터 클럭 함수를 감싸는 작은 래퍼(shim)로 셌기 때문에 매번 같은 값이 나오지만, **실제 칩의 시간과 같지 않습니다.**
+## 1. 한눈에 보기
+
+| 대상 (20코어) | 원본 | tt-opt | 배수 |
+|---|---:|---:|---:|
+| **YOLOv8n C2f 블록 @80 전체** | 136,105 | 35,838 | **3.80×** |
+| YOLOv8n conv 20개 레이어 @320 | 981,583 | 377,956 | 2.60× |
+| 같은 것, 120코어 | 454,142 | 165,397 | 2.75× |
+
+- 단위는 모두 **시뮬레이터 클럭**입니다(2장 참고). 실제 칩의 시간과 같지 않습니다.
+- 결과가 원본과 비트 단위로 같은 패치는 표에 "비트 동일"로 적었습니다. 나머지는 PCC(상관계수) 0.9998 이상입니다.
+
+![C2f 블록 누적 개선](docs/tt-opt/c2f_progress.svg)
+
+## 2. 측정 방법
+
+1. 실제 칩 대신 Tenstorrent 공개 기능 시뮬레이터 **ttsim v1.18.0**(`libttsim_bh.so`, Blackhole)에서 실행했습니다.
+2. 시뮬레이터 클럭 함수를 감싸는 작은 래퍼로 연산(프로그램 실행) 단위 클럭을 셌습니다. 같은 입력이면 매번 같은 값이 나옵니다.
 3. 호스트→장치 PCIe 전송은 시뮬레이터가 모델링하지 않습니다(0 클럭).
-4. 코어 격자는 20코어(`TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE=4,3`)와 120코어 두 가지로 쟀습니다.
-5. 정확도는 원래 경로의 출력과 비트 단위로 같은지(또는 PCC)로 확인했습니다.
+4. 코어 격자는 20코어(`TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE=4,3`)와 120코어(전체) 두 가지입니다.
+5. 정확도는 원래 경로 출력과의 비트 비교(`torch.equal`) 또는 PyTorch 기준값과의 PCC 로 확인했습니다.
+6. **시뮬레이터에서는 연산 하나를 띄우는 고정 비용이 약 700 클럭**으로 큽니다(데이터 이동 연산을 10x10 과 80x80 입력으로 재 보면 742 대 1,032). 그래서 "연산 개수 줄이기"의 효과가 실제 칩보다 크게 보일 수 있습니다. 반대로 커널 안의 CPU 루프를 줄인 패치(8·10·11번)는 실제 칩에서도 비슷하게 나타날 가능성이 높습니다.
 
-## 2. 커밋 목록
+## 3. 패치 목록 — 무엇을, 어떻게, 얼마나
 
-| 순서 | 커밋 | 내용 | 끄는 방법 |
-|---|---|---|---|
-| 1 | `b2d12851` | 뱅크 개수를 하드코딩 상수 12개 대신 임의 개수로: 컴파일 타임 magic 나눗셈(`const_divisor_magic<d>`) | — |
-| 2 | `e657d59e` | 큰 입력에서 몫이 틀리던 `udivsi3_const_divisor` 수정 + 장치 단위 테스트 | — |
-| 3 | `ce2b3e1c` | conv2d 자동 샤딩: L1 에 들어가면 HEIGHT 샤딩 우선, 넓거나 정렬 안 된 1x1 conv 는 샤딩 | `TT_CONV_AUTO_SHARD_POLICY=min_l1` |
-| 4 | `b59310fc` | stem conv(3x3/s2, 적은 채널)를 호스트에서 space-to-depth 로 접기, DRAM 경로 가중치 접기 버그 수정 | `TT_CONV_HOST_STEM_FOLD=0` |
-| 5 | `d51ae17a` | 타일 concat: 폭이 16의 배수면 16x16 면(face) 단위 NoC 복사로 조립(untilize/retilize 제거) | `TT_CONCAT_FACE_PATH=0` |
-| 6 | `b1c3522c` | max_pool2d: 5x5 이상 창은 1xk 행 → kx1 열 두 번으로 분리 계산 | `TT_MAXPOOL_SEPARABLE=0` |
-| 7 | `0b700825` | 16 정렬 last-dim slice 를 concat 면 복사 프로그램으로 (C2f 채널 분할) | `TT_SLICE_FACE_PATH=0` |
-| 8 | `f895b6ec` | DRAM 입력 conv 가 한 번에 L1 에 들어가면 4D reshape 없이 바로 실행 | `TT_CONV_DRAM_SINGLE_SLICE_DIRECT=0` |
-| 9 | `d6ff4136` | 1x1 conv: interleaved 행렬곱에 활성화(SiLU) 합치기, 이미 타일인 입력은 샤딩하지 않음 | `TT_CONV_MM_FUSE_ACT=0`, `TT_CONV_MM_TILED_INTERLEAVED=0` |
-| 10 | `d07e34ad` | K 가 32 의 배수가 아닌 matmul: 마지막 K 타일 패딩을 NoC 로 0 복사(반 타일), 면 단위 32비트 채우기 | — |
-| 11 | `acccddfb` | 10번을 K 나머지 1~16 전체로 확장, 부분 열 패딩도 32비트 저장 | — |
-| 12 | `637e398d` | DRAM 입력 conv: L1 여유가 예상 사용량의 2배 이상이면 halo 출력 재배치(Move) 생략 | `TT_CONV_DRAM_HALO_MOVE=1` |
+| # | 커밋 | 대상 | 원본의 문제 | 바꾼 방법 | 효과 (20코어) | 끄는 방법 |
+|---|---|---|---|---|---|---|
+| 1 | `b2d12851` | DRAM 뱅크 주소 계산 | 뱅크 수가 상수 12로 고정 | 컴파일 타임 magic 나눗셈(`const_divisor_magic<d>`)으로 임의 뱅크 수 지원 | 정확성(새 칩 구성) | — |
+| 2 | `e657d59e` | `udivsi3_const_divisor` | 큰 입력에서 몫이 틀림 | 수정 + 장치 단위 테스트 | 정확성 | — |
+| 3 | `ce2b3e1c` | conv2d 자동 샤딩 | L1 에 들어가도 WIDTH/BLOCK 샤딩을 고르는 경우 | L1 에 맞으면 HEIGHT 우선, 넓거나 정렬 안 된 1x1 은 샤딩 | 4번과 합쳐 conv 20개 레이어 981,583 → 377,956 (2.60×) | `TT_CONV_AUTO_SHARD_POLICY=min_l1` |
+| 4 | `b59310fc` | 첫 conv(3→16, 3x3/s2) | 채널 3개로 코어 활용이 매우 낮음 | 호스트에서 space-to-depth 로 접어 12채널 2x2/s1 로 변환, DRAM 경로 가중치 접기 버그 수정 | 591,527 → 165,888 (3.57×) | `TT_CONV_HOST_STEM_FOLD=0` |
+| 5 | `d51ae17a` | 타일 concat | 폭이 32의 배수가 아니면 untilize → concat → tilize | 폭이 16의 배수면 16x16 면(face) 단위 NoC 복사로 바로 조립 | 51,972 → 6,920 (7.5×, 비트 동일) | `TT_CONCAT_FACE_PATH=0` |
+| 6 | `b1c3522c` | max_pool2d 5x5 이상 | 창 k×k 를 매 출력마다 k² 번 비교 | 1×k 행 → k×1 열 두 번으로 분리(k² → 2k 비교) | SPPF @640 349,443 → 112,897 (3.1×, 비트 동일) | `TT_MAXPOOL_SEPARABLE=0` |
+| 7 | `0b700825` | last-dim slice | 채널 분할(C2f)도 일반 경로(행 단위) | 16 정렬 slice 를 5번의 면 복사 프로그램으로 | 80,129 → 4,103 (19.5×, 비트 동일) | `TT_SLICE_FACE_PATH=0` |
+| 8 | `f895b6ec` | DRAM 입력 conv | 한 번에 L1 에 들어가도 4D reshape(타일 재배치) 후 분할 경로 | 분할이 1장이면 평탄한 입력 그대로 L1 conv 실행 | 3x3 conv 80x80x16 14,613 → 7,445 | `TT_CONV_DRAM_SINGLE_SLICE_DIRECT=0` |
+| 9 | `d6ff4136` | 1x1 conv(행렬곱) | 활성화(SiLU)가 별도 연산, 타일 입력도 샤딩 복사 | interleaved 행렬곱에 활성화 합치기, 이미 타일인 입력은 샤딩 안 함 | 1x1 conv 6개 21,501 → 13,822 (120코어 1.92×, 비트 동일) | `TT_CONV_MM_FUSE_ACT=0`, `TT_CONV_MM_TILED_INTERLEAVED=0` |
+| 10 | `d07e34ad` | matmul, K%32=16 | 마지막 K 타일을 다 읽고 기다린 뒤 원소 단위로 0 채움 | 데이터 면 0·2 만 읽고 면 1·3 은 L1 의 0 영역에서 NoC 복사, 전체 면 채우기는 32비트 저장 | K=48 7,433 → 2,312 (3.2×, 비트 동일) | — |
+| 11 | `acccddfb` | matmul, K%32=1~15 | 10번이 K%32=16 만 처리 | 10번을 1~16 전체로 확장, 부분 열 채우기도 32비트 저장 | K=40 10,742 → 4,346 (2.5×, 비트 동일) | — |
+| 12 | `637e398d` | DRAM 입력 conv | halo 뒤 항상 L1 재배치(Move) | L1 여유가 예상 사용량(CB 포함)의 2배 이상이면 생략 | 3x3 conv 하나당 약 510 감소 | `TT_CONV_DRAM_HALO_MOVE=1` |
+| 13 | `2de1d0e0` | conv 입력 샤딩 | halo 앞에 InterleavedToSharded 연산이 따로 실행 | halo reader 가 각 코어 몫의 DRAM 타일을 직접 읽도록 halo 에 "가상 입력 샤드 설정"을 추가 | 3x3 conv 하나당 770~1,280 감소(11~19%, 비트 동일) | `TT_CONV_HALO_FUSED_INPUT=0` |
 
-## 3. 결과 (시뮬레이터 클럭)
+### conv 하나가 어떻게 바뀌었나 (8·12·13번)
+
+![conv 하나의 연산 구성](docs/tt-opt/conv_ops.svg)
+
+- 8번 이전에는 이 앞에 4D reshape(약 7.3k 클럭)도 있었습니다.
+- 13번 결과(3x3, s=1/2, 20코어, 켬/끔 출력 비트 동일):
+
+| conv | 13번 전 | 13번 후 | 감소 |
+|---|---:|---:|---:|
+| 16→16 @80 | 6,911 | 5,885 | 14.8% |
+| 32→32 @40 | 4,607 | 3,842 | 16.6% |
+| 64→64 @20 | 4,609 | 3,840 | 16.7% |
+| 16→32 @160 s2 | 7,936 | 6,659 | 16.1% |
+| 64→64 @40 s2 | 4,352 | 3,584 | 17.6% |
+| 128→128 @10 | 7,168 | 6,400 | 10.7% |
+| 48→32 @25 | 4,608 | 3,840 | 16.7% |
+
+### matmul 패딩 (10·11번)
+
+![matmul K 패딩](docs/tt-opt/matmul_k.svg)
+
+- K 가 32의 배수가 아니면 마지막 K 타일의 빈 열을 0 으로 채워야 합니다. 원본은 이 채우기를 원소 하나씩 해서 K=48 이 K=64 보다 5배 느렸습니다.
+- 남은 차이(K=48 2,312 대 K=64 1,466)는 타일 하나를 네 번의 작은 NoC 전송으로 나눠 읽는 비용입니다.
+
+## 4. 전체 결과표 (시뮬레이터 클럭)
 
 | 대상 | 원본 | tt-opt | 배수 |
-|---|---|---|---|
+|---|---:|---:|---:|
 | YOLOv8n conv 20개 레이어 @320, 20코어 | 981,583 | 377,956 | 2.60 |
 | 같은 것, 120코어 | 454,142 | 165,397 | 2.75 |
-| stem conv 3→16 3x3/s2 @320, 20코어 | 591,527 | 165,888 | 3.57 |
-| concat 80x80 [16,16,16], 20코어 | 51,972 | 6,920 | 7.5 (비트 동일) |
+| stem conv 3→16 3x3/s2 @320 | 591,527 | 165,888 | 3.57 |
+| concat 80x80 [16,16,16] | 51,972 | 6,920 | 7.5 (비트 동일) |
 | SPPF maxpool @640 (5x5 세 번) | 349,443 | 112,897 | 3.1 (비트 동일) |
 | slice [1,1,6400,32] → [..,16:32] | 80,129 | 4,103 | 19.5 (비트 동일) |
-| 3x3 conv 80x80x16, DRAM 입력 | 14,613 | 7,445 | 1.96 |
-| **YOLOv8n C2f 블록 @80 전체** | 136,105 | 44,032 | 3.09 |
-| 1x1 conv 6개 (타일 입력 + SiLU), 20코어 | 21,501 | 13,822 | 1.56 (비트 동일) |
+| 3x3 conv 80x80x16, DRAM 입력 | 14,613 | 5,885 | 2.48 |
+| **YOLOv8n C2f 블록 @80 전체** | 136,105 | 35,838 | **3.80** |
+| 1x1 conv 6개 (타일 입력 + SiLU) | 21,501 | 13,822 | 1.56 (비트 동일) |
 | 같은 것, 120코어 | 15,868 | 8,248 | 1.92 (비트 동일) |
-| YOLOv8n SPPF 블록 @10, 20코어 | 38,655 | 34,559 | 1.12 |
+| YOLOv8n SPPF 블록 @10 | 38,655 | 34,559 | 1.12 |
 | matmul [6400,48]x[48,32] | 7,433 | 2,312 | 3.2 (비트 동일) |
-| matmul [400,144]x[144,128] | 3,900 | 1,788 | 2.2 (비트 동일) |
 | matmul [6400,40]x[40,32] | 10,742 | 4,346 | 2.5 (비트 동일) |
-| C2f 블록 @80, 12번 전→후 | 38,912 | 38,147 | 3x3 conv 하나당 약 510 감소 |
+| matmul [400,144]x[144,128] | 3,900 | 1,788 | 2.2 (비트 동일) |
 
-## 4. 회귀 테스트 (ttsim, 모든 패치 적용)
+- conv 20개 레이어 수치는 1~6번 기준입니다(7~13번 이후 다시 재지 않았습니다).
 
-1. conv(`test_conv2d`, `test_prepare_conv_weights`, `test_conv_transpose2d`): 458 통과 / 2 실패
-   - 실패 2개는 2904채널 `test_conv_dram` 의 pytest 300초 시간 초과(시뮬레이터 속도 문제)이며, 원래 경로에서도 똑같이 실패합니다.
-2. pool 전체: 1,247 통과 / 1 실패(`test_rotate`, 컨테이너에 uid 사용자 없음 — 코드와 무관)
-3. concat 4개 파일: 692 통과
-4. 7·8번 추가 후: slice·concat·slice_write 1,667 통과 / 1 실패(`test_slice_write_nd` TILE rank 8 의 300초 시간 초과 — 시간 제한을 늘리면 켠 상태·끈 상태 모두 통과, 569초 대 571초), conv 458 통과 / 같은 2904채널 시간 초과 2개
-5. 9번 추가 후: conv 458 통과 / 같은 2904채널 시간 초과 2개
-6. 10번 추가 후: matmul 6개 파일 1,658 통과 / 0 실패, conv 458 통과 / 같은 시간 초과 2개
-7. 11·12번 추가 후: matmul 1,658 통과 / 0 실패, conv 458 통과 / 같은 시간 초과 2개, pool 1,247 통과 / 1 실패(기존과 같은 `test_rotate`)
+## 5. 회귀 테스트 (ttsim, 모든 패치 적용)
 
-## 5. 알려진 한계와 남은 일
+| 묶음 | 결과 | 실패 설명 |
+|---|---|---|
+| conv (`test_conv2d`, `test_prepare_conv_weights`, `test_conv_transpose2d`) | 458 통과 / 2 실패 | 2904채널 `test_conv_dram` 2개의 300초 시간 초과(시뮬레이터 속도). 원본 경로에서도 똑같이 실패 |
+| pool 전체 | 1,247 통과 / 1 실패 | `test_rotate`: 컨테이너에 uid 사용자가 없어서. 코드와 무관 |
+| matmul 6개 파일 | 1,658 통과 / 0 실패 | — |
+| slice·concat·slice_write | 1,667 통과 / 1 실패 | `test_slice_write_nd` TILE rank 8 의 300초 시간 초과. 시간 제한을 늘리면 켬·끔 모두 통과(569초 대 571초) |
 
-1. 모든 수치는 시뮬레이터 기준입니다. 실제 칩 검증이 필요합니다.
-2. `prepare_conv2d_weights.cpp` 의 `(dtype != BFP8) || (dtype != BFP4)` 는 항상 참인 원본 버그로, 아직 고치지 않았습니다.
-3. maxpool 분리 계산의 halo Move 생략은 시도했으나 큰 창(36x36)에서 CB 가 L1 범위를 넘어 되돌렸습니다. 같은 여유 판정을 쓰려면 pool 의 CB 크기 추정이 먼저 필요합니다.
-4. 다음 후보: conv 사이 DRAM↔L1 샤딩 왕복(conv 하나당 약 2.2k, halo 가 interleaved 입력을 직접 읽게 해야 함), K 나머지가 16 초과(K=56 등)인 경우 패딩.
+## 6. 써 보기
+
+```bash
+git clone -b tt-opt https://github.com/ACORN0415/tt-metal-custom-optimization.git
+cd tt-metal-custom-optimization && ./build_metal.sh
+# 시뮬레이터: ttsim 을 받은 뒤
+export TT_METAL_SIMULATOR=/path/to/libttsim_bh.so TT_METAL_SLOW_DISPATCH_MODE=1
+# 특정 패치만 끄고 비교
+TT_CONV_HALO_FUSED_INPUT=0 python3 my_model.py
+```
+
+## 7. 알려진 한계와 다음 일
+
+1. 모든 수치는 시뮬레이터 기준입니다. 실제 Blackhole 칩 검증이 필요합니다.
+2. maxpool 분리 계산의 Move 생략은 시도했으나 큰 창(36x36)에서 CB 가 L1 범위를 넘어 되돌렸습니다. pool 의 CB 크기 추정이 먼저 필요합니다.
+3. conv 출력의 ShardedToInterleaved(conv 하나당 약 1.3k)가 남았습니다. conv 출력 writer 가 DRAM 에 바로 쓰도록 해야 없앨 수 있습니다.
+4. K 나머지가 16 보다 큰 matmul(K=56: 3,509, K=64 는 1,466)은 아직 CPU 로 0 을 채웁니다. 블록 끝으로 모으기와 NoC 복사 두 방법을 시도했으나 효과가 없거나 더 느렸습니다.
+5. `prepare_conv2d_weights.cpp` 의 `(dtype != BFP8) || (dtype != BFP4)` 는 항상 참인 원본 버그로, 아직 고치지 않았습니다.
+
+그래프는 `python3 docs/tt-opt/make_charts.py` 로 다시 만들 수 있습니다.
