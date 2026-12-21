@@ -42,14 +42,24 @@ FORCE_INLINE void fused_halo_gather() {
             const uint32_t npages = get_arg_val<uint32_t>(FH_RT + 3);
             const uint32_t page_bytes = get_tile_size(FH_SRC_CB);
             const auto src = TensorAccessor(src_args, src_addr, page_bytes);
+            // The first block alone, so the untilize can start on it, then the rest in one batch.
+            constexpr uint32_t block_pages = FH_BLOCK_WT * (FH_BLOCK_H / 32);
+            const uint32_t first_n = npages < block_pages ? npages : block_pages;
             uint32_t dst = src_cb.get_write_ptr();
-            for (uint32_t i = 0; i < npages; ++i, dst += page_bytes) {
+            for (uint32_t i = 0; i < first_n; ++i, dst += page_bytes) {
                 noc_async_read_page(first_page + i, src, dst);
             }
             noc_async_read_barrier();
+            src_cb.push_back(block_pages);
+            for (uint32_t i = first_n; i < npages; ++i, dst += page_bytes) {
+                noc_async_read_page(first_page + i, src, dst);
+            }
+            noc_async_read_barrier();
+            src_cb.push_back(FH_IN_NPAGES - block_pages);
         }
-#endif
+#else
         src_cb.push_back(FH_IN_NPAGES);
+#endif
     }
 
 #if FH_PAD_CFG_CB != 0
