@@ -355,6 +355,8 @@ void kernel_main() {
                                         auto* t = reinterpret_cast<uint16_t*>(dst);
                                         fill_pad_face<uint16_t, in0_last_ktile_w, 32, 2, 2, 0, 0>(t, 0);
                                         fill_pad_face<uint16_t, in0_last_ktile_w, 32, 2, 2, 1, 0>(t, 0);
+                                        // the stores must land before the block is multicast
+                                        drain_pad_stores<DataFormat::Float16_b>(dst);
                                     }
                                 } else if (bh < num_blocks_h_dim - 1 || h < last_block_h) {
                                     noc.async_read(
