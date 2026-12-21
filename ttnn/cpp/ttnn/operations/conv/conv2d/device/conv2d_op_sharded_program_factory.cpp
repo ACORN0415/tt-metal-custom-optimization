@@ -7,6 +7,8 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <map>
+#include <variant>
 #include <string>
 #include <utility>
 #include <tt_stl/assert.hpp>
@@ -1170,6 +1172,43 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor_sharded(
         compute_kernel_args.push_back(static_cast<uint32_t>(split_reader_cb_shared));
     }
 
+    // Fused output copy (Conv2dInputs::dram_out): the writer kernels copy each core's finished output shard, a
+    // contiguous run of tile pages for a height-sharded conv, into the interleaved destination.
+    Buffer* dram_out_buffer = tensor_args.dram_out.has_value() ? tensor_args.dram_out->buffer() : nullptr;
+    std::map<CoreCoord, std::pair<uint32_t, uint32_t>> dram_out_pages;  // core -> (first page, page count)
+    if (dram_out_buffer != nullptr) {
+        TT_FATAL(
+            height_sharded && !is_conv_1d_depthwise_conv && !enable_activation_reuse && !untilize_out &&
+                !populate_skipped_work_cores && input_cores == output_cores,
+            "conv2d dram_out: unsupported configuration");
+        const uint32_t out_cta = writer_compile_time_args.size();
+        tt::tt_metal::TensorAccessorArgs(*dram_out_buffer).append_to(writer_compile_time_args);
+        const std::map<std::string, std::string> fused = {
+            {"FUSED_DRAM_OUT_CTA", std::to_string(out_cta)},
+            {"FUSED_OUT_CB", std::to_string(get_cb_info_by_name(cb_info, Conv2dCb::OUT).index)},
+            {"FUSED_OUT_NTILES", std::to_string(per_core_out_matrix_height_ntiles * per_core_out_matrix_width_ntiles)}};
+        for (const auto& [k, v] : fused) {
+            writer_mcast_sender_defines[k] = v;
+            writer_defines[k] = v;
+        }
+        writer_mcast_sender_defines["FUSED_DRAM_OUT_RT"] = "5";
+        writer_defines["FUSED_DRAM_OUT_RT"] = "2";
+        const uint32_t total_rows = tensor_args.dram_out->padded_shape()[-2] / tt::constants::TILE_HEIGHT;
+        const uint32_t width_tiles = tensor_args.dram_out->padded_shape()[-1] / tt::constants::TILE_WIDTH;
+        TT_FATAL(width_tiles == per_core_out_matrix_width_ntiles, "conv2d dram_out: shard must span the full width");
+        const auto out_cores = corerange_to_cores(
+            output_cores, std::nullopt, output.shard_spec().value().orientation == ShardOrientation::ROW_MAJOR);
+        for (uint32_t k = 0; k < out_cores.size(); ++k) {
+            const uint32_t start = k * per_core_out_matrix_height_ntiles;
+            const uint32_t rows = start >= total_rows ? 0 : std::min(per_core_out_matrix_height_ntiles, total_rows - start);
+            dram_out_pages[out_cores[k]] = {start * width_tiles, rows * width_tiles};
+        }
+    }
+    auto dram_out_args = [&](const CoreCoord& core) {
+        const auto it = dram_out_pages.find(core);
+        return it == dram_out_pages.end() ? std::pair<uint32_t, uint32_t>{0, 0} : it->second;
+    };
+
     // Build the writer_mcast_sender kernel descriptor (placed on mcast_sender_cores).
     // We build runtime_args below after kernel placement is fixed.
     KernelDescriptor writer_mcast_sender_desc;
@@ -1375,6 +1414,12 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor_sharded(
                     }
                 }
                 sender_rt_args.push_back(writer_remaining_tiles_to_push);
+                if (dram_out_buffer != nullptr) {
+                    const auto [first, count] = dram_out_args(core);
+                    sender_rt_args.push_back(dram_out_buffer);  // 5: destination (Buffer* binding)
+                    sender_rt_args.push_back(first);
+                    sender_rt_args.push_back(count);
+                }
                 writer_mcast_sender_desc.emplace_runtime_args(core, sender_rt_args);
             }
         }
@@ -1402,6 +1447,15 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor_sharded(
                         }
                     }
                     receiver_args.push_back(writer_remaining_tiles_to_push);
+                }
+                if (dram_out_buffer != nullptr) {
+                    const auto [first, count] = dram_out_args(core);
+                    std::vector<std::variant<uint32_t, Buffer*>> args(receiver_args.begin(), receiver_args.end());
+                    args.emplace_back(dram_out_buffer);  // 2: destination (Buffer* binding)
+                    args.emplace_back(first);
+                    args.emplace_back(count);
+                    writer_mcast_receiver_desc.emplace_runtime_args(core, args);
+                    continue;
                 }
                 writer_mcast_receiver_desc.runtime_args.emplace_back(core, std::move(receiver_args));
             }

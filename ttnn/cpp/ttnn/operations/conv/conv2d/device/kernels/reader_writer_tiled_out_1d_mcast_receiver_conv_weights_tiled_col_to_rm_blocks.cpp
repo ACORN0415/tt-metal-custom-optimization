@@ -199,6 +199,27 @@ void kernel_main() {
 
     noc.async_write_barrier();
 
+#ifdef FUSED_DRAM_OUT_CTA
+    // Fused sharded-to-interleaved: copy this core's finished output shard to the interleaved destination.
+    {
+        constexpr auto fused_out_args = TensorAccessorArgs<FUSED_DRAM_OUT_CTA>();
+        const uint32_t fused_out_addr = get_arg_val<uint32_t>(FUSED_DRAM_OUT_RT);
+        const uint32_t fused_first_page = get_arg_val<uint32_t>(FUSED_DRAM_OUT_RT + 1);
+        const uint32_t fused_npages = get_arg_val<uint32_t>(FUSED_DRAM_OUT_RT + 2);
+        if (fused_npages > 0) {
+            const uint32_t page_bytes = get_tile_size(FUSED_OUT_CB);
+            cb_wait_front(FUSED_OUT_CB, FUSED_OUT_NTILES);
+            const auto fused_dst = TensorAccessor(fused_out_args, fused_out_addr, page_bytes);
+            uint32_t src = get_read_ptr(FUSED_OUT_CB);
+            for (uint32_t p = 0; p < fused_npages; ++p, src += page_bytes) {
+                noc_async_write_page(fused_first_page + p, fused_dst, src);
+            }
+            noc_async_write_barrier();
+        }
+    }
+#endif
+
+
 #ifdef CONFIG_TENSOR_IN_DRAM
     if constexpr (split_reader_enabled) {
         // The reader-index page is read through a raw pointer for the whole kernel, so it is popped

@@ -286,6 +286,9 @@ struct Conv2dInputs {
     Tensor a;
     Tensor b;
     std::optional<Tensor> bias;
+    // Set: an interleaved TILE tensor the writer kernels copy the finished output shards into, so the caller needs
+    // no separate sharded-to-interleaved op.  Height-sharded convs only.
+    std::optional<Tensor> dram_out;
 };
 
 // Both CB and tensor allocation sizes are per per tensix core and in bytes.

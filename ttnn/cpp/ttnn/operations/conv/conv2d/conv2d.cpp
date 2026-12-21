@@ -337,6 +337,26 @@ Result conv2d_L1(
             in_channels,
         };
 
+        // A DRAM-interleaved output is written by the conv's own writer kernels (Conv2dInputs::dram_out) instead
+        // of a separate sharded-to-interleaved op: ttsim, 20 cores, ~1.3k clocks per conv.
+        // TT_CONV_FUSED_DRAM_OUT=0 disables.
+        std::optional<Tensor> fused_dram_out;
+        {
+            const char* env = std::getenv("TT_CONV_FUSED_DRAM_OUT");
+            if ((env == nullptr || std::string_view(env) != "0") && memory_config.has_value() &&
+                memory_config->is_dram() && !memory_config->is_sharded() &&
+                conv_config.output_layout == Layout::TILE && !conv_config.enable_activation_reuse &&
+                conv_out_memory_config.memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED &&
+                parallel_config.shard_scheme == TensorMemoryLayout::HEIGHT_SHARDED &&
+                output_parallel_config.grid == parallel_config.grid && groups == 1) {
+                fused_dram_out = ttnn::create_device_tensor(
+                    tt::tt_metal::TensorSpec(
+                        ttnn::Shape({1, 1, batch_size * output_height * output_width, out_channels}),
+                        tt::tt_metal::TensorLayout(output_dtype, tt::tt_metal::PageConfig(Layout::TILE), *memory_config)),
+                    device);
+            }
+        }
+
         // call conv micro op
         auto conv_output = ttnn::prim::conv2d(
             input_tensor_post_tm,
@@ -358,8 +378,13 @@ Result conv2d_L1(
             conv_config.full_inner_dim,
             conv_config.enable_activation_reuse,
             conv_config.config_tensors_in_dram,
-            conv_config.force_split_reader);
+            conv_config.force_split_reader,
+            fused_dram_out);
 
+        if (fused_dram_out.has_value()) {
+            conv_output.deallocate(/*force*/ true);
+            conv_output = *fused_dram_out;
+        }
         if (memory_config.has_value() && memory_config.value() != conv_output.memory_config()) {
             conv_output = ttnn::to_memory_config(conv_output, memory_config.value(), std::nullopt);
         }
@@ -452,6 +477,8 @@ class Conv2dSliceAttr : public ttnn::operations::op_slicing::OpSliceAttr {
 public:
     // false: skip the halo-output ttnn::move in run_L1_op (set by conv2d_DRAM only when L1 has ample headroom).
     bool reallocate_halo_output = true;
+    // Passed to conv2d_L1 as its output memory config (the direct single-slice DRAM path asks for DRAM).
+    std::optional<MemoryConfig> l1_op_output_memory_config;
 
     Conv2dSliceAttr(
         uint32_t batch_size,
@@ -743,7 +770,7 @@ public:
             bias_tensor,
             conv_config_l1,
             compute_config,
-            std::nullopt);
+            l1_op_output_memory_config);
         weight_tensor = std::get<3>(conv2d_result);
         if (bias_tensor.has_value()) {
             bias_tensor->get() = std::get<4>(conv2d_result).value();
@@ -947,9 +974,10 @@ Result conv2d_DRAM(
     }
     if (direct_single_slice) {
         dram_output_tensor.deallocate(true);
+        const MemoryConfig dram_mc{TensorMemoryLayout::INTERLEAVED, BufferType::DRAM};
+        slice_attr.l1_op_output_memory_config = dram_mc;
         auto out = slice_attr.run_L1_op(input_tensor_on_device, {0, 0}, {output_height, output_width});
-        dram_output_tensor = ttnn::to_memory_config(
-            out[0], MemoryConfig{TensorMemoryLayout::INTERLEAVED, BufferType::DRAM});
+        dram_output_tensor = out[0].memory_config() == dram_mc ? out[0] : ttnn::to_memory_config(out[0], dram_mc);
     } else {
         input_tensor_on_device =
             ttnn::reshape(input_tensor_on_device, unflattened_input_shape, unflattened_input_shape);
