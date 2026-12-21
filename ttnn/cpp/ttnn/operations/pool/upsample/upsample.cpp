@@ -165,4 +165,21 @@ ttnn::Tensor upsample(
     // For nearest mode, pass to unified prim (device op handles factory selection)
     return ttnn::prim::upsample(input_tensor, scale_h, scale_w, mode, mem_config, config);
 }
+
+ttnn::Tensor upsample_tiled(
+    const ttnn::Tensor& input_tensor,
+    uint32_t batch_size,
+    uint32_t input_height,
+    uint32_t input_width,
+    std::array<uint32_t, 2> scale_factor,
+    const std::optional<MemoryConfig>& memory_config) {
+    return ttnn::prim::upsample_tiled(
+        input_tensor,
+        batch_size,
+        input_height,
+        input_width,
+        scale_factor[0],
+        scale_factor[1],
+        memory_config.value_or(input_tensor.memory_config()));
+}
 }  // namespace ttnn::operations::upsample

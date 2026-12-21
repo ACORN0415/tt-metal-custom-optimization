@@ -25,6 +25,7 @@ set(TTNN_OP_POOL_SRCS
     rotate/rotate.cpp
     pool_utils.cpp
     upsample/device//upsample_bilinear_program_factory_multicore.cpp
+    upsample/device/upsample_tiled_program_factory.cpp
     upsample/device/upsample_common.cpp
     upsample/device/upsample_device_operation.cpp
     upsample/device/upsample_program_factory_multicore_sharded.cpp

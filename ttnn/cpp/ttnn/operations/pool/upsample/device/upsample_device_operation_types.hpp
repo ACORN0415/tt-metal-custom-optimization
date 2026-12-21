@@ -17,6 +17,9 @@ struct UpsampleParams {
     tt::tt_metal::MemoryConfig output_mem_config;
     DeviceComputeKernelConfig compute_kernel_config;
     std::optional<ttnn::operations::sliding_window::SlidingWindowConfig> sliding_window_config = std::nullopt;
+    // Set: nearest upsample of a TILE [1, 1, N*H*W, C] input (these N, H, W) into a TILE [1, 1, N*Ho*Wo, C] output,
+    // both interleaved (UpsampleTiledProgramFactory).
+    std::optional<std::array<uint32_t, 3>> tiled_nhw = std::nullopt;
 };
 
 }  // namespace ttnn::prim

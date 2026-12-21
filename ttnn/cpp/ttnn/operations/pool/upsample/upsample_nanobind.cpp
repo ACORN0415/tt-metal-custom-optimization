@@ -75,6 +75,21 @@ void bind_upsample(nb::module_& mod) {
         nb::arg("mode") = "nearest",
         nb::arg("memory_config") = nb::none(),
         nb::arg("compute_kernel_config") = nb::none());
+
+    ttnn::bind_function<"upsample_tiled">(
+        mod,
+        R"doc(
+        Nearest upsample of a TILE [1, 1, N*H*W, C] tensor (C a multiple of 32, bf16, interleaved) into a TILE
+        [1, 1, N*H*scale_h*W*scale_w, C] tensor in one op.
+        )doc",
+        &ttnn::upsample_tiled,
+        nb::arg("input_tensor"),
+        nb::arg("batch_size"),
+        nb::arg("input_height"),
+        nb::arg("input_width"),
+        nb::arg("scale_factor"),
+        nb::kw_only(),
+        nb::arg("memory_config") = nb::none());
 }
 
 }  // namespace

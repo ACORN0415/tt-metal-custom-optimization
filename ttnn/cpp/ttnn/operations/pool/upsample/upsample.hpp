@@ -19,8 +19,19 @@ ttnn::Tensor upsample(
     const std::optional<MemoryConfig>& output_mem_config = std::nullopt,
     const std::optional<DeviceComputeKernelConfig>& compute_kernel_config = std::nullopt);
 
+// Nearest upsample of a TILE [1, 1, N*H*W, C] tensor into a TILE [1, 1, N*Ho*Wo, C] tensor, both interleaved, in
+// one op (no untilize/tilize around it).
+ttnn::Tensor upsample_tiled(
+    const ttnn::Tensor& input_tensor,
+    uint32_t batch_size,
+    uint32_t input_height,
+    uint32_t input_width,
+    std::array<uint32_t, 2> scale_factor,
+    const std::optional<MemoryConfig>& memory_config = std::nullopt);
+
 }  // namespace operations::upsample
 
 using ttnn::operations::upsample::upsample;
+using ttnn::operations::upsample::upsample_tiled;
 
 }  // namespace ttnn
