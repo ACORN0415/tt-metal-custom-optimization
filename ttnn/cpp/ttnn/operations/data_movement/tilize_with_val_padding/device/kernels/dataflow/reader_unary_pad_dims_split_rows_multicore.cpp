@@ -34,12 +34,28 @@ void kernel_main() {
     Noc noc;
     DataflowBuffer dfb_in0(dfb::in0);
 
+    // Zero padding of whole rows: NoC copies from the hardware zero region instead of CPU stores (ttsim, 20 cores:
+    // 400x256 bf16 to TILE, whose last block is half padding, 7,941 -> ~1.6k clocks).
+    auto fill = [&](uint32_t addr, uint32_t n_bytes) {
+        if (pad_value == 0 && n_bytes >= 64 && (addr & 31) == 0) {
+            const uint64_t zeros = get_noc_addr(MEM_ZEROS_BASE);
+            while (n_bytes >= 32) {
+                const uint32_t n = n_bytes >= MEM_ZEROS_SIZE ? MEM_ZEROS_SIZE : (n_bytes & ~31u);
+                noc_async_read(zeros, addr, n);
+                addr += n;
+                n_bytes -= n;
+            }
+            noc_async_read_barrier();
+        }
+        dataflow_kernel_lib::fill_l1_range<elem_size>(addr, n_bytes, pad_value);
+    };
+
     auto pad_blocks = [&](uint32_t num_blocks) {
         for (uint32_t i = 0; i < num_blocks; i++) {
             dfb_in0.reserve_back(num_tiles_per_row);
             uint32_t l1_write_addr = dfb_in0.get_write_ptr();
             const uint32_t pad_bytes = padded_X_size << 5;  // "<< 5" = "* tile_height"
-            dataflow_kernel_lib::fill_l1_range<elem_size>(l1_write_addr, pad_bytes, pad_value);
+            fill(l1_write_addr, pad_bytes);
             dfb_in0.push_back(num_tiles_per_row);
         }
     };
@@ -77,7 +93,7 @@ void kernel_main() {
         }
 
         const uint32_t row_pad_bytes = padding_rows * padded_X_size;
-        dataflow_kernel_lib::fill_l1_range<elem_size>(l1_write_addr, row_pad_bytes, pad_value);
+        fill(l1_write_addr, row_pad_bytes);
         noc.async_read_barrier();
         dfb_in0.push_back(num_tiles_per_row * has_rows);
     };
