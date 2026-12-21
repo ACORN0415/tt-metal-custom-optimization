@@ -245,7 +245,17 @@ void kernel_main() {
             } else {
                 // ROW_MAJOR output: pack directly to output CB
                 if (last_c_block) {
-                    pack_untilize_dest<partial_iter_output_tiles>(out_cb_id, 1, 0);
+                    // pack_untilize does not support a narrower remainder block under a wider init: the packer
+                    // keeps the max_tiles_per_iter row width and writes past the last stick of the shard (out of
+                    // L1 bounds when the output buffer ends at the top of L1).  Re-init to the remainder width
+                    // for this block and back afterwards.
+                    if constexpr (in_nblocks_c > 1 && partial_iter_output_tiles != max_tiles_per_iter) {
+                        pack_untilize_dest_init<partial_iter_output_tiles>(out_cb_id);
+                        pack_untilize_dest<partial_iter_output_tiles>(out_cb_id, 1, 0);
+                        pack_untilize_dest_init<max_tiles_per_iter>(out_cb_id);
+                    } else {
+                        pack_untilize_dest<partial_iter_output_tiles>(out_cb_id, 1, 0);
+                    }
                 } else {
                     pack_untilize_dest<max_tiles_per_iter>(out_cb_id, 1, 0);
                 }

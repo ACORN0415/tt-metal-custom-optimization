@@ -345,6 +345,25 @@ static std::vector<Tensor> pool2d_L1(
         /*default_approx_mode=*/true,
         /*default_fp32_acc=*/input_tensor_sharded.dtype() == DataType::FLOAT32,
         /*default_l1_acc=*/false);
+    // The halo-output move only closes the hole the freed input shard leaves above the halo output.  Circular
+    // buffers live below the lowest L1 buffer, so after the halo the move is needed only when the room below the
+    // lowest buffer is short of what the pool still allocates (its circular buffers and output); checked below with
+    // a 2x margin on the estimate (ttsim, 20 cores: 525-750 clocks per pool, two per separable max pool).
+    // TT_POOL_HALO_MOVE=1 always moves.
+    std::optional<uint64_t> pool_l1_need;
+    // Max pool only: the avg-pool kernels still overrun the output shard in some configurations (e.g. 290
+    // channels, 3x3/s2, count_include_pad=False), which the move happens to keep inside L1.
+    if (reallocate_halo_output && !return_indices && pool_type == Pool2DType::MAX_POOL2D) {
+        const char* mv = std::getenv("TT_POOL_HALO_MOVE");
+        if (mv == nullptr || std::string_view(mv) != "1") {
+            const auto usage = calculate_L1_usage_for_pool2d_slice(
+                *input_tensor.device(), input_h, input_w, output_shape[1], output_shape[2], padding_4d,
+                ceil_pad.value_or(std::array<uint32_t, 2>{0, 0}), return_indices, pool_type, count_include_pad,
+                divisor_override, input_tensor.dtype(), dtype, input_tensor.layout(), output_layout,
+                input_tensor_sharded.memory_config(), sliding_window_config, config_tensor_in_dram);
+            pool_l1_need = static_cast<uint64_t>(usage.pool_cb_size) + usage.output_tensor_size;
+        }
+    }
     Tensor haloed_tensor = ttnn::halo(
         input_tensor_sharded,
         sliding_window_config,
@@ -359,6 +378,14 @@ static std::vector<Tensor> pool2d_L1(
         input_tensor_sharded.deallocate(/*force*/ true);
     }
 
+    if (reallocate_halo_output && pool_l1_need.has_value()) {
+        auto* dev = haloed_tensor.device();
+        const uint64_t base = dev->allocator()->get_base_allocator_addr(tt::tt_metal::HalMemType::L1);
+        const uint64_t lowest = dev->lowest_occupied_compute_l1_address().value_or(dev->l1_size_per_core());
+        if (lowest > base && lowest - base >= 2 * *pool_l1_need) {
+            reallocate_halo_output = false;
+        }
+    }
     if (reallocate_halo_output) {
         haloed_tensor = ttnn::move(haloed_tensor);
     }
