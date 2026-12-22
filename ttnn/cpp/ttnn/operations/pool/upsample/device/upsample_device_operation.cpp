@@ -14,10 +14,6 @@ namespace ttnn::prim {
 
 static std::array<uint32_t, 4> get_input_shape(const UpsampleParams& args, const Tensor& input) {
     // For bilinear mode, input is haloed - use sliding_window_config for original dimensions
-    if (args.tiled_nhw.has_value()) {
-        const auto& t = *args.tiled_nhw;
-        return {t[0], t[1], t[2], input.logical_shape()[-1]};
-    }
     if (args.mode == "bilinear" && args.sliding_window_config.has_value()) {
         const auto& swc = args.sliding_window_config.value();
         return {swc.batch_size, swc.input_hw.first, swc.input_hw.second, swc.channels};
@@ -28,9 +24,6 @@ static std::array<uint32_t, 4> get_input_shape(const UpsampleParams& args, const
 
 UpsampleOperation::program_factory_t UpsampleOperation::select_program_factory(
     const operation_attributes_t& args, const Tensor& input) {
-    if (args.tiled_nhw.has_value()) {
-        return UpsampleTiledProgramFactory{};
-    }
     if (args.mode == "bilinear") {
         return UpsampleBilinearProgramFactory{};
     }
@@ -59,19 +52,6 @@ void UpsampleOperation::validate_on_program_cache_miss(const operation_attribute
 
     // Mode validation
     TT_FATAL(args.mode == "bilinear" || args.mode == "nearest", "mode must be 'nearest' or 'bilinear'");
-
-    if (args.tiled_nhw.has_value()) {
-        const auto& t = *args.tiled_nhw;
-        TT_FATAL(
-            args.mode == "nearest" && operations::pool::upsample::is_integer_scale(args.scale_factor_h) &&
-                operations::pool::upsample::is_integer_scale(args.scale_factor_w) && input.layout() == Layout::TILE &&
-                input.dtype() == DataType::BFLOAT16 && !input.memory_config().is_sharded() &&
-                !args.output_mem_config.is_sharded() && input.logical_shape().rank() == 4 &&
-                input.logical_shape()[0] == 1 && input.logical_shape()[1] == 1 &&
-                input.logical_shape()[2] == t[0] * t[1] * t[2] && input.logical_shape()[3] % 32 == 0,
-            "upsample_tiled: needs an interleaved bf16 TILE [1, 1, N*H*W, C] input, C % 32 == 0, integer scales");
-        return;
-    }
 
     // Bilinear-specific requirements
     if (args.mode == "bilinear") {
@@ -107,13 +87,6 @@ void UpsampleOperation::validate_on_program_cache_miss(const operation_attribute
 UpsampleOperation::spec_return_value_t UpsampleOperation::compute_output_specs(
     const operation_attributes_t& args, const Tensor& input) {
     const auto input_shape = get_input_shape(args, input);
-    if (args.tiled_nhw.has_value()) {
-        const uint32_t ho = input_shape[1] * static_cast<uint32_t>(args.scale_factor_h);
-        const uint32_t wo = input_shape[2] * static_cast<uint32_t>(args.scale_factor_w);
-        return tt::tt_metal::TensorSpec(
-            ttnn::Shape({1, 1, input_shape[0] * ho * wo, input_shape[3]}),
-            tt::tt_metal::TensorLayout(input.dtype(), tt::tt_metal::PageConfig(Layout::TILE), args.output_mem_config));
-    }
 
     // Compute output dimensions (floor for PyTorch compatibility).
     // launch() calls this before validate_on_program_cache_miss, so the shape checks must live here.
@@ -203,24 +176,6 @@ ttnn::Tensor upsample(
             .output_mem_config = output_mem_config,
             .compute_kernel_config = compute_kernel_config,
             .sliding_window_config = sliding_window_config},
-        input_tensor);
-}
-
-ttnn::Tensor upsample_tiled(
-    const ttnn::Tensor& input_tensor,
-    uint32_t batch_size,
-    uint32_t input_height,
-    uint32_t input_width,
-    uint32_t scale_h,
-    uint32_t scale_w,
-    const MemoryConfig& output_mem_config) {
-    return ttnn::device_operation::launch<UpsampleOperation>(
-        UpsampleParams{
-            .scale_factor_h = static_cast<float>(scale_h),
-            .scale_factor_w = static_cast<float>(scale_w),
-            .mode = "nearest",
-            .output_mem_config = output_mem_config,
-            .tiled_nhw = std::array<uint32_t, 3>{batch_size, input_height, input_width}},
         input_tensor);
 }
 

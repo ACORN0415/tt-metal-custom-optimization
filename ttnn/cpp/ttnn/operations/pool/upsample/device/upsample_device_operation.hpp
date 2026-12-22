@@ -44,12 +44,6 @@ struct UpsampleNearestFloatProgramFactory {
         const UpsampleParams& operation_attributes, const Tensor& input_tensor, Tensor& output_tensor);
 };
 
-// Untilize, nearest gather and tilize in one program (UpsampleParams::tiled_nhw).
-struct UpsampleTiledProgramFactory {
-    static tt::tt_metal::ProgramDescriptor create_descriptor(
-        const UpsampleParams& operation_attributes, const Tensor& input_tensor, Tensor& output_tensor);
-};
-
 struct UpsampleOperation {
     using operation_attributes_t = UpsampleParams;
     using tensor_args_t = Tensor;
@@ -59,8 +53,7 @@ struct UpsampleOperation {
         UpsampleBilinearProgramFactory,
         UpsampleMultiCoreInterleavedProgramFactory,
         UpsampleMultiCoreShardedProgramFactory,
-        UpsampleNearestFloatProgramFactory,
-        UpsampleTiledProgramFactory>;
+        UpsampleNearestFloatProgramFactory>;
 
     static program_factory_t select_program_factory(const operation_attributes_t& args, const Tensor& input);
     static void validate_on_program_cache_miss(const operation_attributes_t& args, const Tensor& input);
@@ -76,14 +69,5 @@ ttnn::Tensor upsample(
     const MemoryConfig& output_mem_config,
     const DeviceComputeKernelConfig& compute_kernel_config,
     const std::optional<ttnn::operations::sliding_window::SlidingWindowConfig>& sliding_window_config = std::nullopt);
-
-ttnn::Tensor upsample_tiled(
-    const ttnn::Tensor& input_tensor,
-    uint32_t batch_size,
-    uint32_t input_height,
-    uint32_t input_width,
-    uint32_t scale_h,
-    uint32_t scale_w,
-    const MemoryConfig& output_mem_config);
 
 }  // namespace ttnn::prim
