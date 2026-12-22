@@ -80,7 +80,9 @@ void bind_upsample(nb::module_& mod) {
         mod,
         R"doc(
         Nearest upsample of a TILE [1, 1, N*H*W, C] tensor (C a multiple of 32, bf16, interleaved) into a TILE
-        [1, 1, N*H*scale_h*W*scale_w, C] tensor in one op.
+        [1, 1, N*H*scale_h*W*scale_w, C] tensor in one op.  channels / input_channel_offset read a tile-aligned
+        channel window of a wider input; output_tensor / output_channel_offset write into a channel window of an
+        existing tensor (e.g. a concat buffer), which is returned.
         )doc",
         &ttnn::upsample_tiled,
         nb::arg("input_tensor"),
@@ -89,7 +91,11 @@ void bind_upsample(nb::module_& mod) {
         nb::arg("input_width"),
         nb::arg("scale_factor"),
         nb::kw_only(),
-        nb::arg("memory_config") = nb::none());
+        nb::arg("memory_config") = nb::none(),
+        nb::arg("channels") = 0,
+        nb::arg("input_channel_offset") = 0,
+        nb::arg("output_tensor") = nb::none(),
+        nb::arg("output_channel_offset") = 0);
 }
 
 }  // namespace

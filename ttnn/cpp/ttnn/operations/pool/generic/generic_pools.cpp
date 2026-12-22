@@ -216,6 +216,7 @@ static std::vector<Tensor> pool2d_L1(
     uint32_t num_cores_nhw = 0;
     uint32_t num_cores_c = 0;
     Tensor input_tensor_sharded = input_tensor;
+    std::optional<MemoryConfig> deferred_input_mc;
     if (!out_memory_config.shard_spec().has_value()) {
         // Input is not sharded. Perform sharding.
 
@@ -260,8 +261,22 @@ static std::vector<Tensor> pool2d_L1(
             ttsl::SmallVector<std::array<uint32_t, 2>> pad_spec = {{0, 0}, {0, 0}, {0, 0}, {0, padding_needed}};
             input_tensor_flattened = ttnn::pad(input_tensor_flattened, pad_spec, 0.0f);
         }
-        input_tensor_sharded = ttnn::to_memory_config(input_tensor_flattened, in_memory_config, std::nullopt);
-        out_memory_config = input_tensor_sharded.memory_config();
+        // An interleaved TILE input is read straight into the halo (HaloParams::input_memory_config_override) instead
+        // of an interleaved-to-sharded op first: ttsim, 20 cores, SPPF 5x5 pools @10x10x128 ~700 clocks each.
+        // TT_POOL_HALO_FUSED_INPUT=0 disables.
+        const char* fuse_env = std::getenv("TT_POOL_HALO_FUSED_INPUT");
+        if ((fuse_env == nullptr || std::string_view(fuse_env) != "0") && !config_tensor_in_dram &&
+            input_tensor_flattened.layout() == Layout::TILE && !input_tensor_flattened.memory_config().is_sharded() &&
+            in_memory_config.memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED &&
+            in_memory_config.shard_spec().has_value() &&
+            in_memory_config.shard_spec()->shape[1] == input_tensor_flattened.padded_shape()[-1] &&
+            in_memory_config.shard_spec()->shape[0] % tt::constants::TILE_HEIGHT == 0) {
+            deferred_input_mc = in_memory_config;
+            input_tensor_sharded = input_tensor_flattened;
+        } else {
+            input_tensor_sharded = ttnn::to_memory_config(input_tensor_flattened, in_memory_config, std::nullopt);
+        }
+        out_memory_config = in_memory_config;
 
     } else {
         TT_FATAL(
@@ -360,7 +375,7 @@ static std::vector<Tensor> pool2d_L1(
                 *input_tensor.device(), input_h, input_w, output_shape[1], output_shape[2], padding_4d,
                 ceil_pad.value_or(std::array<uint32_t, 2>{0, 0}), return_indices, pool_type, count_include_pad,
                 divisor_override, input_tensor.dtype(), dtype, input_tensor.layout(), output_layout,
-                input_tensor_sharded.memory_config(), sliding_window_config, config_tensor_in_dram);
+                deferred_input_mc.value_or(input_tensor_sharded.memory_config()), sliding_window_config, config_tensor_in_dram);
             pool_l1_need = static_cast<uint64_t>(usage.pool_cb_size) + usage.output_tensor_size;
         }
     }
@@ -372,9 +387,10 @@ static std::vector<Tensor> pool2d_L1(
         false,
         parallel_config.shard_orientation == ShardOrientation::COL_MAJOR,
         is_out_tiled,
-        config_tensor_in_dram);
+        config_tensor_in_dram,
+        deferred_input_mc);
 
-    if (deallocate_input || is_input_tensor_in_dram) {
+    if (!deferred_input_mc.has_value() && (deallocate_input || is_input_tensor_in_dram)) {
         input_tensor_sharded.deallocate(/*force*/ true);
     }
 

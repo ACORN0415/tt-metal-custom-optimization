@@ -28,7 +28,7 @@ def C(name, x, H, W, c1, c2, k=3, s=1, r=None, o=None):
     return f(x, r, o), Ho, Wo
 def tile(t):
     return t if t.layout == ttnn.TILE_LAYOUT else ttnn.to_layout(t, ttnn.TILE_LAYOUT)
-def c2f(name, x, H, W, c1, c2, n, shortcut):
+def c2f(name, x, H, W, c1, c2, n, shortcut, o=None):
     c = c2 // 2
     if os.environ.get("C2F_CAT", "1") == "1" and all((2 + i) * c % 32 == 0 for i in range(n)):
         # The convs write straight into the concat buffer (conv2d output_tensor); only the halves that feed the
@@ -45,8 +45,8 @@ def c2f(name, x, H, W, c1, c2, n, shortcut):
                 raise RuntimeError("C2F_CAT needs RES=1")
             if i + 1 < n:
                 prev = ttnn.slice(cat, [0, 0, 0, off], [1, 1, H * W, off + c])
-        out, _, _ = C(name + ".cv2", cat, H, W, (2 + n) * c, c2, 1)
-        return tile(out)
+        out, _, _ = C(name + ".cv2", cat, H, W, (2 + n) * c, c2, 1, o=o)
+        return out if o is not None else tile(out)
     y, _, _ = C(name + ".cv1", x, H, W, c1, 2 * c, 1)
     y = tile(y)
     # concat([y[:, :c], y[:, c:], ...]) == concat([y, ...]): only the second half is needed as a tensor.
@@ -63,22 +63,26 @@ def c2f(name, x, H, W, c1, c2, n, shortcut):
     cat = ttnn.concat(parts[:1] + parts[2:] if whole else parts, dim=-1)
     out, _, _ = C(name + ".cv2", cat, H, W, (2 + n) * c, c2, 1)
     return tile(out)
-def sppf(x, H, W, c1, c2):
+def sppf(x, H, W, c1, c2, o=None):
     c = c1 // 2
     y, _, _ = C("sppf.cv1", x, H, W, c1, c, 1)
     y = tile(y); ps = [y]
     for i in range(3):
         ps.append(ttnn.max_pool2d(ps[-1], batch_size=1, input_h=H, input_w=W, channels=c, kernel_size=[5, 5], stride=[1, 1],
                                   padding=[2, 2], dilation=[1, 1], output_layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG))
-    out, _, _ = C("sppf.cv2", ttnn.concat([tile(p) for p in ps], dim=-1), H, W, 4 * c, c2, 1)
-    return tile(out)
+    out, _, _ = C("sppf.cv2", ttnn.concat([tile(p) for p in ps], dim=-1), H, W, 4 * c, c2, 1, o=o)
+    return out if o is not None else tile(out)
 def up(x, H, W, Cc):
     if os.environ.get("UPTILED", "1") == "1":
         return ttnn.upsample_tiled(tile(x), 1, H, W, [2, 2], memory_config=ttnn.DRAM_MEMORY_CONFIG)
     t = ttnn.reshape(ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT), [1, H, W, Cc])
     t = ttnn.upsample(t, 2)
     return tile(ttnn.reshape(t, [1, 1, 4 * H * W, Cc]))
+def buf(H, W, ch):
+    return ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, H * W, ch]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG)
 def forward(x):
+    if os.environ.get("NECK_CAT", "1") == "1":
+        return forward_neck_cat(x)
     H = S
     x, H, W = C("0", x, H, H, 3, 16, 3, 2)
     x, H, W = C("1", tile(x), H, W, 16, 32, 3, 2)
@@ -96,6 +100,34 @@ def forward(x):
     n18 = c2f("18", ttnn.concat([tile(d16), n12], dim=-1), H4, H4, 192, 128, 1, False)
     d19, _, _ = C("19", n18, H4, H4, 128, 128, 3, 2)
     n21 = c2f("21", ttnn.concat([tile(d19), p5], dim=-1), H5, H5, 384, 256, 1, False)
+    return heads(n15, n18, n21, H3, H4, H5)
+def forward_neck_cat(x):
+    # The neck concats are buffers the producers write into (conv2d output_tensor, upsample_tiled output_tensor);
+    # p5 and n12 are read from them by the upsamples (input_channel_offset).
+    H = S
+    x, H, W = C("0", x, H, H, 3, 16, 3, 2)
+    x, H, W = C("1", tile(x), H, W, 16, 32, 3, 2)
+    x = c2f("2", tile(x), H, W, 32, 32, 1, True)
+    x, H, W = C("3", x, H, W, 32, 64, 3, 2)
+    H3 = H; cat15 = buf(H3, H3, 128 + 64); cat18 = buf(H3 // 2, H3 // 2, 64 + 128)
+    c2f("4", tile(x), H, W, 64, 64, 2, True, o=(cat15, 128))
+    x, H, W = C("5", ttnn.slice(cat15, [0, 0, 0, 128], [1, 1, H * W, 192]), H, W, 64, 128, 3, 2)
+    H4 = H; cat12 = buf(H4, H4, 256 + 128); cat21 = buf(H4 // 2, H4 // 2, 128 + 256)
+    c2f("6", tile(x), H, W, 128, 128, 2, True, o=(cat12, 256))
+    x, H, W = C("7", ttnn.slice(cat12, [0, 0, 0, 256], [1, 1, H * W, 384]), H, W, 128, 256, 3, 2)
+    x = c2f("8", tile(x), H, W, 256, 256, 1, True)
+    H5 = H
+    sppf(x, H, W, 256, 256, o=(cat21, 128))
+    ttnn.upsample_tiled(cat21, 1, H5, H5, [2, 2], channels=256, input_channel_offset=128, output_tensor=cat12, output_channel_offset=0)
+    c2f("12", cat12, H4, H4, 384, 128, 1, False, o=(cat18, 64))
+    ttnn.upsample_tiled(cat18, 1, H4, H4, [2, 2], channels=128, input_channel_offset=64, output_tensor=cat15, output_channel_offset=0)
+    n15 = c2f("15", cat15, H3, H3, 192, 64, 1, False)
+    C("16", n15, H3, H3, 64, 64, 3, 2, o=(cat18, 0))
+    n18 = c2f("18", cat18, H4, H4, 192, 128, 1, False)
+    C("19", n18, H4, H4, 128, 128, 3, 2, o=(cat21, 0))
+    n21 = c2f("21", cat21, H5, H5, 384, 256, 1, False)
+    return heads(n15, n18, n21, H3, H4, H5)
+def heads(n15, n18, n21, H3, H4, H5):
     outs = []
     for i, (f, h, c) in enumerate([(n15, H3, 64), (n18, H4, 128), (n21, H5, 256)]):
         b, _, _ = C(f"det{i}.b0", f, h, h, c, 64); b, _, _ = C(f"det{i}.b1", tile(b), h, h, 64, 64); b, _, _ = C(f"det{i}.b2", tile(b), h, h, 64, 64, 1)

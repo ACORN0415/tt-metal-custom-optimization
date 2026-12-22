@@ -1388,6 +1388,17 @@ Conv2dConfig determine_conv_config_for_auto_shard(
     const bool height_fits = height.total_size <= free_l1;
     // Even with only 4 cores busy (10x10 outputs), height sharding beat block sharding on a 120-core grid; block only
     // won on a 20-core grid for two such layers, by <1% of the network total, so no core-count exception is made.
+    // Exception: a conv whose output is a few tile rows (height sharding busies at most a quarter of the grid) and
+    // at least 8 output-channel tiles.  ttsim, 20 cores, with the fused paths height sharding gets: 128->256 3x3/s2
+    // @20 10,240 -> 7,168 clocks (block, incl. its sharding and halo ops), 256->256 3x3 @10 17,655 -> 8,961.
+    // TT_CONV_SMALL_NHW_BLOCK=0 disables.
+    const char* small_env = std::getenv("TT_CONV_SMALL_NHW_BLOCK");
+    const uint32_t grid_cores = compute_grid_size.x * compute_grid_size.y;
+    if (!legacy_min_l1 && height_fits && (small_env == nullptr || std::string_view(small_env) != "0") && !is_mm_conv &&
+        groups == 1 && height.core_count * 4 <= grid_cores && out_channels >= 8 * tt::constants::TILE_WIDTH &&
+        block.core_count >= 2 * height.core_count && block.total_size <= free_l1) {
+        winning_config = block;
+    }
     if (legacy_min_l1 || !height_fits) {
         // Make sure that BS not only has smaller size but provides at least some slicing along the channels.
         // In case we have BS that would slice the tensor only along the HS conv2d code would fail later on.

@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include "ttnn/operations/pool/upsample/device/upsample_tiled_device_operation.hpp"
 #include "upsample.hpp"
 #include <algorithm>
 #include "tt-metalium/vocabulary/shape.hpp"
@@ -172,14 +173,22 @@ ttnn::Tensor upsample_tiled(
     uint32_t input_height,
     uint32_t input_width,
     std::array<uint32_t, 2> scale_factor,
-    const std::optional<MemoryConfig>& memory_config) {
+    const std::optional<MemoryConfig>& memory_config,
+    uint32_t channels,
+    uint32_t input_channel_offset,
+    const std::optional<ttnn::Tensor>& output_tensor,
+    uint32_t output_channel_offset) {
+    if (channels == 0) {
+        channels = input_tensor.logical_shape()[-1] - input_channel_offset;
+    }
     return ttnn::prim::upsample_tiled(
         input_tensor,
-        batch_size,
-        input_height,
-        input_width,
-        scale_factor[0],
-        scale_factor[1],
+        {batch_size, input_height, input_width},
+        scale_factor,
+        channels,
+        input_channel_offset,
+        output_tensor,
+        output_channel_offset,
         memory_config.value_or(input_tensor.memory_config()));
 }
 }  // namespace ttnn::operations::upsample

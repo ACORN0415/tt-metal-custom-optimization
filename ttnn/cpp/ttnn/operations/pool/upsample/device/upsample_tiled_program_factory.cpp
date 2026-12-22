@@ -9,7 +9,7 @@
 //   compute: untilizes them, then tilizes the gathered output rows
 //   writer : gathers each output row (one C-wide stick) from the untilized input, then writes the output tiles
 
-#include "ttnn/operations/pool/upsample/device/upsample_device_operation.hpp"
+#include "ttnn/operations/pool/upsample/device/upsample_tiled_device_operation.hpp"
 
 #include <algorithm>
 #include <vector>
@@ -25,13 +25,17 @@ namespace ttnn::prim {
 using namespace tt::tt_metal;
 
 tt::tt_metal::ProgramDescriptor UpsampleTiledProgramFactory::create_descriptor(
-    const UpsampleParams& args, const Tensor& input, Tensor& output) {
-    const auto& nhw = *args.tiled_nhw;
-    const uint32_t N = nhw[0], H = nhw[1], W = nhw[2];
-    const uint32_t sh = static_cast<uint32_t>(args.scale_factor_h), sw = static_cast<uint32_t>(args.scale_factor_w);
+    const UpsampleTiledParams& args, const UpsampleTiledInputs& tensors, Tensor& output) {
+    const Tensor& input = tensors.input;
+    const uint32_t N = args.nhw[0], H = args.nhw[1], W = args.nhw[2];
+    const uint32_t sh = args.scale[0], sw = args.scale[1];
     const uint32_t Ho = H * sh, Wo = W * sw;
-    const uint32_t C = input.logical_shape()[-1];
+    const uint32_t C = args.channels;
     const uint32_t Ct = C / tt::constants::TILE_WIDTH;
+    const uint32_t src_wt = input.padded_shape()[-1] / tt::constants::TILE_WIDTH;
+    const uint32_t src_c0 = args.input_channel_offset / tt::constants::TILE_WIDTH;
+    const uint32_t dst_wt = output.padded_shape()[-1] / tt::constants::TILE_WIDTH;
+    const uint32_t dst_c0 = args.output_channel_offset / tt::constants::TILE_WIDTH;
     const uint32_t total_out = N * Ho * Wo;
     const uint32_t out_tile_rows = tt::div_up(total_out, tt::constants::TILE_HEIGHT);
 
@@ -81,9 +85,9 @@ tt::tt_metal::ProgramDescriptor UpsampleTiledProgramFactory::create_descriptor(
     add_cb(cb_out, 2 * Ct);
 
     const std::string dir = "ttnn/cpp/ttnn/operations/pool/upsample/device/kernels/";
-    std::vector<uint32_t> reader_ct = {cb_in, Ct};
+    std::vector<uint32_t> reader_ct = {cb_in, Ct, src_wt, src_c0};
     TensorAccessorArgs(*input.buffer()).append_to(reader_ct);
-    std::vector<uint32_t> writer_ct = {cb_rm, cb_g, cb_out, Ct, C * 2, total_out, N, H, W, Ho, Wo, sh, sw};
+    std::vector<uint32_t> writer_ct = {cb_rm, cb_g, cb_out, Ct, C * 2, total_out, N, H, W, Ho, Wo, sh, sw, dst_wt, dst_c0};
     TensorAccessorArgs(*output.buffer()).append_to(writer_ct);
 
     KernelDescriptor reader;
@@ -104,7 +108,7 @@ tt::tt_metal::ProgramDescriptor UpsampleTiledProgramFactory::create_descriptor(
 
     for (uint32_t k = 0; k < ncores; ++k) {
         const auto& w = work[k];
-        reader.emplace_runtime_args(cores[k], {input.buffer(), w.i0 * Ct, w.ni * Ct});
+        reader.emplace_runtime_args(cores[k], {input.buffer(), w.i0, w.ni});
         writer.emplace_runtime_args(cores[k], {output.buffer(), w.t0, w.nt, w.i0, w.ni});
         compute.runtime_args.emplace_back(cores[k], std::vector<uint32_t>{w.ni, w.nt});
     }

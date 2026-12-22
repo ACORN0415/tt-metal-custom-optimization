@@ -20,7 +20,9 @@ void kernel_main() {
     constexpr uint32_t Wo = get_compile_time_arg_val(10);
     constexpr uint32_t sh = get_compile_time_arg_val(11);
     constexpr uint32_t sw = get_compile_time_arg_val(12);
-    constexpr auto dst_args = TensorAccessorArgs<13>();
+    constexpr uint32_t dst_wt = get_compile_time_arg_val(13);  // output row width in tiles
+    constexpr uint32_t dst_c0 = get_compile_time_arg_val(14);  // first channel tile written
+    constexpr auto dst_args = TensorAccessorArgs<15>();
 
     const uint32_t dst_addr = get_arg_val<uint32_t>(0);
     const uint32_t t0 = get_arg_val<uint32_t>(1);
@@ -34,7 +36,7 @@ void kernel_main() {
         cb_wait_front(cb_out, Ct);
         uint32_t src = get_read_ptr(cb_out);
         for (uint32_t c = 0; c < Ct; ++c, src += page_bytes) {
-            noc_async_write_page(t * Ct + c, dst, src);
+            noc_async_write_page(t * dst_wt + dst_c0 + c, dst, src);
         }
         noc_async_write_barrier();
         cb_pop_front(cb_out, Ct);
