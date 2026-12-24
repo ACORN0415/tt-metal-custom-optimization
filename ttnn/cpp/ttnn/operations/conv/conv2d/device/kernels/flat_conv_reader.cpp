@@ -23,7 +23,10 @@ private:
         if (g.nt == 0) {
             return;
         }
-        get_local_cb_interface(CB_SRC).fifo_num_pages = Cfg::template CB_TILES<CB_SRC>;  // what cb_reserve_back goes by
+        if constexpr (!Cfg::HOLDS_INPUT) {
+            // What cb_reserve_back goes by.
+            get_local_cb_interface(CB_SRC).fifo_num_pages = Cfg::template CB_TILES<CB_SRC>;
+        }
         const uint32_t src = region.at<Cfg, CB_SRC>();
         FlatSpan span{};
         if constexpr (Cfg::KERNEL == 3 && Cfg::STRIDE == 1) {
@@ -31,24 +34,45 @@ private:
         }
         const bool has_border = span.has_border();
         const uint32_t rows = step_arg(step, ARG_READER_ROWS);
+        // All that can be done before the step may start.
+        InputRows in = input_rows(step, src_wt, 0);
+        begin_read_tiles();
         wait_for_step(step);
         if (has_border) {
             clear_border(span, region.at<Cfg, CB_F>(), Cfg::SB);  // the barriers below cover it
+            begin_read_tiles();
         }
         if constexpr (Cfg::KERNEL == 1 && Cfg::HAS_RESIDUAL) {
             read_residual<Cfg>(step, res_wt, g);  // first: the compute kernel wants it before it frees any activation
+            begin_read_tiles();
         }
 
         // This kernel's share of the input, a few rows per DRAM round trip, never across the end of the CB.
         constexpr uint32_t SRC_CB_ROWS = Cfg::template CB_TILES<CB_SRC> / Ct, READ_ROWS = 4;
-        for (uint32_t r = 0, cb_row = 0, batch = 0; r < rows; r += batch) {
-            batch = rows - r < READ_ROWS ? rows - r : READ_ROWS;
-            batch = SRC_CB_ROWS - cb_row < batch ? SRC_CB_ROWS - cb_row : batch;
-            cb_reserve_back(CB_SRC, batch * Ct);
-            read_input_rows<Cfg>(step, src_wt, r, batch, src + cb_row * Ct * TILE_BYTES);
-            cb_row = cb_row + batch == SRC_CB_ROWS ? 0 : cb_row + batch;
-            noc_async_read_barrier();
-            push_tiles(CB_SRC, batch * Ct);
+        if constexpr (Cfg::HOLDS_INPUT && SRC_CB_ROWS <= READ_ROWS) {
+            if (rows > 0) {
+                read_input_rows<Cfg>(in, rows, src);
+                noc_async_read_barrier();
+                push_tiles(CB_SRC, rows * Ct);
+            }
+        } else {
+            for (uint32_t r = 0, cb_row = 0, batch = 0; r < rows; r += batch) {
+                batch = rows - r < READ_ROWS ? rows - r : READ_ROWS;
+                if (r > 0) {
+                    in = input_rows(step, src_wt, r);
+                    if constexpr (Cfg::SKIP_FIRST_HALF || Cfg::SKIP_LAST_HALF) {
+                        begin_read_tiles();
+                    }
+                }
+                if constexpr (!Cfg::HOLDS_INPUT) {
+                    batch = SRC_CB_ROWS - cb_row < batch ? SRC_CB_ROWS - cb_row : batch;
+                    cb_reserve_back(CB_SRC, batch * Ct);
+                }
+                read_input_rows<Cfg>(in, batch, src + cb_row * Ct * TILE_BYTES);
+                cb_row = !Cfg::HOLDS_INPUT && cb_row + batch == SRC_CB_ROWS ? 0 : cb_row + batch;
+                noc_async_read_barrier();
+                push_tiles(CB_SRC, batch * Ct);
+            }
         }
         if (rows < g.nv) {
             // The writer put the other rows right behind (the CB holds all of them then).

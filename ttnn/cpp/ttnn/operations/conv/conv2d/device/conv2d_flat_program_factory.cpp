@@ -223,6 +223,8 @@ uint32_t weight_slices(const Conv2dFlatStep& step, const Conv2dFlatLayout& l) {
 std::vector<uint32_t> config_of(const Conv2dFlatStep& step, const Conv2dFlatLayout& l) {
     constexpr uint32_t TW = tt::constants::TILE_WIDTH;
     const uint32_t first_half = step.input_channel_offset % TW;
+    const bool holds_input =
+        std::all_of(l.cores.begin(), l.cores.end(), [&](const auto& core) { return core.nv * l.ct <= l.cb_src_tiles; });
     return {
         step.kernel,
         step.stride,
@@ -239,7 +241,8 @@ std::vector<uint32_t> config_of(const Conv2dFlatStep& step, const Conv2dFlatLayo
         l.subblock_h,
         l.chunk_rows,
         weight_slices(step, l),
-        (step.bias.has_value() ? 1u : 0u) | (step.activation.has_value() ? 2u : 0u),
+        (step.bias.has_value() ? 1u : 0u) | (step.activation.has_value() ? 2u : 0u) | (holds_input ? 4u : 0u) |
+            (l.chunk_rows == l.rows ? 8u : 0u),
         step.scale_w,
         step.residual.has_value(),
         l.cb_src_tiles,

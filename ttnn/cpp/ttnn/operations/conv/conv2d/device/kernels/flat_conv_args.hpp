@@ -72,6 +72,9 @@ struct Config {
     static constexpr uint32_t SLICES = arg<14>;      // weight slices; semaphore ids 0..
     static constexpr bool HAS_BIAS = (arg<15> & 1) != 0;
     static constexpr bool HAS_ACTIVATION = (arg<15> & 2) != 0;
+    // Whether CB_SRC / CB_OUT has room for all input / output tiles of a core.
+    static constexpr bool HOLDS_INPUT = (arg<15> & 4) != 0;
+    static constexpr bool HOLDS_OUTPUT = (arg<15> & 8) != 0;
     static constexpr uint32_t SCALE_W = arg<16>;  // FLAT_UPSAMPLE: pixels written per pixel read
     static constexpr bool HAS_RESIDUAL = arg<17> != 0;
     template <uint32_t CB>

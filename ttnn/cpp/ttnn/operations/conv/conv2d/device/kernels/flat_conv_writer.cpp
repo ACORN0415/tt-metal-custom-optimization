@@ -14,6 +14,10 @@ struct Writer {
     template <typename Cfg>
     __attribute__((noinline)) void begin(uint32_t step, uint32_t src_wt) {
         const FlatGeometry g = flat_geometry(step);
+        const uint32_t reader_rows = step_arg(step, ARG_READER_ROWS);
+        // All that can be done before the step may start.
+        const InputRows in = input_rows(step, src_wt, reader_rows);
+        begin_read_tiles();
         wait_for_step(step);
         if (g.nt == 0) {
             return;
@@ -21,14 +25,8 @@ struct Writer {
         if constexpr (Cfg::KERNEL == 1) {
             push_weights<Cfg>(step);  // it multiplies the first rows as soon as they arrive
         }
-        const uint32_t reader_rows = step_arg(step, ARG_READER_ROWS);
         if (reader_rows < g.nv) {
-            read_input_rows<Cfg>(
-                step,
-                src_wt,
-                reader_rows,
-                g.nv - reader_rows,
-                region.at<Cfg, CB_SRC>() + reader_rows * Cfg::Ct * TILE_BYTES);
+            read_input_rows<Cfg>(in, g.nv - reader_rows, region.at<Cfg, CB_SRC>() + reader_rows * Cfg::Ct * TILE_BYTES);
             noc_async_read_barrier();
             *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_INPUT)) = step + 1;
         }
@@ -132,6 +130,27 @@ private:
         begin_write_tiles();
         const uint32_t first_page = g.t0 * dst_wt + step_arg(step, ARG_OUT_C0) + step_arg(step, ARG_K0);
         const uint32_t cb_start = region.at<Cfg, CB_OUT>();
+        if constexpr (Cfg::HOLDS_OUTPUT) {
+            // No tile has to make room for another one.
+            volatile tt_reg_ptr uint32_t* const received = get_cb_tiles_received_ptr(CB_OUT);
+            uint16_t ready = *get_cb_tiles_acked_ptr(CB_OUT);
+            uint32_t src = cb_start;
+            for (uint32_t r = 0; r < g.nt; r += SUBBLOCK_H) {
+                const uint32_t h = g.nt - r < SUBBLOCK_H ? g.nt - r : SUBBLOCK_H;
+                for (uint32_t c = 0; c < KC; c += SUBBLOCK_W) {
+                    const uint32_t page = first_page + r * dst_wt + c;
+                    const TilePage at = find_page(out, page);  // before waiting
+                    ready += h * SUBBLOCK_W;
+                    while (static_cast<int16_t>(static_cast<uint16_t>(*received) - ready) < 0) {
+                    }
+                    move_tiles<true>(at, out, page, dst_wt, h, SUBBLOCK_W, src);
+                    src += h * SUBBLOCK_W * TILE_BYTES;
+                }
+            }
+            // The compute kernel packs none before the next step, i.e. after the write barrier.
+            pop_tiles(CB_OUT, g.nt * KC);
+            return;
+        }
         const uint32_t cb_end = cb_start + Cfg::template CB_TILES<CB_OUT> * TILE_BYTES;
         uint32_t src = cb_start;
         for (uint32_t chunk = 0; chunk < g.nt; chunk += Cfg::CHUNK_ROWS) {
@@ -139,8 +158,10 @@ private:
             for (uint32_t r = chunk; r < chunk_end; r += SUBBLOCK_H) {
                 const uint32_t h = chunk_end - r < SUBBLOCK_H ? chunk_end - r : SUBBLOCK_H;
                 for (uint32_t c = 0; c < KC; c += SUBBLOCK_W) {
+                    const uint32_t page = first_page + r * dst_wt + c;
+                    const TilePage at = find_page(out, page);  // before waiting
                     cb_wait_front(CB_OUT, h * SUBBLOCK_W);
-                    write_tiles(out, first_page + r * dst_wt + c, dst_wt, h, SUBBLOCK_W, src);
+                    move_tiles<true>(at, out, page, dst_wt, h, SUBBLOCK_W, src);
                     src += h * SUBBLOCK_W * TILE_BYTES;
                     noc_async_writes_flushed();
                     pop_tiles(CB_OUT, h * SUBBLOCK_W);

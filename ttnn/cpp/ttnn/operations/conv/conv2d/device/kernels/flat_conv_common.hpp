@@ -71,15 +71,29 @@ struct FlatRegion {
 // Every tensor is a DRAM-interleaved one of bf16 tiles.
 constexpr auto accessor_args = TensorAccessorArgs<ACCESSOR_CT_BASE>();
 
+// Where a page of such a tensor is: its place in the firmware's tables of DRAM banks, and its address in the bank.
+struct TilePage {
+    const std::remove_extent_t<std::remove_extent_t<decltype(dram_bank_to_noc_xy)>>* xy;
+    const std::remove_extent_t<decltype(bank_to_dram_offset)>* offset;
+    uint32_t bank_address;
+};
+FORCE_INLINE TilePage find_page(uint32_t address, uint32_t page) {
+    const uint32_t bank_row = interleaved_addr_gen::get_bank_offset_index<true>(page);
+    const uint32_t bank = interleaved_addr_gen::get_bank_index<true>(page, bank_row);
+    return {&dram_bank_to_noc_xy[noc_index][bank], &bank_to_dram_offset[bank], address + bank_row * TILE_BYTES};
+}
+
 // Moves a block of tile pages between such a tensor and consecutive L1 tiles, one NoC packet each: `rows` rows (at
-// least one) of `n` pages, `pitch` pages apart, from `page` on.  Compared with
+// least one) of `n` pages, `pitch` pages apart, from `page` on, which is at `at`: whoever has to wait before the
+// transfer finds the page before that.  Compared with
 // noc_async_read_one_packet(accessor.get_noc_addr(page), ...) the bank of a page follows from that of the one before,
 // and only the NoC registers that change from page to page are written.
 template <bool WRITE>
-FORCE_INLINE void move_tiles(uint32_t address, uint32_t page, uint32_t pitch, uint32_t rows, uint32_t n, uint32_t l1) {
+FORCE_INLINE void move_tiles(
+    TilePage at, uint32_t address, uint32_t page, uint32_t pitch, uint32_t rows, uint32_t n, uint32_t l1) {
     static_assert(noc_mode == DM_DEDICATED_NOC);  // of the counters below
     constexpr uint32_t CMD_BUF = WRITE ? write_cmd_buf : read_cmd_buf;
-    const auto& bank_xy = dram_bank_to_noc_xy[noc_index];
+    const auto* const first_bank_xy = &dram_bank_to_noc_xy[noc_index][0];
     uint32_t tile_bytes = TILE_BYTES;
     asm("" : "+r"(tile_bytes));  // does not fit in an immediate: the compiler would add it in two instructions
     if (n == pitch) {
@@ -92,12 +106,8 @@ FORCE_INLINE void move_tiles(uint32_t address, uint32_t page, uint32_t pitch, ui
     } else {
         noc_reads_num_issued[noc_index] += rows * n;
     }
-    for (; rows > 0; --rows, page += pitch) {
-        const uint32_t bank_row = interleaved_addr_gen::get_bank_offset_index<true>(page);
-        const uint32_t bank = interleaved_addr_gen::get_bank_index<true>(page, bank_row);
-        uint32_t bank_address = address + bank_row * TILE_BYTES;
-        const auto* xy = &bank_xy[bank];
-        const auto* offset = &bank_to_dram_offset[bank];
+    while (true) {
+        auto [xy, offset, bank_address] = at;
         const uint32_t end = l1 + n * TILE_BYTES;
         do {
             const uint32_t dram = bank_address + *offset;
@@ -117,13 +127,18 @@ FORCE_INLINE void move_tiles(uint32_t address, uint32_t page, uint32_t pitch, ui
             }
             NOC_CMD_BUF_WRITE_REG(noc_index, CMD_BUF, NOC_CMD_CTRL, NOC_CTRL_SEND_REQ);
             ++offset;
-            if (++xy == &bank_xy[NUM_DRAM_BANKS]) {
-                xy = &bank_xy[0];
+            if (++xy == first_bank_xy + NUM_DRAM_BANKS) {
+                xy = first_bank_xy;
                 offset = &bank_to_dram_offset[0];
                 bank_address += tile_bytes;
             }
             l1 += tile_bytes;
         } while (l1 != end);
+        if (--rows == 0) {
+            return;
+        }
+        page += pitch;
+        at = find_page(address, page);
     }
 }
 // Before the first of several read_tiles / write_tiles, and again after any other read / write: the registers that they
@@ -131,11 +146,7 @@ FORCE_INLINE void move_tiles(uint32_t address, uint32_t page, uint32_t pitch, ui
 FORCE_INLINE void begin_read_tiles() { noc_async_read_one_packet_set_state(0, TILE_BYTES); }
 FORCE_INLINE void begin_write_tiles() { noc_async_write_one_packet_set_state(0, TILE_BYTES); }
 FORCE_INLINE void read_tiles(uint32_t address, uint32_t page, uint32_t pitch, uint32_t rows, uint32_t n, uint32_t dst) {
-    move_tiles<false>(address, page, pitch, rows, n, dst);
-}
-FORCE_INLINE void write_tiles(
-    uint32_t address, uint32_t page, uint32_t pitch, uint32_t rows, uint32_t n, uint32_t src) {
-    move_tiles<true>(address, page, pitch, rows, n, src);
+    move_tiles<false>(find_page(address, page), address, page, pitch, rows, n, dst);
 }
 
 // Zero n bytes (at most MEM_ZEROS_SIZE) at every `pitch` bytes of [dst, end).
@@ -176,18 +187,22 @@ FORCE_INLINE void zero_half_tile(uint32_t dst, uint32_t half) {
     zero(dst + (2 + half) * FACE_BYTES, FACE_BYTES);
 }
 
-// Issue the reads of n input tile rows from row r (counted from v0) on, of a tensor src_wt tiles wide.
+// A data-movement kernel's share of a step's input tile rows.
+struct InputRows {
+    uint32_t address, src_wt, page;  // the tensor and its width in tiles; the first page of the next row to read
+    TilePage at;
+};
+// From row r (counted from v0) on.
+FORCE_INLINE InputRows input_rows(uint32_t step, uint32_t src_wt, uint32_t r) {
+    const uint32_t address = step_arg(step, ARG_IN_ADDR);
+    const uint32_t page = (step_arg(step, ARG_V0) + r) * src_wt + step_arg(step, ARG_IN_C0);
+    return {address, src_wt, page, find_page(address, page)};
+}
+// After begin_read_tiles: issue the reads of the first n rows.
 template <typename Cfg>
-inline void read_input_rows(uint32_t step, uint32_t src_wt, uint32_t r, uint32_t n, uint32_t dst) {
+inline void read_input_rows(const InputRows& in, uint32_t n, uint32_t dst) {
     constexpr uint32_t Ct = Cfg::Ct, ROW_BYTES = Ct * TILE_BYTES;
-    begin_read_tiles();
-    read_tiles(
-        step_arg(step, ARG_IN_ADDR),
-        (step_arg(step, ARG_V0) + r) * src_wt + step_arg(step, ARG_IN_C0),
-        src_wt,
-        n,
-        Ct,
-        dst);
+    move_tiles<false>(in.at, in.address, in.page, in.src_wt, n, Ct, dst);
     // Faces 0 and 2 hold the first half of the channels of a tile, 1 and 3 the second one.
     auto zero_half = [&](uint32_t tile, uint32_t half) {
         const uint32_t first = dst + tile * TILE_BYTES + half * FACE_BYTES, end = dst + n * ROW_BYTES;
