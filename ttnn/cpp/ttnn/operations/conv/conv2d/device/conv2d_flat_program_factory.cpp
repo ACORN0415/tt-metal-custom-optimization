@@ -26,7 +26,7 @@ using namespace tt::tt_metal;
 namespace {
 constexpr uint32_t FLAT_TILE_BYTES = 2048;
 constexpr uint32_t FLAT_DST_TILES = 8;
-constexpr uint32_t FLAT_MAX_WEIGHT_SLICES = 6;  // MAX_WEIGHT_SLICES in kernels/flat_conv_common.hpp
+constexpr uint32_t FLAT_MAX_WEIGHT_SLICES = 8;  // MAX_WEIGHT_SLICES in kernels/flat_conv_common.hpp
 constexpr uint32_t FLAT_STEP_RT_ARGS = 23;  // FlatStepArg in kernels/flat_conv_args.hpp
 
 int32_t floor_div(int32_t a, int32_t b) { return a >= 0 ? a / b : -((-a + b - 1) / b); }
@@ -361,7 +361,7 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
     }
     desc.cbs.push_back(std::move(cbs));
     // Two sets for the weight slices, then SEM_FINISHED, SEM_STEP, SEM_INPUT and SEM_BORDER (kernels/flat_conv_common.hpp).
-    for (uint32_t id = 0; id < 2 * FLAT_MAX_WEIGHT_SLICES + 4; ++id) {
+    for (uint32_t id = 0; id < 2 * FLAT_MAX_WEIGHT_SLICES / 4 + 4; ++id) {
         desc.semaphores.push_back(SemaphoreDescriptor{.id = id, .core_ranges = all_cores, .initial_value = 0});
     }
 

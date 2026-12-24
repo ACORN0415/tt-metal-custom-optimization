@@ -24,16 +24,18 @@
 
 constexpr uint32_t FACE_BYTES = 512;
 
-// Semaphores.  One per weight slice and weight area: the last step whose slice has arrived, plus one.  Consecutive
-// steps use different ones because a core without work in the first step sends the second step's weights at once,
-// possibly before the first step's have reached everyone; steps two apart are kept in order by the barrier.
-constexpr uint32_t MAX_WEIGHT_SLICES = 6;
-FORCE_INLINE uint32_t weight_semaphore(uint32_t step, uint32_t slice) {
-    return get_semaphore(step % NUM_WEIGHT_AREAS * MAX_WEIGHT_SLICES + slice);
+// Semaphores.  A byte per weight slice and weight area, four in a semaphore: the last step whose slice has arrived,
+// plus one.  Consecutive steps use different ones because a core without work in the first step sends the second
+// step's weights at once, possibly before the first step's have reached everyone; steps two apart are kept in order by
+// the barrier.
+constexpr uint32_t MAX_WEIGHT_SLICES = 8, WEIGHT_SEMAPHORES = MAX_WEIGHT_SLICES / 4;
+static_assert(NUM_STEPS < 256);
+FORCE_INLINE uint32_t weight_semaphore(uint32_t step, uint32_t i) {
+    return get_semaphore(step % NUM_WEIGHT_AREAS * WEIGHT_SEMAPHORES + i);
 }
 // The barrier: a count of finished (core, step) pairs at the first core, and the number of steps every core has
 // finished, which it multicasts.
-constexpr uint32_t SEM_FINISHED = 2 * MAX_WEIGHT_SLICES;
+constexpr uint32_t SEM_FINISHED = 2 * WEIGHT_SEMAPHORES;
 constexpr uint32_t SEM_STEP = SEM_FINISHED + 1;
 // Core-local: the number of steps whose share of the input the writer has read.
 constexpr uint32_t SEM_INPUT = SEM_FINISHED + 2;

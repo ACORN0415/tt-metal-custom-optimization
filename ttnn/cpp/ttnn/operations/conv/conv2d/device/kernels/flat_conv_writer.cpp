@@ -76,8 +76,8 @@ struct Writer {
             read_tiles(step_arg(step, ARG_BIAS_ADDR), k0, 0, 1, KC, bias);
         }
         noc_async_read_barrier();
-        const uint32_t semaphore = weight_semaphore(step, slice);
-        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(semaphore) = step + 1;
+        const uint32_t arrived = weight_semaphore(step, slice / 4) + slice % 4;
+        *reinterpret_cast<volatile tt_l1_ptr uint8_t*>(arrived) = step + 1;
         if (others > 0) {
             const uint64_t group = get_noc_multicast_addr(
                 step_arg(step, ARG_X0), step_arg(step, ARG_Y0), step_arg(step, ARG_X1), step_arg(step, ARG_Y1), 0);
@@ -85,9 +85,8 @@ struct Writer {
             if (with_bias) {
                 noc_async_write_multicast(bias, group | bias, KC * TILE_BYTES, others);
             }
-            // The data must leave before the flag: on Blackhole they go through separate command FIFOs.
-            noc_async_writes_flushed();
-            noc_semaphore_set_multicast(semaphore, group | semaphore, others);
+            noc_async_writes_flushed();  // the data must leave before the flag
+            noc_async_write_multicast_one_packet(arrived, group | arrived, 1, others);
         }
     }
 
@@ -107,8 +106,13 @@ struct Writer {
 private:
     template <typename Cfg>
     FORCE_INLINE void push_weights(uint32_t step) {
-        for (uint32_t s = 0; s < Cfg::SLICES; ++s) {
-            noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(weight_semaphore(step, s)), step + 1);
+        for (uint32_t s = 0; s < Cfg::SLICES; s += 4) {
+            const uint32_t slices = 0x01010101u >> (Cfg::SLICES - s < 4 ? 8 * (4 - (Cfg::SLICES - s)) : 0);
+            volatile tt_l1_ptr uint32_t* arrived =
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(weight_semaphore(step, s / 4));
+            do {
+                invalidate_l1_cache();
+            } while ((*arrived & slices * 0xff) != slices * (step + 1));
         }
         push_tiles(CB_WEIGHTS, Cfg::WEIGHT_ROWS * Cfg::KC);
         if constexpr (Cfg::HAS_BIAS) {
