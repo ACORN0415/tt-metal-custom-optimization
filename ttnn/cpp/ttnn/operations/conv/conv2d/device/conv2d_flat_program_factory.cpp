@@ -268,17 +268,30 @@ uint32_t code_of(const std::vector<std::vector<uint32_t>>& configs) {
 }  // namespace
 
 namespace {
-// Tiles of a weight area, and bytes of the region of all circular buffers (set_up_circular_buffers in
-// kernels/flat_conv_args.hpp).
-std::pair<uint32_t, uint64_t> program_l1(const std::vector<Conv2dFlatLayout>& layouts) {
-    uint32_t weights = 0;
+// The region of all circular buffers (set_up_circular_buffers in kernels/flat_conv_args.hpp).
+struct FlatRegionSize {
+    uint32_t weight_area_tiles = 0;
+    // At the end: zeros to clear the pixels around the image with, once the first step is done.
+    uint32_t zero_tiles = 0;
+    uint64_t bytes = 0;
+};
+FlatRegionSize region_size(const std::vector<Conv2dFlatStep>& steps, const std::vector<Conv2dFlatLayout>& layouts) {
+    FlatRegionSize size;
     uint64_t others = 0;
-    for (const auto& l : layouts) {
+    for (size_t s = 0; s < steps.size(); ++s) {
+        const auto& l = layouts[s];
         const uint32_t w = l.cb_weights_tiles + l.cb_bias_tiles;
-        weights = std::max(weights, w);
+        size.weight_area_tiles = std::max(size.weight_area_tiles, w);
         others = std::max(others, l.l1_bytes - uint64_t{w} * FLAT_TILE_BYTES);
+        if (s > 0 && steps[s].kernel != 1) {
+            // At most a row and two pixels at a time (flat_span, make_images_stride2); an upsample: under a tile row.
+            const uint32_t sticks = steps[s].kernel == 3 ? steps[s].input_width + 2 : tt::constants::TILE_HEIGHT;
+            size.zero_tiles = std::max(size.zero_tiles, tt::div_up(sticks * l.ct * 64, FLAT_TILE_BYTES));
+        }
     }
-    return {weights, uint64_t{layouts.size() > 1 ? 2u : 1u} * weights * FLAT_TILE_BYTES + others};
+    size.bytes =
+        (uint64_t{steps.size() > 1 ? 2u : 1u} * size.weight_area_tiles + size.zero_tiles) * FLAT_TILE_BYTES + others;
+    return size;
 }
 }  // namespace
 
@@ -287,7 +300,7 @@ uint64_t conv2d_flat_l1_bytes(const Conv2dFlatParams& params, const Conv2dFlatIn
     for (const auto& step : params.steps) {
         layouts.push_back(layout_of(step, tensors.tensors[step.input].device()->compute_with_storage_grid_size()));
     }
-    return program_l1(layouts).second;
+    return region_size(params.steps, layouts).bytes;
 }
 
 // Rather low: a program that turns out too large is launched again without its last steps (launch_flat_steps), but one
@@ -346,13 +359,13 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
         configs.size(),
         code_of(configs),
         conv2d_flat_max_code(device));
-    const auto [weight_area_tiles, l1_bytes] = program_l1(layouts);
+    const auto region = region_size(args.steps, layouts);
     const uint32_t num_cores = grid.x * grid_rows;
     const CoreRangeSet all_cores(CoreRange({0, 0}, {grid.x - 1, grid_rows - 1}));
 
     ProgramDescriptor desc;
     // One region for all circular buffers; the kernels divide it for each step.
-    CBDescriptor cbs{.total_size = static_cast<uint32_t>(l1_bytes), .core_ranges = all_cores};
+    CBDescriptor cbs{.total_size = static_cast<uint32_t>(region.bytes), .core_ranges = all_cores};
     cbs.experimental_options.kernels_set_up_interfaces = true;
     for (uint32_t id = 0; id < NUM_FLAT_CBS; ++id) {
         cbs.format_descriptors.push_back(CBFormatDescriptor{
@@ -373,7 +386,8 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
         static_cast<uint32_t>(args.steps.size()),
         static_cast<uint32_t>(configs.size()),
         num_cores,
-        weight_area_tiles,
+        region.weight_area_tiles,
+        region.zero_tiles,
         static_cast<uint32_t>(accessor.size())};
     compile_time_args.insert(compile_time_args.end(), accessor.begin(), accessor.end());
     auto width = [&](uint32_t tensor) -> uint32_t { return tensors[tensor].padded_shape()[-1] / TW; };

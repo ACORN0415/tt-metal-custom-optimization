@@ -61,6 +61,7 @@ FORCE_INLINE void pop_tiles(uint32_t cb, uint32_t tiles) { get_cb_tiles_acked_pt
 struct FlatRegion {
     const uint32_t start = get_local_cb_interface(0).fifo_limit - get_local_cb_interface(0).fifo_size;
 
+    uint32_t zeros() const { return get_local_cb_interface(0).fifo_limit - ZERO_TILES * TILE_BYTES; }
     uint32_t weights(uint32_t step) const { return start + step % NUM_WEIGHT_AREAS * WEIGHT_AREA_TILES * TILE_BYTES; }
     template <typename Cfg, uint32_t CB>
     uint32_t at() const {
@@ -163,7 +164,27 @@ FORCE_INLINE void zero_chunks(uint32_t dst, uint32_t end, uint32_t pitch, uint32
     }
     noc_reads_num_issued[noc_index] += issued;
 }
+// Zeros of the program's own, at the end of the region, from which one transfer clears what takes many from the 512 B
+// of the firmware.  0 until the reader has written them, after the first step.
+static uint32_t own_zeros = 0;
+FORCE_INLINE void make_own_zeros(uint32_t zeros) {
+    constexpr uint32_t BYTES = ZERO_TILES * TILE_BYTES;
+    noc_async_read_one_packet(self(MEM_ZEROS_BASE), zeros, MEM_ZEROS_SIZE);
+    for (uint32_t done = MEM_ZEROS_SIZE; done < BYTES; done *= 2) {
+        noc_async_read_barrier();
+        noc_async_read(self(zeros), zeros + done, done < BYTES - done ? done : BYTES - done);
+    }
+    noc_async_read_barrier();
+    own_zeros = zeros;
+}
 inline void zero(uint32_t dst, uint32_t bytes) {
+    if (own_zeros != 0) {
+        if (bytes > 0) {
+            noc_async_read(self(own_zeros), dst, bytes);
+        }
+        return;
+    }
+
     const uint32_t rest = bytes % MEM_ZEROS_SIZE, end = dst + bytes - rest;
     if (dst < end) {
         zero_chunks(dst, end, MEM_ZEROS_SIZE, MEM_ZEROS_SIZE);

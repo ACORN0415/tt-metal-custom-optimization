@@ -13,6 +13,9 @@ struct Reader {
     template <typename Step>
     FORCE_INLINE void run(uint32_t step) {
         run_step<typename Step::Cfg>(step, Step::SRC_WT, Step::RES_WT);
+        if (ZERO_TILES > 0 && step == 0) {
+            make_own_zeros(region.zeros());
+        }
     }
 
 private:
