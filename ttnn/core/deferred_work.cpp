@@ -14,6 +14,8 @@ thread_local DeferredWork deferred_work = nullptr;
 
 void set_deferred_work(DeferredWork work) { deferred_work = work; }
 
+bool has_deferred_work() { return deferred_work != nullptr; }
+
 void run_deferred_work() {
     if (deferred_work != nullptr) {
         std::exchange(deferred_work, nullptr)();  // it launches operations itself

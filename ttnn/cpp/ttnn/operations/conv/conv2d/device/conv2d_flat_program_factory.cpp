@@ -10,6 +10,8 @@
 #include <string>
 
 #include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
@@ -287,6 +289,21 @@ uint64_t conv2d_flat_l1_bytes(const Conv2dFlatParams& params, const Conv2dFlatIn
     return program_l1(layouts).second;
 }
 
+constexpr uint32_t FLAT_CODE_UNIT_BYTES = 5 * 1024;
+
+uint32_t conv2d_flat_max_code(tt::tt_metal::distributed::MeshDevice* device) {
+    if (device->arch() == tt::ARCH::WORMHOLE_B0) {
+        return 8;  // the reader must fit in its 16 KB of IRAM
+    }
+    // From the start of the kernel config buffer to that of the L1 the allocator has.
+    const uint64_t buffer =
+        device->allocator()->get_base_allocator_addr(HalMemType::L1) +
+        tt::tt_metal::experimental::get_device_properties(*device).max_worker_node_local_mem_unreserved_size() -
+        device->l1_size_per_core();
+    constexpr uint64_t SHARED = 19 * 1024;  // what the steps have in common, and the runtime arguments of 14 steps
+    return buffer < SHARED + 2 * FLAT_CODE_UNIT_BYTES ? 2 : (buffer - SHARED) / FLAT_CODE_UNIT_BYTES;
+}
+
 uint32_t conv2d_flat_code(const Conv2dFlatParams& params, const Conv2dFlatInputs& tensors) {
     std::vector<std::vector<uint32_t>> configs;
     for (const auto& step : params.steps) {
@@ -321,11 +338,11 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
         }
     }
     TT_FATAL(
-        code_of(configs) <= conv2d_flat_max_code(device->arch()),
+        code_of(configs) <= conv2d_flat_max_code(device),
         "conv2d_flat: {} different steps take {} units of kernel code, but a program holds {}",
         configs.size(),
         code_of(configs),
-        conv2d_flat_max_code(device->arch()));
+        conv2d_flat_max_code(device));
     const auto [weight_area_tiles, l1_bytes] = program_l1(layouts);
     const uint32_t num_cores = grid.x * grid_rows;
     const CoreRangeSet all_cores(CoreRange({0, 0}, {grid.x - 1, grid_rows - 1}));

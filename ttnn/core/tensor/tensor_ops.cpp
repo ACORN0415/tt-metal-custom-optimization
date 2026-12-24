@@ -121,13 +121,24 @@ Tensor allocate_tensor_on_host(const TensorSpec& tensor_spec, tt::tt_metal::dist
         std::move(distributed_host_buffer), tensor_spec, replicated_over_mesh(device->shape())));
 }
 
+namespace {
+bool fits_in_dram(const TensorSpec& tensor_spec, const tt::tt_metal::distributed::MeshDevice& mesh_device) {
+    constexpr auto DRAM = tt::tt_metal::BufferType::DRAM;
+    const auto& allocator = *mesh_device.allocator();
+    return tensor_spec.compute_consumed_memory_bytes_per_bank(
+               allocator.get_alignment(DRAM), allocator.get_num_banks(DRAM)) <=
+           allocator.get_statistics(DRAM).largest_free_block_bytes;
+}
+}  // namespace
+
 Tensor create_device_tensor(
     const TensorSpec& tensor_spec,
     tt::tt_metal::distributed::MeshDevice* mesh_device,
     std::optional<TensorTopology> tensor_topology) {
     TT_FATAL(mesh_device != nullptr, "create_device_tensor requires a device");
-    if (tensor_spec.memory_config().is_l1()) {
-        ttnn::run_deferred_work();  // it was sized for the L1 that is free now
+    if (ttnn::has_deferred_work() && (tensor_spec.memory_config().is_l1() || !fits_in_dram(tensor_spec, *mesh_device))) {
+        // It was sized for the L1 that is free now, and keeps the tensors it uses in DRAM.
+        ttnn::run_deferred_work();
     }
     auto guard = tt::tt_metal::make_allocation_context_guard("ttnn.allocate_tensor_on_device");
     GraphTracker::instance().track_function_start(

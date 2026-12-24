@@ -11,6 +11,7 @@ namespace ttnn {
 // deferral cannot be observed.
 using DeferredWork = void (*)();
 void set_deferred_work(DeferredWork work);  // nullptr: none
+bool has_deferred_work();
 void run_deferred_work();
 
 }  // namespace ttnn

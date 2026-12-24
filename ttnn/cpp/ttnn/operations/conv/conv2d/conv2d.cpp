@@ -1221,9 +1221,30 @@ struct FlatSequence {
 };
 thread_local FlatSequence g_flat_sequence;
 
-// Launches the steps as one program, or, if its kernels turn out not to fit in the kernel config buffer (how much code
-// a conv takes is only estimated: conv2d_flat_fits_one_program), as two halves.
-void launch_flat_steps(const ttnn::prim::Conv2dFlatParams& params, const ttnn::prim::Conv2dFlatInputs& inputs) {
+// The index of a tensor among those of the sequence, where it is added if it is new.
+uint32_t flat_tensor_index(const ttnn::Tensor& tensor) {
+    auto& tensors = g_flat_sequence.inputs.tensors;
+    const auto it = std::find_if(tensors.begin(), tensors.end(), [&](const ttnn::Tensor& known) {
+        return known.buffer() == tensor.buffer() && known.tensor_spec() == tensor.tensor_spec();
+    });
+    if (it != tensors.end()) {
+        return it - tensors.begin();
+    }
+    tensors.push_back(tensor);
+    return tensors.size() - 1;
+}
+
+bool flat_steps_fit(const ttnn::prim::Conv2dFlatParams& params, const ttnn::prim::Conv2dFlatInputs& inputs) {
+    auto* device = inputs.tensors.front().device();
+    return params.steps.size() <= ttnn::prim::CONV2D_FLAT_MAX_STEPS &&
+           ttnn::prim::conv2d_flat_code(params, inputs) <= ttnn::prim::conv2d_flat_max_code(device) &&
+           ttnn::prim::conv2d_flat_l1_bytes(params, inputs) <=
+               ttnn::operations::core::available_program_l1_capacity(device);
+}
+
+// Launches the first of the steps as one program, as many as fit, and returns their number.  How much code a conv takes
+// is only estimated (conv2d_flat_code): the kernels may turn out not to fit in the kernel config buffer.
+size_t launch_flat_steps(const ttnn::prim::Conv2dFlatParams& params, const ttnn::prim::Conv2dFlatInputs& inputs) {
     // Programs known not to fit: they need not be compiled again.
     static std::mutex mutex;
     static std::unordered_set<std::uint64_t> too_large;
@@ -1231,43 +1252,68 @@ void launch_flat_steps(const ttnn::prim::Conv2dFlatParams& params, const ttnn::p
     for (const auto& t : inputs.tensors) {
         specs.push_back(t.tensor_spec());
     }
-    const std::uint64_t key = ttsl::hash::hash_objects_with_default_seed(params, specs);
-    const size_t n = params.steps.size();
-    const bool known = [&] {
-        const std::lock_guard lock(mutex);
-        return too_large.contains(key);
-    }();
-    if (!known) {
-        try {
-            ttnn::prim::conv2d_flat(params, inputs);
-            return;
-        } catch (const std::exception& e) {
-            if (n == 1) {
-                throw;
+    auto first = params;
+    std::vector<std::uint64_t> failed;
+    uint32_t failed_code = std::numeric_limits<uint32_t>::max();
+    while (true) {
+        const size_t n = first.steps.size();
+        const uint32_t code = ttnn::prim::conv2d_flat_code(first, inputs);
+        const std::uint64_t key = ttsl::hash::hash_objects_with_default_seed(first, specs);
+        const bool known = [&] {
+            const std::lock_guard lock(mutex);
+            return too_large.contains(key);
+        }();
+        // Without a step that shares its code with another one the program is as large as before.
+        if (n == 1 || (!known && code < failed_code)) {
+            try {
+                ttnn::prim::conv2d_flat(first, inputs);
+                const std::lock_guard lock(mutex);
+                too_large.insert(failed.begin(), failed.end());
+                return n;
+            } catch (const std::exception& e) {
+                if (n == 1) {
+                    throw;
+                }
+                // Which limit it was differs between chips and builds; an error that is not about the size comes back
+                // from the convs one by one.
+                log_debug(tt::LogOp, "conv2d sequence: {} convs do not run as one program: {}", n, e.what());
+                failed.push_back(key);
+                failed_code = code;
             }
-            // Which limit it was differs between chips and builds; an error that is not about the size comes back from
-            // the convs one by one.
-            log_debug(tt::LogOp, "conv2d sequence: {} convs do not run as one program: {}", n, e.what());
+        } else if (known) {
+            failed_code = std::min(failed_code, code);
         }
+        first.steps.pop_back();
     }
-    for (const auto& [begin, end] : {std::pair{size_t{0}, n / 2}, std::pair{n / 2, n}}) {
-        auto half = params;
-        half.steps = {params.steps.begin() + begin, params.steps.begin() + end};
-        launch_flat_steps(half, inputs);
-    }
-    if (!known) {
-        const std::lock_guard lock(mutex);
-        too_large.insert(key);
+}
+
+// Launches the first program of the sequence; the steps that do not fit in it stay.
+void run_flat_program() {
+    ttnn::set_deferred_work(nullptr);
+    const auto params = std::exchange(g_flat_sequence.params, {});
+    const auto inputs = std::exchange(g_flat_sequence.inputs, {});
+    const auto queue = ttnn::core::with_command_queue_id(*g_flat_sequence.queue);
+    const size_t launched = launch_flat_steps(params, inputs);
+    g_flat_sequence.params.compute_kernel_config = params.compute_kernel_config;
+    for (auto step : std::span(params.steps).subspan(launched)) {
+        auto keep = [&](uint32_t& index) { index = flat_tensor_index(inputs.tensors[index]); };
+        keep(step.input);
+        keep(step.weights);
+        if (step.bias.has_value()) {
+            keep(*step.bias);
+        }
+        if (step.residual.has_value()) {
+            keep(*step.residual);
+        }
+        keep(step.output);
+        g_flat_sequence.params.steps.push_back(std::move(step));
     }
 }
 
 void run_flat_sequence() {
     ttnn::set_deferred_work(nullptr);
-    if (!g_flat_sequence.params.steps.empty()) {
-        const auto params = std::exchange(g_flat_sequence.params, {});
-        const auto inputs = std::exchange(g_flat_sequence.inputs, {});
-        const auto queue = ttnn::core::with_command_queue_id(*g_flat_sequence.queue);
-        launch_flat_steps(params, inputs);
+    while (!g_flat_sequence.params.steps.empty()) {
+        run_flat_program();
     }
 }
 
@@ -1317,7 +1363,7 @@ void run_flat_step(
     };
     const bool upsample = step.kernel == ttnn::prim::CONV2D_FLAT_UPSAMPLE;  // no weights
     if (!steps.empty() && ((!upsample && written_by_last_step(t.weights)) || (t.bias.has_value() && written_by_last_step(*t.bias)) ||
-                           steps.size() == ttnn::prim::CONV2D_FLAT_MAX_STEPS || sequence.queue != queue ||
+                           sequence.queue != queue ||
                            !std::ranges::equal(coordinates(sequence.inputs.tensors.front()), coordinates(t.input)) ||
                            sequence.inputs.tensors.front().device() != t.input.device() ||
                            ttsl::hash::hash_objects_with_default_seed(sequence.params.compute_kernel_config) !=
@@ -1325,38 +1371,22 @@ void run_flat_step(
                            std::any_of(steps.begin(), steps.end(), other_kind))) {
         run_flat_sequence();
     }
-    auto append = [&]() {
-        auto index = [&](const ttnn::Tensor& tensor) -> uint32_t {
-            auto& tensors = sequence.inputs.tensors;
-            const auto it = std::find_if(tensors.begin(), tensors.end(), [&](const ttnn::Tensor& known) {
-                return known.buffer() == tensor.buffer() && known.tensor_spec() == tensor.tensor_spec();
-            });
-            if (it != tensors.end()) {
-                return it - tensors.begin();
-            }
-            tensors.push_back(tensor);
-            return tensors.size() - 1;
-        };
-        step.input = index(t.input);
-        step.weights = index(t.weights);
-        step.bias = t.bias.has_value() ? std::optional(index(*t.bias)) : std::nullopt;
-        step.residual = t.residual.has_value() ? std::optional(index(*t.residual)) : std::nullopt;
-        step.output = index(t.output);
-        steps.push_back(step);
-    };
     sequence.queue = queue;
     sequence.params.compute_kernel_config = compute_config;
-    const size_t tensors_before = sequence.inputs.tensors.size();
-    append();
-    if (steps.size() > 1 &&
-        (ttnn::prim::conv2d_flat_code(sequence.params, sequence.inputs) > ttnn::prim::conv2d_flat_max_code(t.input.device()->arch()) ||
-         ttnn::prim::conv2d_flat_l1_bytes(sequence.params, sequence.inputs) >
-             ttnn::operations::core::available_program_l1_capacity(t.input.device()))) {
+    while (true) {
+        const size_t tensors_before = sequence.inputs.tensors.size();
+        step.input = flat_tensor_index(t.input);
+        step.weights = flat_tensor_index(t.weights);
+        step.bias = t.bias.has_value() ? std::optional(flat_tensor_index(*t.bias)) : std::nullopt;
+        step.residual = t.residual.has_value() ? std::optional(flat_tensor_index(*t.residual)) : std::nullopt;
+        step.output = flat_tensor_index(t.output);
+        steps.push_back(step);
+        if (steps.size() == 1 || flat_steps_fit(sequence.params, sequence.inputs)) {
+            break;
+        }
         steps.pop_back();
         sequence.inputs.tensors.resize(tensors_before, t.input);
-        run_flat_sequence();
-        sequence.params.compute_kernel_config = compute_config;
-        append();
+        run_flat_program();
     }
     if (sequence.active) {
         ttnn::set_deferred_work(run_flat_sequence);

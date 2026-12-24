@@ -469,7 +469,38 @@ def test_sequence_c2f(device, c, n):
         assert device.num_program_cache_entries() == entries
     with ttnn.conv2d_sequence():
         _, ops = _operations(lambda: (block(x), ttnn.synchronize_device(device), ttnn.to_torch(x)))
-    assert _flat_programs(ops) == (1 if n < 7 else 2)  # 2 * n + 2 convs, at most 14 to a program
+    assert _flat_programs(ops) == 1
+
+
+def test_sequence_frees_dram_when_it_runs_out(device):
+    # The convs collected so far keep their inputs and outputs, also those the caller has dropped.
+    torch.manual_seed(0)
+    conv = Conv(device, 32, 32, 64, 64, kernel=1)
+    x = _to_device(torch.randn(1, 1, 1024, 64), device)
+
+    def chain():
+        y = x
+        for _ in range(12):
+            y = conv(y)
+        return y
+
+    expected = ttnn.to_torch(chain())  # also prepares the weights
+    free = lambda: ttnn.get_memory_view(device, ttnn.BufferType.DRAM).largest_contiguous_bytes_free_per_bank
+    before = free()
+    y = conv(x)
+    size = before - free()
+    ttnn.deallocate(y)
+    # Leave room for four tensors.
+    banks = ttnn.get_memory_view(device, ttnn.BufferType.DRAM).num_banks
+    tiles_per_bank = (free() - 4 * size) // 2048
+    filler = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([1, 1, 32 * tiles_per_bank, 32 * banks]), ttnn.bfloat16, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG
+    )
+    assert size > 0 and free() < 5 * size
+    with ttnn.conv2d_sequence():
+        y = chain()
+    assert torch.equal(ttnn.to_torch(y), expected)
+    ttnn.deallocate(filler)
 
 
 def test_sequence_of_different_convs(device):
@@ -552,9 +583,8 @@ def test_sequence_is_dropped_on_an_exception(device):
             pass
 
 
-def test_sequence_of_large_kernels(device):
-    # 3x3 convs with nothing in common, each with the most code: more than the kernel config buffer holds.  They run in
-    # smaller programs; the second time without trying the large ones again.
+def run_sequence_of_large_kernels(device):
+    # 3x3 convs with nothing in common, each with the most code.  Returns the number of programs they run as.
     torch.manual_seed(0)
     convs, tensors = [], []
     for i in range(10):
@@ -576,7 +606,12 @@ def test_sequence_of_large_kernels(device):
             together, ops = _operations(lambda: [run(), ttnn.synchronize_device(device)][0])
         for a, b in zip(alone, together):
             assert torch.equal(a, ttnn.to_torch(b))
-    assert 2 <= _flat_programs(ops) <= 5
+    return _flat_programs(ops)
+
+
+def test_sequence_of_large_kernels(device):
+    # More than the kernel config buffer holds: smaller programs, the second time without trying the large ones again.
+    assert 2 <= run_sequence_of_large_kernels(device) <= 5
 
 
 @pytest.mark.parametrize("what", ["synchronize", "allocate_l1", "graph_capture", "command_queue"])
