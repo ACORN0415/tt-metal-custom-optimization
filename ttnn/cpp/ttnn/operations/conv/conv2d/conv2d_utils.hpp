@@ -338,6 +338,18 @@ ttnn::Tensor im2col_host_input_nhwc(
     uint32_t k_padded);
 ttnn::Tensor im2col_host_weights(const ttnn::Tensor& weights, uint32_t k_padded);
 
+// Host OIHW weights (3x3 or 1x1) as the row-major matrix ttnn::prim::conv2d_flat multiplies (conv2d_flat_weights_shape), and
+// back.  first_channel: where the input channels start in the tile-aligned input window.
+ttnn::Tensor flat_host_weights(const ttnn::Tensor& weights, const ttnn::Shape& flat_shape, uint32_t first_channel);
+ttnn::Tensor unflatten_host_weights(const ttnn::Tensor& flat, uint32_t in_channels, uint32_t first_channel);
+// Host bias (out_channels values) as [1, 1, 32, out_channels], every row the bias.
+ttnn::Tensor flat_host_bias(const ttnn::Tensor& bias, uint32_t out_channels);
+// The first row of a host [1, 1, R, C] row-major tensor, as [1, 1, 1, C] (undoes flat_host_bias).
+ttnn::Tensor first_row_host(const ttnn::Tensor& t);
+
+// Channels [offset, offset + channels) of an interleaved tensor as a tensor of their own.
+ttnn::Tensor slice_channel_window(const ttnn::Tensor& t, uint32_t offset, uint32_t channels);
+
 ttnn::Tensor fold_tensor(
     const ttnn::Tensor& tensor,
     MeshDevice* device,

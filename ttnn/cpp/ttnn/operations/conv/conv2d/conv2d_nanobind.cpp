@@ -59,10 +59,12 @@ void bind_conv2d(nb::module_& mod) {
             memory_config (ttnn.MemoryConfig, optional): Output Tensor's Memory Configuration. Default: None.
             slice_config (ttnn.Conv2dSliceConfig, optional): Configuration for slicing input & output tensors in DRAM. If set to None and input is in DRAM, DRAM slicing is automatically enabled. Default: None.
             return_output_dim (bool, optional): If true, the op also returns the height and width of the output tensor in [N, H, W, C] format. Default: False
-            return_weights_and_bias (bool, optional): If true, the op also returns the preprocessed weight and bias on device. Default: False
+            return_weights_and_bias (bool, optional): If true, the op also returns the preprocessed weight and bias on device. Their layout depends on how the conv ran: pass them back only to the same conv, and keep the ones the last call returned. Default: False
             residual_tensor (ttnn.Tensor, optional): Added to the (activated) output, e.g. a bottleneck shortcut; fused into the conv where possible, otherwise a separate add. Default: None
-            output_tensor (ttnn.Tensor, optional): A wider interleaved TILE [1, 1, N*H*W, C] tensor (e.g. a concat buffer) the output is written into, at channels [output_channel_offset, output_channel_offset + out_channels), and returned. Tile-aligned channels; 1x1 convs on an interleaved input and convs with the fused DRAM output only. Default: None
+            output_tensor (ttnn.Tensor, optional): A wider interleaved TILE [1, 1, N*H*W, C] tensor (e.g. a concat buffer) the output is written into, at channels [output_channel_offset, output_channel_offset + out_channels), and returned. Whole tiles are written: the offset must be a multiple of 32, and so must out_channels unless the window ends at the last channel. 1x1 and 3x3 convs on an interleaved DRAM input and convs with the fused DRAM output only. Default: None
             output_channel_offset (int): See output_tensor. Default: 0
+            input_channel_offset (int, optional): Read the input channels [input_channel_offset, input_channel_offset + in_channels) of a wider interleaved TILE input_tensor (e.g. a concat buffer), without a slice where possible. Default: None (input_tensor has in_channels channels)
+            residual_channel_offset (int): Add the channels [residual_channel_offset, residual_channel_offset + out_channels) of residual_tensor, which may be wider than the output. Default: 0
 
         Returns:
             The output tensor, output height and width, and the preprocessed weights and bias.
@@ -182,7 +184,9 @@ void bind_conv2d(nb::module_& mod) {
         nb::arg("return_weights_and_bias") = false,
         nb::arg("residual_tensor") = nb::none(),
         nb::arg("output_tensor") = nb::none(),
-        nb::arg("output_channel_offset") = 0);
+        nb::arg("output_channel_offset") = 0,
+        nb::arg("input_channel_offset") = nb::none(),
+        nb::arg("residual_channel_offset") = 0);
 
     mod.def(
         "prepare_conv_weights",

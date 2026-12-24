@@ -19,6 +19,7 @@
 #include <tt-logger/tt-logger.hpp>
 #include "tt-metalium/utils/math.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
+#include "ttnn/operations/data_movement/slice/slice.hpp"
 #include "ttnn/operations/conv/conv2d/device/conv2d_device_operation_types.hpp"
 #include "ttnn/operations/conv/conv2d/device/conv2d_device_operation.hpp"
 #include "ttnn/operations/conv/conv2d/prepare_conv2d_weights.hpp"
@@ -1830,6 +1831,83 @@ ttnn::Tensor im2col_host_weights(const ttnn::Tensor& weights, uint32_t k_padded)
             weights.tensor_topology()));
     };
     return weights.dtype() == DataType::FLOAT32 ? run.template operator()<float>() : run.template operator()<bfloat16>();
+}
+
+namespace {
+// A host tensor of `shape` whose elements `fill(in, out)` computes from those of `in`.
+template <typename Fill>
+ttnn::Tensor transform_host_tensor(const ttnn::Tensor& in, const ttnn::Shape& shape, const Fill& fill) {
+    auto run = [&]<typename T>() {
+        auto out = in.host_storage().buffer().transform(
+            [&](const tt::tt_metal::HostBuffer& in_buf) {
+                std::vector<T> o(shape.volume(), T(0));
+                fill(tt::tt_metal::host_buffer::get_as<T>(in_buf), o);
+                return tt::tt_metal::HostBuffer(std::move(o));
+            },
+            tt::tt_metal::DistributedHostBuffer::ProcessShardExecutionPolicy::PARALLEL);
+        return Tensor(tt::tt_metal::host_tensor_from_buffer_with_topology(
+            std::move(out),
+            tt::tt_metal::TensorSpec(
+                shape,
+                tt::tt_metal::TensorLayout(in.dtype(), tt::tt_metal::PageConfig(Layout::ROW_MAJOR), MemoryConfig{})),
+            in.tensor_topology()));
+    };
+    return in.dtype() == DataType::FLOAT32 ? run.template operator()<float>() : run.template operator()<bfloat16>();
+}
+}  // namespace
+
+ttnn::Tensor flat_host_weights(const ttnn::Tensor& weights, const ttnn::Shape& flat_shape, uint32_t first_channel) {
+    const auto& ws = weights.logical_shape();
+    const uint64_t O = ws[0], C = ws[1], positions = ws[2] * ws[3], width = flat_shape[2];
+    return transform_host_tensor(weights, flat_shape, [&](const auto& in, auto& out) {
+        for (uint64_t o = 0; o < O; ++o) {
+            for (uint64_t c = 0; c < C; ++c) {
+                for (uint64_t yx = 0; yx < positions; ++yx) {
+                    out[(yx * width + first_channel + c) * O + o] = in[(o * C + c) * positions + yx];
+                }
+            }
+        }
+    });
+}
+
+ttnn::Tensor unflatten_host_weights(const ttnn::Tensor& flat, uint32_t in_channels, uint32_t first_channel) {
+    const uint64_t O = flat.logical_shape()[3], C = in_channels, width = flat.logical_shape()[2];
+    const ttnn::Shape shape({flat.logical_shape()[3], in_channels, 3, 3});
+    return transform_host_tensor(flat, shape, [&](const auto& in, auto& out) {
+        for (uint64_t o = 0; o < O; ++o) {
+            for (uint64_t c = 0; c < C; ++c) {
+                for (uint64_t yx = 0; yx < 9; ++yx) {
+                    out[(o * C + c) * 9 + yx] = in[(yx * width + first_channel + c) * O + o];
+                }
+            }
+        }
+    });
+}
+
+ttnn::Tensor flat_host_bias(const ttnn::Tensor& bias, uint32_t out_channels) {
+    constexpr uint32_t rows = tt::constants::TILE_HEIGHT;
+    return transform_host_tensor(bias, ttnn::Shape({1, 1, rows, out_channels}), [&](const auto& in, auto& out) {
+        for (uint32_t r = 0; r < rows; ++r) {
+            std::copy_n(in.begin(), out_channels, out.begin() + r * out_channels);
+        }
+    });
+}
+
+ttnn::Tensor first_row_host(const ttnn::Tensor& t) {
+    const uint32_t C = t.logical_shape()[-1];
+    return transform_host_tensor(t, ttnn::Shape({1, 1, 1, C}), [&](const auto& in, auto& out) {
+        std::copy_n(in.begin(), C, out.begin());
+    });
+}
+
+ttnn::Tensor slice_channel_window(const ttnn::Tensor& t, uint32_t offset, uint32_t channels) {
+    const auto& s = t.logical_shape();
+    return ttnn::slice(
+        t,
+        std::array<uint32_t, 4>{0, 0, 0, offset},
+        std::array<uint32_t, 4>{s[0], s[1], s[2], offset + channels},
+        std::array<uint32_t, 4>{1, 1, 1, 1},
+        t.memory_config());
 }
 
 ttnn::Tensor fold_tensor(

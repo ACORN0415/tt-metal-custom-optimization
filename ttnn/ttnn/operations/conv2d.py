@@ -187,13 +187,18 @@ def _golden_function(
     return_output_dim=False,
     return_weights_and_bias=False,
     dtype=None,
+    residual_tensor=None,
+    output_tensor=None,
+    output_channel_offset: int = 0,
+    input_channel_offset: Optional[int] = None,
+    residual_channel_offset: int = 0,
     **_,
 ):
     import torch
 
-    input_tensor = input_tensor.reshape(batch_size, input_height, input_width, -1)[:, :, :, :in_channels].permute(
-        0, 3, 1, 2
-    )  # 1, 1, NHW, C -> N, C, H, W
+    first = input_channel_offset or 0
+    input_tensor = input_tensor.reshape(batch_size, input_height, input_width, -1)
+    input_tensor = input_tensor[:, :, :, first : first + in_channels].permute(0, 3, 1, 2)  # 1, 1, NHW, C -> N, C, H, W
 
     if bias_tensor is not None:
         bias_tensor = bias_tensor.reshape(-1).float()  # torch expected 1D bias
@@ -226,7 +231,7 @@ def _golden_function(
     )
 
     # padding is (0, 0) because the padding is already applied to the input tensor above
-    output_tensor = torch.nn.functional.conv2d(
+    result = torch.nn.functional.conv2d(
         torch_padded_input,
         weight_tensor.float(),
         bias=bias_tensor,
@@ -242,16 +247,23 @@ def _golden_function(
         activation = conv_config.activation
 
     act_func = get_golden_function_for_activation(activation)
-    output_tensor = act_func(output_tensor) if act_func is not None else output_tensor
+    result = act_func(result) if act_func is not None else result
 
-    N, C, H, W = output_tensor.shape
-    output_tensor = output_tensor.permute(0, 2, 3, 1).reshape(1, 1, N * H * W, C)  # N, C, H, W -> 1, 1, NHW, C
-    output_tensor = golden_to_output_dtype(output_tensor, dtype)
+    N, C, H, W = result.shape
+    result = result.permute(0, 2, 3, 1).reshape(1, 1, N * H * W, C)  # N, C, H, W -> 1, 1, NHW, C
+    if residual_tensor is not None:
+        residual = residual_tensor.reshape(1, 1, N * H * W, -1)
+        result = result + residual[..., residual_channel_offset : residual_channel_offset + C].to(result.dtype)
+    result = golden_to_output_dtype(result, dtype)
+    if output_tensor is not None:
+        whole = output_tensor.clone()
+        whole[..., output_channel_offset : output_channel_offset + C] = result
+        result = whole
 
     if return_output_dim or return_weights_and_bias:
-        return [output_tensor]
+        return [result]
 
-    return output_tensor
+    return result
 
 
 ttnn.attach_golden_function(

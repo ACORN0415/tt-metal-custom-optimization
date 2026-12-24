@@ -54,7 +54,8 @@ Conv2dResultWithOptions conv2d(
     bool return_output_dim = false,
     bool return_weights_and_bias = false);
 
-// conv2d plus a residual added to the (activated) output; Python ttnn.conv2d binds this one.
+// conv2d plus a residual added to the (activated) output; Python ttnn.conv2d binds this one.  Input, residual and
+// output may be channel windows of wider tensors.
 Conv2dResultWithOptions conv2d_with_residual(
     const ttnn::Tensor& input_tensor,
     const ttnn::Tensor& weight_tensor,
@@ -79,7 +80,9 @@ Conv2dResultWithOptions conv2d_with_residual(
     bool return_weights_and_bias = false,
     const std::optional<const ttnn::Tensor>& residual_tensor = std::nullopt,
     const std::optional<const ttnn::Tensor>& output_tensor = std::nullopt,
-    uint32_t output_channel_offset = 0);
+    uint32_t output_channel_offset = 0,
+    const std::optional<uint32_t>& input_channel_offset = std::nullopt,
+    uint32_t residual_channel_offset = 0);
 
 }  // namespace ttnn
 

@@ -1,0 +1,427 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+
+# SPDX-License-Identifier: Apache-2.0
+
+# ttnn.conv2d running as ttnn::prim::conv2d_flat (1x1, or 3x3 with padding 1 and stride 1 or 2; DRAM-interleaved TILE
+# in and out).
+
+import pytest
+import torch
+import ttnn
+
+pytestmark = pytest.mark.parametrize("device_params", [{"l1_small_size": 32768}], indirect=True)
+SILU = ttnn.UnaryWithParam(ttnn.UnaryOpType.SILU)
+
+
+def _to_device(x, device):
+    return ttnn.from_torch(
+        x, ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG
+    )
+
+
+class Conv:
+    def __init__(self, device, h, w, c, k, stride=1, activation=SILU, bias=True, kernel=3, batch=1):
+        self.device, self.h, self.w, self.c, self.k, self.stride, self.activation = device, h, w, c, k, stride, activation
+        self.kernel, self.batch = kernel, batch
+        self.weight = (torch.randn(k, c, kernel, kernel) / (kernel**2 * c) ** 0.5).bfloat16()
+        self.bias = (torch.randn(1, 1, 1, k) * 0.1).bfloat16() if bias else None
+        self.reset()
+
+    def reset(self):
+        self.tt_weight = ttnn.from_torch(self.weight, ttnn.bfloat16)
+        self.tt_bias = ttnn.from_torch(self.bias, ttnn.bfloat16) if self.bias is not None else None
+
+    def __call__(self, x, **kwargs):
+        out, [self.tt_weight, self.tt_bias] = ttnn.conv2d(
+            input_tensor=x,
+            weight_tensor=self.tt_weight,
+            bias_tensor=self.tt_bias,
+            device=self.device,
+            in_channels=self.c,
+            out_channels=self.k,
+            batch_size=self.batch,
+            input_height=self.h,
+            input_width=self.w,
+            kernel_size=(self.kernel, self.kernel),
+            stride=(self.stride, self.stride),
+            padding=(self.kernel // 2, self.kernel // 2),
+            conv_config=ttnn.Conv2dConfig(activation=self.activation),
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            return_weights_and_bias=True,
+            **kwargs,
+        )
+        return out
+
+    def ran_flat(self):
+        # The layout of the returned weights (3x3) or bias (1x1) tells.
+        if self.kernel == 1:
+            return self.tt_bias.shape[-2] == 32
+        s = self.tt_weight.shape
+        return len(s) == 4 and s[0] * s[1] == 9
+
+    def golden(self, x):
+        x = x.float().reshape(self.batch, self.h, self.w, self.c).permute(0, 3, 1, 2)
+        bias = self.bias.float().flatten() if self.bias is not None else None
+        y = torch.nn.functional.conv2d(x, self.weight.float(), bias, self.stride, self.kernel // 2)
+        if self.activation is SILU:
+            y = torch.nn.functional.silu(y)
+        return y.permute(0, 2, 3, 1).reshape(1, 1, -1, self.k)
+
+
+def _pcc(a, b):
+    return float(torch.corrcoef(torch.stack([a.float().flatten(), b.float().flatten()]))[0, 1])
+
+
+def _operations(fn):
+    ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NORMAL)
+    out = fn()
+    graph = ttnn.graph.end_graph_capture()
+    return out, [n["params"].get("name", "") for n in graph if n["node_type"] == "function_start"]
+
+
+@pytest.mark.parametrize(
+    "h, w, c, k, stride",
+    [
+        (40, 40, 64, 64, 1),
+        (80, 80, 32, 32, 1),
+        (20, 20, 128, 64, 1),
+        (20, 20, 80, 80, 1),
+        (10, 10, 256, 80, 1),
+        (10, 10, 128, 128, 1),
+        (160, 160, 16, 16, 1),
+        (17, 23, 48, 24, 1),
+        (1, 40, 32, 32, 1),
+        (40, 2, 32, 32, 1),
+        (5, 3, 32, 300, 1),
+        (160, 160, 16, 32, 2),
+        (40, 40, 64, 128, 2),
+        (20, 20, 128, 256, 2),
+        (6, 74, 48, 40, 2),
+        (2, 2, 32, 32, 2),
+        (66, 2, 32, 64, 2),
+    ],
+)
+def test_flat_matches_golden(device, h, w, c, k, stride):
+    torch.manual_seed(0)
+    conv = Conv(device, h, w, c, k, stride)
+    x = torch.randn(1, 1, h * w, c).bfloat16()
+    y = ttnn.to_torch(conv(_to_device(x, device)))
+    assert conv.ran_flat()
+    assert _pcc(y, conv.golden(x)) > 0.999
+
+
+@pytest.mark.parametrize("h, c, k, stride", [(40, 64, 64, 1), (20, 32, 80, 1), (40, 64, 128, 2), (80, 32, 64, 2)])
+@pytest.mark.parametrize("residual", [False, True])
+def test_flat_is_bit_identical_to_the_sharded_conv(device, monkeypatch, h, c, k, stride, residual):
+    torch.manual_seed(0)
+    conv = Conv(device, h, h, c, k, stride)
+    x = _to_device(torch.randn(1, 1, h * h, c), device)
+    kwargs = {"residual_tensor": _to_device(torch.randn(1, 1, (h // stride) ** 2, k), device)} if residual else {}
+    flat = ttnn.to_torch(conv(x, **kwargs))
+    assert conv.ran_flat()
+    monkeypatch.setenv("TT_CONV_FLAT", "0")
+    conv.reset()
+    sharded = ttnn.to_torch(conv(x, **kwargs))
+    assert not conv.ran_flat()
+    assert torch.equal(flat, sharded)
+
+
+@pytest.mark.parametrize("activation", [None, SILU, ttnn.UnaryWithParam(ttnn.UnaryOpType.RELU)])
+@pytest.mark.parametrize("bias", [False, True])
+def test_flat_activation_and_bias(device, activation, bias):
+    torch.manual_seed(0)
+    conv = Conv(device, 20, 20, 32, 64, 1, activation, bias)
+    x = torch.randn(1, 1, 400, 32).bfloat16()
+    y = ttnn.to_torch(conv(_to_device(x, device)))
+    assert conv.ran_flat()
+    golden = conv.golden(x)
+    assert _pcc(y, golden if activation is None or activation is SILU else torch.relu(golden)) > 0.999
+
+
+@pytest.mark.parametrize("c, offset", [(32, 0), (32, 64), (64, 32), (16, 0), (16, 16), (48, 16), (48, 80), (96, 16)])
+@pytest.mark.parametrize("stride", [1, 2])
+def test_flat_input_window(device, c, offset, stride):
+    # The channels around the window are inf: none of them may be used.
+    torch.manual_seed(0)
+    h, wide = 20, 128
+    x = torch.randn(1, 1, h * h, c).bfloat16()
+    t = torch.full((1, 1, h * h, wide), float("inf")).bfloat16()
+    t[..., offset : offset + c] = x
+    conv = Conv(device, h, h, c, 32, stride)
+    y, ops = _operations(lambda: conv(_to_device(t, device), input_channel_offset=offset))
+    assert conv.ran_flat() and not any("Slice" in o for o in ops)
+    whole = Conv(device, h, h, c, 32, stride)
+    whole.weight, whole.bias = conv.weight, conv.bias
+    whole.reset()
+    y = ttnn.to_torch(y)
+    assert _pcc(y, conv.golden(x)) > 0.999
+    if offset % 32 == 0:
+        assert torch.equal(y, ttnn.to_torch(whole(_to_device(x, device))))
+
+
+@pytest.mark.parametrize("c", [16, 32, 48, 64])
+def test_flat_c2f_buffer_and_program_cache(device, c):
+    # A YOLO C2f: input, residual and output are windows of one concat buffer.  Later rounds hit the program cache
+    # with other buffer addresses.
+    torch.manual_seed(0)
+    h, n = 20, 2 if c % 32 == 0 else 1
+    first, second = Conv(device, h, h, c, c), Conv(device, h, h, c, c)
+    keep, entries = [], None
+    for it in range(3):
+        cat = torch.randn(1, 1, h * h, (2 + n) * c).bfloat16()
+        t = _to_device(cat, device)
+        keep += [t, _to_device(torch.zeros(1, 1, 32, 32 * (it + 1)), device)]
+        expected = cat.float()
+        for i in range(n):
+            src, dst = (1 + i) * c, (2 + i) * c
+            y = first(t, input_channel_offset=src)
+            second(y, residual_tensor=t, residual_channel_offset=src, output_tensor=t, output_channel_offset=dst)
+            assert first.ran_flat() and second.ran_flat()
+            inner = first.golden(expected[..., src : src + c])
+            expected[..., dst : dst + c] = second.golden(inner) + expected[..., src : src + c]
+        if entries is None:
+            entries = device.num_program_cache_entries()
+        assert device.num_program_cache_entries() == entries
+        got = ttnn.to_torch(t).float()
+        assert torch.equal(got[..., : 2 * c], cat[..., : 2 * c].float())
+        for i in range(n):
+            assert _pcc(got[..., (2 + i) * c : (3 + i) * c], expected[..., (2 + i) * c : (3 + i) * c]) > 0.999
+
+
+def test_flat_residual_is_the_output(device):
+    # y += conv(x), three times on new buffers.
+    torch.manual_seed(0)
+    conv = Conv(device, 20, 20, 32, 64)
+    keep = []
+    for _ in range(3):
+        x, r = torch.randn(1, 1, 400, 32).bfloat16(), torch.randn(1, 1, 400, 64).bfloat16()
+        tx, tr = _to_device(x, device), _to_device(r, device)
+        keep += [tx, tr]
+        conv(tx, residual_tensor=tr, output_tensor=tr)
+        assert conv.ran_flat()
+        assert _pcc(ttnn.to_torch(tr), conv.golden(x) + r.float()) > 0.999
+
+
+@pytest.mark.parametrize("residual", [False, True])
+def test_flat_in_chunks(device, residual):
+    # Little free L1: the activations of a core are tilized and multiplied a few tile rows at a time.
+    torch.manual_seed(0)
+    grid = device.compute_with_storage_grid_size()
+    h = 80 if grid.x * grid.y <= 32 else 160
+    conv = Conv(device, h, h, 64, 64)
+    x, r = torch.randn(1, 1, h * h, 64).bfloat16(), torch.randn(1, 1, h * h, 64).bfloat16()
+    tx = _to_device(x, device)
+    kwargs = {"residual_tensor": _to_device(r, device)} if residual else {}
+    whole = ttnn.to_torch(conv(tx, **kwargs))
+    assert conv.ran_flat()
+    assert _pcc(whole, conv.golden(x) + (r.float() if residual else 0)) > 0.999
+    smaller_chunks = False
+    for kb in range(500, 1300, 50):
+        width = kb * 1024 // 2
+        hog = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, 1, grid.x * grid.y, width]),
+            ttnn.bfloat16,
+            ttnn.ROW_MAJOR_LAYOUT,
+            device,
+            ttnn.create_sharded_memory_config(
+                (1, width),
+                ttnn.CoreGrid(x=grid.x, y=grid.y),
+                ttnn.ShardStrategy.HEIGHT,
+                use_height_and_width_as_shard_shape=True,
+            ),
+        )
+        entries = device.num_program_cache_entries()
+        try:
+            y = ttnn.to_torch(conv(tx, **kwargs))
+        except RuntimeError:
+            break  # too little even for a chunk of one subblock, and for the sharded conv
+        if not conv.ran_flat():
+            break
+        assert torch.equal(y, whole)
+        smaller_chunks |= device.num_program_cache_entries() > entries  # the chunk size is part of the program
+        hog.deallocate(True)
+    assert smaller_chunks
+
+
+def test_flat_large_image(device):
+    # On small grids the activations of a core exceed its share of L1 without any other tensor around.
+    torch.manual_seed(0)
+    conv = Conv(device, 160, 160, 64, 64)
+    x, r = torch.randn(1, 1, 160 * 160, 64).bfloat16(), torch.randn(1, 1, 160 * 160, 64).bfloat16()
+    y = ttnn.to_torch(conv(_to_device(x, device), residual_tensor=_to_device(r, device)))
+    assert conv.ran_flat()
+    assert _pcc(y, conv.golden(x) + r.float()) > 0.999
+
+
+def test_flat_leaves_l1_small_alone(device):
+    # A cached pool keeps its reader indices in L1_SMALL.  Flat convs that want all of L1 run in between.
+    torch.manual_seed(0)
+    x = _to_device(torch.randn(1, 1, 20 * 20, 64), device)
+    pool = lambda: ttnn.to_torch(
+        ttnn.max_pool2d(
+            x,
+            batch_size=1,
+            input_h=20,
+            input_w=20,
+            channels=64,
+            kernel_size=[3, 3],
+            stride=[1, 1],
+            padding=[1, 1],
+            dilation=[1, 1],
+        )
+    )
+    before = pool()
+    for h, w, c, k, stride in ((80, 80, 384, 32, 1), (90, 160, 96, 256, 1), (112, 112, 64, 128, 1), (160, 160, 64, 64, 1)):
+        conv = Conv(device, h, w, c, k, stride)
+        t = torch.randn(1, 1, h * w, c).bfloat16()
+        assert _pcc(ttnn.to_torch(conv(_to_device(t, device))), conv.golden(t)) > 0.999
+        assert torch.equal(pool(), before)
+
+
+def test_flat_weights_fall_back(device, monkeypatch):
+    # Weights prepared for the flat conv, then a call it cannot run: prepared again, same result.
+    torch.manual_seed(0)
+    for c, offset in ((32, None), (16, 16)):
+        conv = Conv(device, 20, 20, c, 32)
+        x = _to_device(torch.randn(1, 1, 400, 32), device)
+        flat = ttnn.to_torch(conv(x, input_channel_offset=offset))
+        assert conv.ran_flat()
+        monkeypatch.setenv("TT_CONV_FLAT", "0")
+        sharded = ttnn.to_torch(conv(x, input_channel_offset=offset))
+        monkeypatch.delenv("TT_CONV_FLAT")
+        assert not conv.ran_flat()
+        assert _pcc(flat, sharded) > 0.9999
+
+
+def test_windows_on_the_other_paths(device):
+    # 1x1 conv: input and residual windows are sliced.
+    torch.manual_seed(0)
+    x, r = torch.randn(1, 1, 400, 96).bfloat16(), torch.randn(1, 1, 400, 128).bfloat16()
+    w = torch.randn(32, 64, 1, 1).bfloat16()
+    y = ttnn.conv2d(
+        input_tensor=_to_device(x, device),
+        weight_tensor=ttnn.from_torch(w, ttnn.bfloat16),
+        device=device,
+        in_channels=64,
+        out_channels=32,
+        batch_size=1,
+        input_height=20,
+        input_width=20,
+        kernel_size=(1, 1),
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        residual_tensor=_to_device(r, device),
+        input_channel_offset=32,
+        residual_channel_offset=64,
+    )
+    golden = x[..., 32:].float() @ w.float().reshape(32, 64).T + r[..., 64:96].float()
+    assert _pcc(ttnn.to_torch(y), golden) > 0.999
+    with pytest.raises(RuntimeError, match="input_channel_offset"):
+        Conv(device, 20, 20, 64, 32)(_to_device(x, device), input_channel_offset=64)
+
+
+@pytest.mark.parametrize(
+    "h, w, c, k, batch",
+    [(80, 80, 32, 32, 1), (40, 40, 192, 64, 1), (20, 20, 384, 128, 1), (10, 10, 512, 256, 1), (20, 20, 80, 80, 1),
+     (10, 10, 48, 300, 1), (7, 9, 16, 24, 3), (160, 160, 32, 16, 1)],
+)
+@pytest.mark.parametrize("residual", [False, True])
+def test_flat_1x1(device, monkeypatch, h, w, c, k, batch, residual):
+    torch.manual_seed(0)
+    conv = Conv(device, h, w, c, k, kernel=1, batch=batch)
+    x, r = torch.randn(1, 1, batch * h * w, c).bfloat16(), torch.randn(1, 1, batch * h * w, k).bfloat16()
+    kwargs = {"residual_tensor": _to_device(r, device)} if residual else {}
+    tx = _to_device(x, device)
+    y, ops = _operations(lambda: conv(tx, **kwargs))
+    y = ttnn.to_torch(y)
+    assert conv.ran_flat() and any("Conv2dFlat" in o for o in ops)
+    assert _pcc(y, conv.golden(x) + (r.float() if residual else 0)) > 0.999
+    # With the weights and bias it returned: again, then as a matmul.
+    assert torch.equal(ttnn.to_torch(conv(tx, **kwargs)), y)
+    monkeypatch.setenv("TT_CONV_FLAT", "0")
+    z, ops = _operations(lambda: conv(tx, **kwargs))
+    assert not any("Conv2dFlat" in o for o in ops)
+    assert _pcc(ttnn.to_torch(z), y) > 0.9999
+
+
+def test_flat_1x1_windows(device):
+    torch.manual_seed(0)
+    keep, entries = [], None
+    conv = Conv(device, 20, 20, 64, 32, kernel=1)
+    for it in range(3):
+        cat = torch.randn(1, 1, 400, 224).bfloat16()
+        t = _to_device(cat, device)
+        keep += [t, _to_device(torch.zeros(1, 1, 32, 32 * (it + 1)), device)]
+        conv(t, input_channel_offset=32, residual_tensor=t, residual_channel_offset=112, output_tensor=t,
+             output_channel_offset=160)
+        assert conv.ran_flat()
+        if entries is None:
+            entries = device.num_program_cache_entries()
+        assert device.num_program_cache_entries() == entries
+        got, x = ttnn.to_torch(t).float(), cat.float()
+        assert torch.equal(got[..., :160], x[..., :160]) and torch.equal(got[..., 192:], x[..., 192:])
+        assert _pcc(got[..., 160:192], conv.golden(x[..., 32:96]) + x[..., 112:144]) > 0.999
+
+
+def test_flat_program_cache_with_other_weights(device):
+    # Two convs of one shape share a program; every tensor is at another address in every round.
+    torch.manual_seed(0)
+    convs = [Conv(device, 20, 20, 32, 64), Conv(device, 20, 20, 32, 64)]
+    keep, entries = [], None
+    for _ in range(3):
+        for conv in convs:
+            x, r = torch.randn(1, 1, 400, 32).bfloat16(), torch.randn(1, 1, 400, 64).bfloat16()
+            tx, tr = _to_device(x, device), _to_device(r, device)
+            keep += [tx, tr, conv(tx, residual_tensor=tr)]
+            assert conv.ran_flat()
+            assert _pcc(ttnn.to_torch(keep[-1]), conv.golden(x) + r.float()) > 0.999
+            if entries is None:
+                entries = device.num_program_cache_entries()
+        assert device.num_program_cache_entries() == entries
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"dilation": (2, 2)},
+        {"padding": (0, 0)},
+        {"padding": (1, 0)},
+        {"stride": (2, 2), "input_height": 19},
+        {"stride": (2, 1)},
+        {"groups": 2},
+        {"in_channels": 24},
+        {"batch_size": 2},
+    ],
+)
+def test_convs_it_does_not_cover(device, change):
+    torch.manual_seed(0)
+    p = dict(in_channels=32, out_channels=32, batch_size=1, input_height=20, input_width=20, kernel_size=(3, 3))
+    p |= dict(stride=(1, 1), padding=(1, 1), dilation=(1, 1), groups=1) | change
+    n, h, w, c = p["batch_size"], p["input_height"], p["input_width"], p["in_channels"]
+    weight = (torch.randn(32, c // p["groups"], 3, 3) / 17).bfloat16()
+    x = torch.randn(1, 1, n * h * w, c).bfloat16()
+    y, [tt_weight, _] = ttnn.conv2d(
+        input_tensor=_to_device(x, device),
+        weight_tensor=ttnn.from_torch(weight, ttnn.bfloat16),
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        return_weights_and_bias=True,
+        **p,
+    )
+    assert tt_weight.shape[0] * tt_weight.shape[1] != 9
+    golden = torch.nn.functional.conv2d(
+        x.float().reshape(n, h, w, c).permute(0, 3, 1, 2), weight.float(), None, p["stride"], p["padding"], p["dilation"], p["groups"]
+    ).permute(0, 2, 3, 1)
+    assert _pcc(ttnn.to_torch(y).reshape(golden.shape), golden) > 0.999
+
+
+def test_misuse_is_rejected(device):
+    x = _to_device(torch.randn(1, 1, 400, 64), device)
+    conv = Conv(device, 20, 20, 32, 32)
+    conv(x, input_channel_offset=0)
+    other = Conv(device, 20, 20, 64, 32)
+    other.tt_weight, other.tt_bias = conv.tt_weight, conv.tt_bias
+    with pytest.raises(RuntimeError, match="prepared for a different conv"):
+        other(x)
+    # Whole tiles are written: channels 48..63 would be lost.
+    with pytest.raises(RuntimeError, match="output_tensor"):
+        Conv(device, 20, 20, 32, 16)(x, input_channel_offset=0, output_tensor=x, output_channel_offset=32)

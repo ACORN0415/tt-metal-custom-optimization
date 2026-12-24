@@ -25,12 +25,14 @@
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 #include "ttnn/operations/conv/conv2d/conv2d.hpp"
 #include "ttnn/operations/conv/conv2d/conv2d_utils.hpp"
+#include "ttnn/operations/conv/conv2d/device/conv2d_flat_device_operation.hpp"
 #include "ttnn/operations/eltwise/binary/binary.hpp"
 #include "ttnn/operations/conv/conv2d/prepare_conv2d_weights.hpp"
 #include "ttnn/operations/data_movement/move/move.hpp"
 #include "ttnn/operations/matmul/matmul.hpp"
 #include "ttnn/operations/copy/typecast/typecast.hpp"
 #include "ttnn/operations/core/core.hpp"
+#include "ttnn/operations/core/program_cache_l1.hpp"
 #include "ttnn/operations/matmul/device/config/matmul_program_config.hpp"
 #include "ttnn/operations/sliding_window/halo/halo.hpp"
 #include "ttnn/operations/sliding_window/halo/device/halo_device_operation.hpp"
@@ -1204,6 +1206,241 @@ Result conv2d_DRAM(
     return {dram_output_tensor, output_height, output_width, weight_tensor_on_device, bias_tensor_on_device};
 }
 
+namespace {
+
+struct FlatConvResult {
+    ttnn::Tensor output;
+    ttnn::Tensor weights;
+    std::optional<ttnn::Tensor> bias;
+};
+
+// Weights prepared by try_conv2d_flat are told from every other prepared layout by their [1, 9, C, K] or
+// [9, 1, C, K] shape.
+bool is_flat_conv_weights(const ttnn::Tensor& w) {
+    const auto& s = w.logical_shape();
+    return is_device_tensor(w) && w.layout() == Layout::TILE && s.rank() == 4 && s[0] * s[1] == 9 &&
+           s[0] != 3 && s[2] % tt::constants::TILE_WIDTH == 0;
+}
+
+// The bias such a call returns: [1, 1, 32, K], every row the bias.
+bool is_flat_conv_bias(const ttnn::Tensor& b, uint32_t out_channels) {
+    return is_device_tensor(b) && b.layout() == Layout::TILE &&
+           b.logical_shape() == ttnn::Shape({1, 1, tt::constants::TILE_HEIGHT, out_channels});
+}
+
+// Runs the conv as ttnn::prim::conv2d_flat if it is one that op covers: 1x1, or 3x3 with padding 1, stride 1 or 2 and
+// one image; bf16 DRAM-interleaved TILE in and out, no sharding wishes, weights and bias on the host or prepared by an
+// earlier such call.  TT_CONV_FLAT=0 disables.
+std::optional<FlatConvResult> try_conv2d_flat(
+    const ttnn::Tensor& input,
+    const ttnn::Tensor& weights,
+    MeshDevice* device,
+    uint32_t in_channels,
+    uint32_t out_channels,
+    uint32_t batch_size,
+    uint32_t input_height,
+    uint32_t input_width,
+    std::array<uint32_t, 2> kernel_size,
+    std::array<uint32_t, 2> stride,
+    const std::variant<std::array<uint32_t, 2>, std::array<uint32_t, 4>>& padding,
+    std::array<uint32_t, 2> dilation,
+    uint32_t groups,
+    const std::optional<const DataType>& dtype,
+    const std::optional<const ttnn::Tensor>& bias,
+    const Conv2dConfig& config,
+    const std::optional<const DeviceComputeKernelConfig>& compute_config_,
+    const std::optional<const MemoryConfig>& memory_config,
+    const std::optional<const Conv2dSliceConfig>& slice_config,
+    const std::optional<const ttnn::Tensor>& residual,
+    const std::optional<const ttnn::Tensor>& output,
+    uint32_t output_channel_offset,
+    uint32_t input_channel_offset,
+    uint32_t residual_channel_offset) {
+    const char* env = std::getenv("TT_CONV_FLAT");
+    if (env != nullptr && std::string_view(env) == "0") {
+        return std::nullopt;
+    }
+    auto flat_tensor = [](const ttnn::Tensor& t, uint32_t rows, uint32_t channels_end) {
+        const auto& s = t.logical_shape();
+        return is_device_tensor(t) && t.layout() == Layout::TILE && t.dtype() == DataType::BFLOAT16 &&
+               t.memory_config().is_dram() && !t.memory_config().is_sharded() && s.rank() == 4 && s[0] == 1 &&
+               s[1] == 1 && s[2] == rows && channels_end <= s[3] &&
+               t.tensor_spec().tile().get_height() == tt::constants::TILE_HEIGHT &&
+               t.tensor_spec().tile().get_width() == tt::constants::TILE_WIDTH &&
+               !t.tensor_spec().tile().get_transpose_of_faces() && !t.tensor_spec().tile().get_transpose_within_face();
+    };
+    const uint32_t s = stride[0];
+    const auto pad = sliding_window::get_pair_n4_padding(padding);
+    const uint32_t k = kernel_size[0];
+    const bool covered_3x3 = k == 3 && batch_size == 1 && pad == std::array<uint32_t, 4>{1, 1, 1, 1} &&
+                             input_width >= 2 &&
+                             (s == 1 || (s == 2 && input_height % 2 == 0 && input_width % 2 == 0));
+    // Weights on the device are the matrix of a matmul only for the convs that run as one.
+    const bool covered_1x1 = k == 1 && s == 1 && input_channel_offset % tt::constants::TILE_WIDTH == 0 &&
+                             use_matmul_for_1x1_conv(kernel_size, stride, pad, dilation, groups, config);
+    if (!(covered_3x3 || covered_1x1) || groups != 1 || kernel_size[1] != k || stride[1] != s ||
+        dilation != std::array<uint32_t, 2>{1, 1} || in_channels % 16 != 0 || input_channel_offset % 16 != 0 || residual_channel_offset % 16 != 0 ||
+        slice_config.has_value() || dtype.value_or(DataType::BFLOAT16) != DataType::BFLOAT16 ||
+        config.weights_dtype.value_or(DataType::BFLOAT16) != DataType::BFLOAT16 || config.shard_layout.has_value() ||
+        config.core_grid.has_value() || config.override_sharding_config || config.act_block_h_override != 0 ||
+        config.act_block_w_div != 1 || config.output_layout != Layout::TILE ||
+        config.padding_mode != sliding_window::PaddingMode::Zeros) {
+        return std::nullopt;
+    }
+    const uint32_t rows = batch_size * input_height;  // the images of a 1x1 conv need not be told apart
+    const uint32_t out_rows = (rows / s) * (input_width / s);
+    if (!flat_tensor(input, rows * input_width, input_channel_offset + in_channels)) {
+        return std::nullopt;
+    }
+    if (output.has_value() ? !flat_tensor(*output, out_rows, output_channel_offset + out_channels)
+                           : !(memory_config.has_value() && memory_config->is_dram() && !memory_config->is_sharded())) {
+        return std::nullopt;
+    }
+    auto windows_overlap = [](const ttnn::Tensor& a, uint32_t a0, uint32_t a1, const ttnn::Tensor& b, uint32_t b0, uint32_t b1) {
+        return a.buffer()->address() == b.buffer()->address() && a0 < b1 && b0 < a1;
+    };
+    const uint32_t output_end =
+        output_channel_offset + tt::round_up(out_channels, tt::constants::TILE_WIDTH);  // whole tiles are written
+    if (output.has_value() &&
+        windows_overlap(
+            *output, output_channel_offset, output_end, input, input_channel_offset, input_channel_offset + in_channels)) {
+        return std::nullopt;
+    }
+    if (residual.has_value() &&
+        (!flat_tensor(*residual, out_rows, residual_channel_offset + out_channels) ||
+         (output.has_value() && residual_channel_offset != output_channel_offset &&
+          windows_overlap(
+              *output,
+              output_channel_offset,
+              output_end,
+              *residual,
+              residual_channel_offset,
+              residual_channel_offset + out_channels)))) {
+        return std::nullopt;
+    }
+    const auto flat_shape = ttnn::prim::conv2d_flat_weights_shape(k, in_channels, out_channels, input_channel_offset);
+    const bool prepared = is_device_tensor(weights) && weights.layout() == Layout::TILE &&
+                          weights.logical_shape() == flat_shape &&
+                          weights.dtype() == DataType::BFLOAT16 && !weights.memory_config().is_sharded();
+    auto host_values = [&](const ttnn::Tensor& t) {
+        return !is_device_tensor(t) && t.layout() == Layout::ROW_MAJOR &&
+               (t.dtype() == DataType::BFLOAT16 ||
+                (t.dtype() == DataType::FLOAT32 && config.weights_dtype == DataType::BFLOAT16));
+    };
+    if (prepared) {
+        if (bias.has_value() && !(is_flat_conv_bias(*bias, out_channels) && bias->dtype() == DataType::BFLOAT16 &&
+                                  !bias->memory_config().is_sharded())) {
+            return std::nullopt;
+        }
+    } else if (
+        !host_values(weights) || weights.logical_shape() != ttnn::Shape({out_channels, in_channels, k, k}) ||
+        (bias.has_value() && (!host_values(*bias) || bias->logical_shape().volume() != out_channels))) {
+        return std::nullopt;
+    }
+    const DeviceComputeKernelConfig compute_config = compute_config_.value_or(
+        get_conv_default_compute_kernel_config(device, DataType::BFLOAT16, DataType::BFLOAT16));
+    const auto [math_fidelity, math_approx_mode, fp32_dest_acc_en, packer_l1_acc, dst_full_sync_en] =
+        get_compute_kernel_config_args(device->arch(), compute_config);
+    if (fp32_dest_acc_en || dst_full_sync_en) {
+        return std::nullopt;
+    }
+    // Choose the split that looks fastest on silicon among those that fit, and hold as many activation rows in L1 as
+    // fit.  Both from a fixed budget, 3/4 of L1 or else all of it, so that they do not depend on what else is
+    // allocated; only if the free L1 is even smaller, use shorter chunks, or in the end the other paths.
+    const uint64_t l1_free = ttnn::operations::core::available_program_l1_capacity(device);
+    const uint64_t l1_size = device->allocator()->get_bank_size(tt::tt_metal::BufferType::L1);
+    const CoreCoord grid = device->compute_with_storage_grid_size();
+    auto fitting_layout = [&](uint32_t channel_groups, uint64_t budget) {
+        auto layout = [&](uint32_t chunk_rows) {
+            return ttnn::prim::conv2d_flat_layout(
+                grid,
+                rows,
+                input_width,
+                k,
+                s,
+                in_channels,
+                out_channels,
+                input_channel_offset,
+                residual.has_value(),
+                channel_groups,
+                chunk_rows);
+        };
+        auto l = layout(0);
+        while (l.l1_bytes > budget && l.chunk_rows > l.subblock_h) {
+            l = layout(tt::round_up(tt::div_up(l.chunk_rows, 2), l.subblock_h));
+        }
+        return l.l1_bytes <= budget ? std::optional(l) : std::nullopt;
+    };
+    const uint32_t phases = math_fidelity == tt::tt_metal::MathFidelity::LoFi    ? 1
+                            : math_fidelity == tt::tt_metal::MathFidelity::HiFi2 ? 2
+                            : math_fidelity == tt::tt_metal::MathFidelity::HiFi3 ? 3
+                                                                                 : 4;
+    std::optional<ttnn::prim::Conv2dFlatLayout> best;
+    uint64_t best_cycles = 0;
+    for (const uint64_t budget : {l1_size * 3 / 4, l1_size}) {
+        if (best.has_value()) {
+            break;
+        }
+        for (const uint32_t channel_groups : ttnn::prim::conv2d_flat_group_counts(grid, out_channels)) {
+            auto l = fitting_layout(channel_groups, budget);
+            if (l.has_value()) {
+                const uint64_t cycles = ttnn::prim::conv2d_flat_cycles(*l, k, device->arch(), phases);
+                if (!best.has_value() || cycles < best_cycles) {
+                    best = std::move(l);
+                    best_cycles = cycles;
+                }
+            }
+        }
+    }
+    if (best.has_value() && best->l1_bytes > l1_free) {
+        best = fitting_layout(best->groups, l1_free);
+    }
+    if (!best.has_value()) {
+        return std::nullopt;
+    }
+
+    FlatConvResult r;
+    r.weights = weights;
+    if (bias.has_value()) {
+        r.bias = *bias;
+    }
+    if (!prepared) {
+        auto upload = [&](const ttnn::Tensor& host) {
+            auto t = ttnn::to_device(ttnn::to_layout(host, Layout::TILE), device, ttnn::DRAM_MEMORY_CONFIG);
+            return t.dtype() == DataType::BFLOAT16 ? t : ttnn::typecast(t, DataType::BFLOAT16);
+        };
+        r.weights = upload(flat_host_weights(weights, flat_shape, input_channel_offset % tt::constants::TILE_WIDTH));
+        if (bias.has_value()) {
+            r.bias = upload(flat_host_bias(*bias, out_channels));
+        }
+    }
+    r.output = ttnn::prim::conv2d_flat(
+        ttnn::prim::Conv2dFlatParams{
+            .input_height = rows,
+            .input_width = input_width,
+            .kernel = k,
+            .stride = s,
+            .in_channels = in_channels,
+            .out_channels = out_channels,
+            .input_channel_offset = input_channel_offset,
+            .residual_channel_offset = residual_channel_offset,
+            .output_channel_offset = output.has_value() ? output_channel_offset : 0,
+            .groups = best->groups,
+            .chunk_rows = best->chunk_rows,
+            .activation = config.activation,
+            .output_mem_config = output.has_value() ? output->memory_config() : *memory_config,
+            .compute_kernel_config = compute_config},
+        ttnn::prim::Conv2dFlatInputs{
+            .input = input,
+            .weights = r.weights,
+            .bias = r.bias,
+            .residual = residual.has_value() ? std::optional<Tensor>(*residual) : std::nullopt,
+            .output = output.has_value() ? std::optional<Tensor>(*output) : std::nullopt});
+    return r;
+}
+
+}  // namespace
+
 }  // namespace ttnn::operations::conv::conv2d
 
 namespace ttnn {
@@ -1234,8 +1471,8 @@ Conv2dResultWithOptions conv2d(
 }
 
 Conv2dResultWithOptions conv2d_with_residual(
-    const ttnn::Tensor& input_tensor,
-    const ttnn::Tensor& weight_tensor,
+    const ttnn::Tensor& input_arg,
+    const ttnn::Tensor& weight_arg,
     MeshDevice* device,
     uint32_t in_channels,
     uint32_t out_channels,
@@ -1248,16 +1485,18 @@ Conv2dResultWithOptions conv2d_with_residual(
     std::array<uint32_t, 2> dilation,
     uint32_t groups,
     const std::optional<const DataType>& dtype,
-    const std::optional<const ttnn::Tensor>& bias_tensor,
+    const std::optional<const ttnn::Tensor>& bias_arg,
     const std::optional<const Conv2dConfig>& conv_config_,
     const std::optional<const DeviceComputeKernelConfig>& compute_config_,
     const std::optional<const MemoryConfig>& memory_config,
     const std::optional<const Conv2dSliceConfig>& slice_config_,
     bool return_output_dim,
     bool return_weights_and_bias,
-    const std::optional<const ttnn::Tensor>& residual_tensor,
+    const std::optional<const ttnn::Tensor>& residual_arg,
     const std::optional<const ttnn::Tensor>& output_tensor,
-    uint32_t output_channel_offset) {
+    uint32_t output_channel_offset,
+    const std::optional<uint32_t>& input_channel_offset,
+    uint32_t residual_channel_offset) {
     using namespace operations::conv::conv2d;
     struct OutputGuard {
         ~OutputGuard() { g_pending_output.reset(); }
@@ -1268,13 +1507,105 @@ Conv2dResultWithOptions conv2d_with_residual(
             output_tensor->layout() == Layout::TILE && !output_tensor->memory_config().is_sharded() &&
                 output_channel_offset % tt::constants::TILE_WIDTH == 0 &&
                 output_channel_offset + out_channels <= output_tensor->logical_shape()[-1] &&
+                (out_channels % tt::constants::TILE_WIDTH == 0 ||
+                 output_channel_offset + out_channels == output_tensor->logical_shape()[-1]) &&
                 output_channel_offset + tt::round_up(out_channels, tt::constants::TILE_WIDTH) <=
                     output_tensor->padded_shape()[-1],
-            "conv2d output_tensor: needs an interleaved TILE tensor holding the tile-aligned channels [{}, {})",
+            "conv2d output_tensor: needs an interleaved TILE tensor holding the tile-aligned channels [{}, {}); whole tiles "
+            "are written, so a window that ends in the middle of a tile must end at the last channel",
             output_channel_offset,
             output_channel_offset + out_channels);
         g_pending_output = PendingOutput{*output_tensor, output_channel_offset};
     }
+    auto check_window = [](const ttnn::Tensor& t, uint32_t offset, uint32_t channels, std::string_view what) {
+        TT_FATAL(
+            is_device_tensor(t) && t.layout() == Layout::TILE && !t.memory_config().is_sharded() &&
+                t.logical_shape().rank() == 4 && offset + channels <= t.logical_shape()[-1],
+            "conv2d {}: needs an interleaved rank-4 TILE device tensor holding the channels [{}, {})",
+            what,
+            offset,
+            offset + channels);
+    };
+    if (input_channel_offset.has_value()) {
+        check_window(input_arg, *input_channel_offset, in_channels, "input_channel_offset");
+    }
+    const bool residual_is_window =
+        residual_arg.has_value() &&
+        (residual_channel_offset != 0 || residual_arg->logical_shape()[-1] > out_channels);
+    if (residual_is_window) {
+        check_window(*residual_arg, residual_channel_offset, out_channels, "residual_channel_offset");
+    }
+    if (input_channel_offset.has_value() || input_arg.logical_shape()[-1] == in_channels) {
+        auto flat = try_conv2d_flat(
+            input_arg,
+            weight_arg,
+            device,
+            in_channels,
+            out_channels,
+            batch_size,
+            input_height,
+            input_width,
+            kernel_size,
+            stride,
+            padding,
+            dilation,
+            groups,
+            dtype,
+            bias_arg,
+            conv_config_.value_or(Conv2dConfig()),
+            compute_config_,
+            memory_config,
+            slice_config_,
+            residual_arg,
+            output_tensor,
+            output_channel_offset,
+            input_channel_offset.value_or(0),
+            residual_channel_offset);
+        if (flat.has_value()) {
+            g_pending_output.reset();
+            return result_to_result_with_options(
+                Result{flat->output, input_height / stride[0], input_width / stride[1], flat->weights, flat->bias},
+                return_output_dim,
+                return_weights_and_bias);
+        }
+    }
+    // The other paths take whole tensors, and know nothing of weights prepared for the flat conv.
+    std::optional<ttnn::Tensor> input_slice, residual_slice, host_weights, host_bias;
+    if (input_channel_offset.has_value() &&
+        (*input_channel_offset != 0 || input_arg.logical_shape()[-1] != in_channels)) {
+        input_slice = operations::conv::slice_channel_window(input_arg, *input_channel_offset, in_channels);
+    }
+    if (residual_is_window) {
+        residual_slice = operations::conv::slice_channel_window(*residual_arg, residual_channel_offset, out_channels);
+    }
+    if (is_flat_conv_weights(weight_arg)) {
+        log_warning(
+            tt::LogOp,
+            "conv2d: the weights were prepared by a call that ran as conv2d_flat, but this one cannot; preparing them "
+            "again");
+        const uint32_t first = weight_arg.logical_shape()[0] == 9 ? tt::constants::TILE_WIDTH / 2 : 0;
+        TT_FATAL(
+            groups == 1 && kernel_size[0] == 3 && kernel_size[1] == 3 &&
+                weight_arg.logical_shape()[2] == tt::round_up(first + in_channels, tt::constants::TILE_WIDTH) &&
+                weight_arg.logical_shape()[3] == out_channels,
+            "conv2d: the weights {} were prepared for a different conv",
+            weight_arg.logical_shape());
+        host_weights = operations::conv::unflatten_host_weights(
+            ttnn::to_layout(ttnn::from_device(weight_arg), Layout::ROW_MAJOR), in_channels, first);
+    }
+    if (bias_arg.has_value() && is_flat_conv_bias(*bias_arg, out_channels)) {
+        host_bias = operations::conv::first_row_host(ttnn::to_layout(ttnn::from_device(*bias_arg), Layout::ROW_MAJOR));
+        if (!host_weights.has_value()) {
+            // 1x1: the weights are the matmul's own; so must the bias be.
+            host_bias = ttnn::to_device(ttnn::to_layout(*host_bias, Layout::TILE), device, ttnn::DRAM_MEMORY_CONFIG);
+        }
+    }
+    const ttnn::Tensor& input_tensor = input_slice.has_value() ? *input_slice : input_arg;
+    const ttnn::Tensor& weight_tensor = host_weights.has_value() ? *host_weights : weight_arg;
+    const std::optional<const ttnn::Tensor> bias_tensor =
+        host_bias.has_value() ? std::optional<const ttnn::Tensor>(*host_bias) : bias_arg;
+    const std::optional<const ttnn::Tensor> residual_tensor =
+        residual_slice.has_value() ? std::optional<const ttnn::Tensor>(*residual_slice) : residual_arg;
     // Stem conv on a host image (few channels, so kh * kw * C fits a tile or two): im2col on the host and one
     // interleaved matmul, instead of a sliding-window conv whose activation reads are 6-24-byte sticks.  ttsim,
     // 20 cores, YOLOv8n stem 3->16 @320 3x3/s2: 16.7k clocks for the folded conv (patch 19).
