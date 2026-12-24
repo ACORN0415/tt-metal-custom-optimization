@@ -50,6 +50,11 @@ FORCE_INLINE void wait_for_step(uint32_t step) {
 
 FORCE_INLINE uint64_t self(uint32_t l1_addr) { return get_noc_addr(my_x[noc_index], my_y[noc_index], l1_addr); }
 
+// The data-movement kernels do not keep pointers of the circular buffers (FlatRegion has the addresses), so they only
+// count: cb_push_back and cb_pop_front would also move a pointer that nobody resets, past the end of the buffer.
+FORCE_INLINE void push_tiles(uint32_t cb, uint32_t tiles) { get_cb_tiles_received_ptr(cb)[0] += tiles; }
+FORCE_INLINE void pop_tiles(uint32_t cb, uint32_t tiles) { get_cb_tiles_acked_ptr(cb)[0] += tiles; }
+
 // Where the L1 region of the circular buffers starts, and the addresses in it for a step.
 struct FlatRegion {
     const uint32_t start = get_local_cb_interface(0).fifo_limit - get_local_cb_interface(0).fifo_size;

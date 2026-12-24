@@ -104,8 +104,17 @@ void Conv2dFlatOperation::validate_on_program_cache_miss(
         args.steps.size(),
         CONV2D_FLAT_MAX_STEPS);
     std::optional<ttnn::operations::unary::UnaryWithParam> activation;
-    for (const auto& step : args.steps) {
+    for (size_t i = 0; i < args.steps.size(); ++i) {
+        const auto& step = args.steps[i];
         validate_flat_conv_step(step, tensors.tensors);
+        if (i > 0) {
+            const auto address = [&](uint32_t tensor) { return tensors.tensors[tensor].buffer()->address(); };
+            const auto written = address(args.steps[i - 1].output);
+            TT_FATAL(
+                address(step.weights) != written && (!step.bias.has_value() || address(*step.bias) != written),
+                "conv2d_flat: the weights or bias of step {} are the output of the step before it",
+                i);
+        }
         if (step.activation.has_value()) {
             TT_FATAL(
                 !activation.has_value() || same_activation(*activation, *step.activation),

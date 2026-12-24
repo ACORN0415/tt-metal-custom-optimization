@@ -297,11 +297,11 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
         }
     }
     TT_FATAL(
-        code_of(configs) <= CONV2D_FLAT_MAX_CODE,
+        code_of(configs) <= conv2d_flat_max_code(device->arch()),
         "conv2d_flat: {} different steps take {} units of kernel code, but a program holds {}",
         configs.size(),
         code_of(configs),
-        CONV2D_FLAT_MAX_CODE);
+        conv2d_flat_max_code(device->arch()));
     const auto [weight_area_tiles, l1_bytes] = program_l1(layouts);
     const uint32_t num_cores = grid.x * grid_rows;
     const CoreRangeSet all_cores(CoreRange({0, 0}, {grid.x - 1, grid_rows - 1}));

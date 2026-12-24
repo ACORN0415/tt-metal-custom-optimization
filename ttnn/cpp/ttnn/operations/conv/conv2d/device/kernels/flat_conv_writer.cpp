@@ -36,7 +36,7 @@ struct Writer {
                 make_images_stride2<Cfg, 1>(
                     g, f, f + Cfg::F_BYTES + 2 * Cfg::IMG_BYTES, f + Cfg::F_BYTES + 3 * Cfg::IMG_BYTES);
             }
-            cb_push_back(CB_READY_WRITER, 1);
+            push_tiles(CB_READY_WRITER, 1);
             push_weights<Cfg>(step);
         }
     }
@@ -112,9 +112,9 @@ private:
             noc_semaphore_wait_min(
                 reinterpret_cast<volatile tt_l1_ptr uint32_t*>(weight_semaphore(step, s)), step + 1);
         }
-        cb_push_back(CB_WEIGHTS, Cfg::WEIGHT_ROWS * Cfg::KC);
+        push_tiles(CB_WEIGHTS, Cfg::WEIGHT_ROWS * Cfg::KC);
         if constexpr (Cfg::HAS_BIAS) {
-            cb_push_back(CB_BIAS, Cfg::KC);
+            push_tiles(CB_BIAS, Cfg::KC);
         }
     }
 
@@ -140,7 +140,7 @@ private:
                         }
                     }
                     noc_async_writes_flushed();
-                    cb_pop_front(CB_OUT, h * SUBBLOCK_W);
+                    pop_tiles(CB_OUT, h * SUBBLOCK_W);
                     if (src == cb_end) {
                         src = cb_start;
                     }

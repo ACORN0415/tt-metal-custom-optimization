@@ -16,7 +16,8 @@
 
 namespace ttnn::prim {
 
-// One or more convs ("steps"), run one after the other by a single program.  A step may read what earlier ones wrote.
+// One or more convs ("steps"), run one after the other by a single program.  A step may read what earlier ones wrote,
+// except that its weights and bias, which are read while the step before it runs, must not be that one's output.
 //
 // A step is a 1x1 conv2d, or a 3x3 one with padding 1, stride 1 or 2 (even H, W) and a single image (1x1: H * W may
 // span several), bf16 DRAM-interleaved TILE to DRAM-interleaved TILE, without sharding, halo exchange or per-pixel
@@ -64,7 +65,8 @@ struct Conv2dFlatInputs {
 // 13 KB (3x3) or 6 KB (1x1), usually less, to 14 KB: here 2 units or 1.  A YOLO C2f block takes 6.  The estimate may be
 // too low for the largest kernels: ttnn::conv2d then splits the program.
 constexpr uint32_t CONV2D_FLAT_MAX_STEPS = 14;
-constexpr uint32_t CONV2D_FLAT_MAX_CODE = 10;
+// (Wormhole: the reader must also fit in its 16 KB of IRAM.)
+constexpr uint32_t conv2d_flat_max_code(tt::ARCH arch) { return arch == tt::ARCH::WORMHOLE_B0 ? 8 : 10; }
 uint32_t conv2d_flat_code(const Conv2dFlatParams& params, const Conv2dFlatInputs& tensors);
 // L1 of the program: with several steps, two sets of weights.
 uint64_t conv2d_flat_l1_bytes(const Conv2dFlatParams& params, const Conv2dFlatInputs& tensors);

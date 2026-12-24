@@ -37,12 +37,12 @@ struct Reader {
             read_input_rows<Cfg>(step, r, batch, src + cb_row * Ct * TILE_BYTES);
             cb_row = cb_row + batch == SRC_CB_ROWS ? 0 : cb_row + batch;
             noc_async_read_barrier();
-            cb_push_back(CB_SRC, batch * Ct);
+            push_tiles(CB_SRC, batch * Ct);
         }
         if (rows < g.nv) {
             // The writer put the other rows right behind (the CB holds all of them then).
             noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_INPUT)), step + 1);
-            cb_push_back(CB_SRC, (g.nv - rows) * Ct);
+            push_tiles(CB_SRC, (g.nv - rows) * Ct);
         }
 
         if constexpr (Cfg::KERNEL == 3) {
@@ -55,7 +55,7 @@ struct Reader {
             } else {
                 make_images_stride2<Cfg, 0>(g, f, f + Cfg::F_BYTES, f + Cfg::F_BYTES + Cfg::IMG_BYTES);
             }
-            cb_push_back(CB_READY_READER, 1);
+            push_tiles(CB_READY_READER, 1);
         }
     }
 
@@ -83,7 +83,7 @@ struct Reader {
             }
         }
         noc_async_read_barrier();
-        cb_push_back(CB_RESIDUAL, TILES);
+        push_tiles(CB_RESIDUAL, TILES);
     }
 };
 

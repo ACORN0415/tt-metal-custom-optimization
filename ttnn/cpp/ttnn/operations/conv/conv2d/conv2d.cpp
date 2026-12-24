@@ -1245,27 +1245,19 @@ void launch_flat_steps(const ttnn::prim::Conv2dFlatParams& params, const ttnn::p
             if (n == 1) {
                 throw;
             }
-            if (std::string_view(e.what()).find("too large for kernel config buffer") == std::string_view::npos) {
-                const auto& first = params.steps.front();
-                TT_THROW(
-                    "conv2d sequence: launching {} collected convs failed (the first: {}x{}, {} to {} channels); their "
-                    "outputs were not computed: {}",
-                    n,
-                    first.input_height,
-                    first.input_width,
-                    first.in_channels,
-                    first.out_channels,
-                    e.what());
-            }
-            log_debug(tt::LogOp, "conv2d sequence: the kernels of {} convs do not fit in one program", n);
+            // Which limit it was differs between chips and builds; an error that is not about the size comes back from
+            // the convs one by one.
+            log_debug(tt::LogOp, "conv2d sequence: {} convs do not run as one program: {}", n, e.what());
         }
-        const std::lock_guard lock(mutex);
-        too_large.insert(key);
     }
     for (const auto& [begin, end] : {std::pair{size_t{0}, n / 2}, std::pair{n / 2, n}}) {
         auto half = params;
         half.steps = {params.steps.begin() + begin, params.steps.begin() + end};
         launch_flat_steps(half, inputs);
+    }
+    if (!known) {
+        const std::lock_guard lock(mutex);
+        too_large.insert(key);
     }
 }
 
@@ -1298,7 +1290,13 @@ void run_flat_step(
     const QueueId queue = ttnn::core::get_current_command_queue_id_for_thread();
     // A program runs on the mesh coordinates of its first tensor.
     auto coordinates = [](const ttnn::Tensor& tensor) { return tensor.device_storage().get_coords(); };
-    if (!steps.empty() && (steps.size() == ttnn::prim::CONV2D_FLAT_MAX_STEPS || sequence.queue != queue ||
+    // The weights of a step are read while the one before it runs, which must not be the one that writes them.  (By
+    // address: a view of its output is another tensor.)
+    auto written_by_last_step = [&](const ttnn::Tensor& tensor) {
+        return sequence.inputs.tensors[steps.back().output].buffer()->address() == tensor.buffer()->address();
+    };
+    if (!steps.empty() && (written_by_last_step(t.weights) || (t.bias.has_value() && written_by_last_step(*t.bias)) ||
+                           steps.size() == ttnn::prim::CONV2D_FLAT_MAX_STEPS || sequence.queue != queue ||
                            !std::ranges::equal(coordinates(sequence.inputs.tensors.front()), coordinates(t.input)) ||
                            sequence.inputs.tensors.front().device() != t.input.device() ||
                            ttsl::hash::hash_objects_with_default_seed(sequence.params.compute_kernel_config) !=
@@ -1330,7 +1328,7 @@ void run_flat_step(
     const size_t tensors_before = sequence.inputs.tensors.size();
     append();
     if (steps.size() > 1 &&
-        (ttnn::prim::conv2d_flat_code(sequence.params, sequence.inputs) > ttnn::prim::CONV2D_FLAT_MAX_CODE ||
+        (ttnn::prim::conv2d_flat_code(sequence.params, sequence.inputs) > ttnn::prim::conv2d_flat_max_code(t.input.device()->arch()) ||
          ttnn::prim::conv2d_flat_l1_bytes(sequence.params, sequence.inputs) >
              ttnn::operations::core::available_program_l1_capacity(t.input.device()))) {
         steps.pop_back();

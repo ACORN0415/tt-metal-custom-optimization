@@ -619,3 +619,31 @@ def test_sequence_is_not_observable(device, what):
         assert device.num_program_cache_entries() > entries  # one program of two convs, a new one
         z = conv(conv(x))
     assert torch.equal(ttnn.to_torch(y), expected) and torch.equal(ttnn.to_torch(z), expected)
+
+
+def test_sequence_dynamic_weights(device):
+    # The output of a conv, large enough to take a while, is the weight matrix of the 1x1 conv after it.
+    torch.manual_seed(0)
+    h, w = 32, 32
+    conv = Conv(device, h, w, 64, 32, kernel=1, bias=False)
+    keep = []
+    for _ in range(4):
+        x, y = torch.randn(1, 1, h * w, 64).bfloat16(), torch.randn(1, 1, 64, h * w).bfloat16()
+        tx, ty = _to_device(x, device), _to_device(y, device)
+        keep += [tx, ty]
+        with ttnn.conv2d_sequence():
+            weights = conv(tx)
+            z = ttnn.conv2d(
+                input_tensor=ty,
+                weight_tensor=weights,
+                device=device,
+                in_channels=h * w,
+                out_channels=32,
+                batch_size=1,
+                input_height=8,
+                input_width=8,
+                kernel_size=(1, 1),
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+        golden = y.float() @ conv.golden(x).float()
+        assert _pcc(ttnn.to_torch(z), golden) > 0.99
