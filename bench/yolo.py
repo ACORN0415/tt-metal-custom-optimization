@@ -17,6 +17,9 @@ def conv(name, x, H, W, C, K, k, s):
     w, b, _ = convs[key]
     def run(t, r=None, o=None):
         extra = dict(output_tensor=o[0], output_channel_offset=o[1]) if o is not None else {}
+        # (tensor, channel offset): a channel window of a wider tensor
+        if isinstance(t, tuple): t, extra["input_channel_offset"] = t
+        if isinstance(r, tuple): r, extra["residual_channel_offset"] = r
         out, [wd, bd] = ttnn.conv2d(input_tensor=t, weight_tensor=w, bias_tensor=b, return_weights_and_bias=True,
                                      residual_tensor=r, **kw, **extra)
         convs[key] = (wd, bd, None)
@@ -26,6 +29,9 @@ def conv(name, x, H, W, C, K, k, s):
 def C(name, x, H, W, c1, c2, k=3, s=1, r=None, o=None):
     f, Ho, Wo = conv(name, x, H, W, c1, c2, k, s)
     return f(x, r, o), Ho, Wo
+WIN = os.environ.get("CONV_WIN", "1") == "1"
+def window(t, off, ch):
+    return (t, off) if WIN else ttnn.slice(t, [0, 0, 0, off], [1, 1, t.shape[2], off + ch])
 def tile(t):
     return t if t.layout == ttnn.TILE_LAYOUT else ttnn.to_layout(t, ttnn.TILE_LAYOUT)
 def c2f(name, x, H, W, c1, c2, n, shortcut, o=None):
@@ -36,7 +42,7 @@ def c2f(name, x, H, W, c1, c2, n, shortcut, o=None):
         cat = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, H * W, (2 + n) * c]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev,
                                              ttnn.DRAM_MEMORY_CONFIG)
         C(name + ".cv1", x, H, W, c1, 2 * c, 1, o=(cat, 0))
-        prev = ttnn.slice(cat, [0, 0, 0, c], [1, 1, H * W, 2 * c])
+        prev = window(cat, c, c)
         for i in range(n):
             t, _, _ = C(f"{name}.m{i}.cv1", prev, H, W, c, c, 3)
             off = (2 + i) * c
@@ -44,7 +50,7 @@ def c2f(name, x, H, W, c1, c2, n, shortcut, o=None):
             if shortcut and not USE_RES:
                 raise RuntimeError("C2F_CAT needs RES=1")
             if i + 1 < n:
-                prev = ttnn.slice(cat, [0, 0, 0, off], [1, 1, H * W, off + c])
+                prev = window(cat, off, c)
         out, _, _ = C(name + ".cv2", cat, H, W, (2 + n) * c, c2, 1, o=o)
         return out if o is not None else tile(out)
     y, _, _ = C(name + ".cv1", x, H, W, c1, 2 * c, 1)
@@ -117,10 +123,10 @@ def forward_neck_cat(x):
     x, H, W = C("3", x, H, W, 32, 64, 3, 2)
     H3 = H; cat15 = buf(H3, H3, 128 + 64); cat18 = buf(H3 // 2, H3 // 2, 64 + 128)
     c2f("4", tile(x), H, W, 64, 64, 2, True, o=(cat15, 128))
-    x, H, W = C("5", ttnn.slice(cat15, [0, 0, 0, 128], [1, 1, H * W, 192]), H, W, 64, 128, 3, 2)
+    x, H, W = C("5", window(cat15, 128, 64), H, W, 64, 128, 3, 2)
     H4 = H; cat12 = buf(H4, H4, 256 + 128); cat21 = buf(H4 // 2, H4 // 2, 128 + 256)
     c2f("6", tile(x), H, W, 128, 128, 2, True, o=(cat12, 256))
-    x, H, W = C("7", ttnn.slice(cat12, [0, 0, 0, 256], [1, 1, H * W, 384]), H, W, 128, 256, 3, 2)
+    x, H, W = C("7", window(cat12, 256, 128), H, W, 128, 256, 3, 2)
     x = c2f("8", tile(x), H, W, 256, 256, 1, True)
     H5 = H
     sppf(x, H, W, 256, 256, o=(cat21, 128))
