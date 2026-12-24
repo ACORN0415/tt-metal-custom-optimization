@@ -19,7 +19,7 @@
 
 constexpr uint32_t NUM_STEPS = get_compile_time_arg_val(0);
 constexpr uint32_t NUM_CONFIGS = get_compile_time_arg_val(1);
-constexpr uint32_t NUM_CORES = get_compile_time_arg_val(2);         // of the program
+constexpr uint32_t NUM_CORES = get_compile_time_arg_val(2);          // of the program
 constexpr uint32_t WEIGHT_AREA_TILES = get_compile_time_arg_val(3);  // the most weights and bias of a step
 constexpr uint32_t ACCESSOR_CT_ARGS = get_compile_time_arg_val(4);   // words of the (one) tensor accessor
 constexpr uint32_t ACCESSOR_CT_BASE = 5;                             // every tensor is a DRAM-interleaved bf16 TILE one
@@ -37,7 +37,7 @@ enum FlatCb : uint32_t {
     CB_F,             // the flat images
     CB_READY_READER,  // tokens without data: images made
     CB_READY_WRITER,
-    CB_ACT,      // 3x3: activation matrix.  FLAT_UPSAMPLE: the output image, untilized; no counters, only its place
+    CB_ACT,  // 3x3: activation matrix.  FLAT_UPSAMPLE: the output image, untilized; no counters, only its place
     CB_WEIGHTS,
     CB_BIAS,
     CB_RESIDUAL,
@@ -54,7 +54,7 @@ struct Config {
 
     static constexpr uint32_t KERNEL = arg<0>;  // 1 or 3; FLAT_UPSAMPLE: no conv, but a nearest upsample
     static constexpr uint32_t STRIDE = arg<1>;  // FLAT_UPSAMPLE: rows written per row read
-    static constexpr uint32_t Ct = arg<2>;  // activation stick width in tiles
+    static constexpr uint32_t Ct = arg<2>;      // activation stick width in tiles
     static constexpr uint32_t H = arg<3>;
     static constexpr uint32_t W = arg<4>;
     static constexpr uint32_t F_BYTES = arg<5>;    // stride 2: bytes of F, in front of the images
@@ -114,7 +114,7 @@ enum FlatStepArg : uint32_t {
     ARG_NT,
     ARG_I0,  // stride 2: the images hold output rows [i0, i0 + in)
     ARG_IN,
-    ARG_K0,  // first output tile column of this core
+    ARG_K0,           // first output tile column of this core
     ARG_READER_ROWS,  // of the nv input tile rows, how many the reader reads; the writer reads the rest
     ARG_IN_ADDR,
     ARG_IN_C0,  // first input tile column read
@@ -196,9 +196,7 @@ inline void set_up_circular_buffers(uint32_t region, uint32_t step) {
         set(CB_BIAS, weights + Cfg::template CB_TILES<CB_WEIGHTS> * TILE, Cfg::template CB_TILES<CB_BIAS>);
     }
     if constexpr (Cfg::RES_WT != 0) {
-        set(CB_RESIDUAL,
-            others + Cfg::template cb_start<CB_RESIDUAL>() * TILE,
-            Cfg::template CB_TILES<CB_RESIDUAL>);
+        set(CB_RESIDUAL, others + Cfg::template cb_start<CB_RESIDUAL>() * TILE, Cfg::template CB_TILES<CB_RESIDUAL>);
     }
 #else
     set(CB_OUT, others + Cfg::template cb_start<CB_OUT>() * TILE, Cfg::template CB_TILES<CB_OUT>);

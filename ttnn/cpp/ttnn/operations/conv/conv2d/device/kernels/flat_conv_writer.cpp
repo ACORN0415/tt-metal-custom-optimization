@@ -3,8 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Conv2dFlatProgramFactory writer: weights and bias (read by a few cores of the group, a slice each, and multicast; a
-// step ahead), a share of the input tile rows, the images of flat_conv_common.hpp that belong to this kernel (stride 1: column -1; stride 2: the odd rows), and
-// the output tiles as the compute kernel produces them.
+// step ahead), a share of the input tile rows, the images of flat_conv_common.hpp that belong to this kernel (stride 1:
+// column -1; stride 2: the odd rows), and the output tiles as the compute kernel produces them.
 #include "ttnn/cpp/ttnn/operations/conv/conv2d/device/kernels/flat_conv_common.hpp"
 
 struct Writer {
@@ -64,21 +64,16 @@ struct Writer {
         }
         const uint32_t k0 = step_arg(step, ARG_K0), others = step_arg(step, ARG_OTHERS);
         const uint32_t weights = region.weights(step), bias = weights + shape.rows * KC * TILE_BYTES;
-        const auto w = TensorAccessor(accessor_args, step_arg(step, ARG_WEIGHTS_ADDR), TILE_BYTES);
         const uint32_t r0 = shape.rows * slice / SLICES, r1 = shape.rows * (slice + 1) / SLICES;
         const uint32_t start = weights + r0 * KC * TILE_BYTES;
-        uint32_t dst = start;
-        for (uint32_t r = r0; r < r1; ++r) {
-            for (uint32_t c = 0; c < KC; ++c, dst += TILE_BYTES) {
-                noc_async_read_one_packet(w.get_noc_addr(r * shape.kt + k0 + c), dst, TILE_BYTES);
-            }
+        const uint32_t bytes = (r1 - r0) * KC * TILE_BYTES;
+        begin_read_tiles();
+        if (r0 < r1) {
+            read_tiles(step_arg(step, ARG_WEIGHTS_ADDR), r0 * shape.kt + k0, shape.kt, r1 - r0, KC, start);
         }
         const bool with_bias = shape.bias && slice == 0;
         if (with_bias) {
-            const auto b = TensorAccessor(accessor_args, step_arg(step, ARG_BIAS_ADDR), TILE_BYTES);
-            for (uint32_t c = 0; c < KC; ++c) {
-                noc_async_read_one_packet(b.get_noc_addr(k0 + c), bias + c * TILE_BYTES, TILE_BYTES);
-            }
+            read_tiles(step_arg(step, ARG_BIAS_ADDR), k0, 0, 1, KC, bias);
         }
         noc_async_read_barrier();
         const uint32_t semaphore = weight_semaphore(step, slice);
@@ -86,7 +81,7 @@ struct Writer {
         if (others > 0) {
             const uint64_t group = get_noc_multicast_addr(
                 step_arg(step, ARG_X0), step_arg(step, ARG_Y0), step_arg(step, ARG_X1), step_arg(step, ARG_Y1), 0);
-            noc_async_write_multicast(start, group | start, dst - start, others);
+            noc_async_write_multicast(start, group | start, bytes, others);
             if (with_bias) {
                 noc_async_write_multicast(bias, group | bias, KC * TILE_BYTES, others);
             }
@@ -113,8 +108,7 @@ private:
     template <typename Cfg>
     FORCE_INLINE void push_weights(uint32_t step) {
         for (uint32_t s = 0; s < Cfg::SLICES; ++s) {
-            noc_semaphore_wait_min(
-                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(weight_semaphore(step, s)), step + 1);
+            noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(weight_semaphore(step, s)), step + 1);
         }
         push_tiles(CB_WEIGHTS, Cfg::WEIGHT_ROWS * Cfg::KC);
         if constexpr (Cfg::HAS_BIAS) {
@@ -126,7 +120,8 @@ private:
     template <typename Cfg>
     FORCE_INLINE void write_output(uint32_t step, const FlatGeometry& g) {
         constexpr uint32_t KC = Cfg::KC, SUBBLOCK_H = Cfg::SUBBLOCK_H, SUBBLOCK_W = Cfg::SUBBLOCK_W;
-        const auto out = TensorAccessor(accessor_args, step_arg(step, ARG_OUT_ADDR), TILE_BYTES);
+        const uint32_t out = step_arg(step, ARG_OUT_ADDR);
+        begin_write_tiles();
         const uint32_t first_page = g.t0 * Cfg::DST_WT + step_arg(step, ARG_OUT_C0) + step_arg(step, ARG_K0);
         const uint32_t cb_start = region.at<Cfg, CB_OUT>();
         const uint32_t cb_end = cb_start + Cfg::template CB_TILES<CB_OUT> * TILE_BYTES;
@@ -137,12 +132,8 @@ private:
                 const uint32_t h = chunk_end - r < SUBBLOCK_H ? chunk_end - r : SUBBLOCK_H;
                 for (uint32_t c = 0; c < KC; c += SUBBLOCK_W) {
                     cb_wait_front(CB_OUT, h * SUBBLOCK_W);
-                    for (uint32_t i = 0; i < h; ++i) {
-                        uint32_t page = first_page + (r + i) * Cfg::DST_WT + c;
-                        for (uint32_t j = 0; j < SUBBLOCK_W; ++j, src += TILE_BYTES) {
-                            noc_async_write_one_packet(src, out.get_noc_addr(page++), TILE_BYTES);
-                        }
-                    }
+                    write_tiles(out, first_page + r * Cfg::DST_WT + c, Cfg::DST_WT, h, SUBBLOCK_W, src);
+                    src += h * SUBBLOCK_W * TILE_BYTES;
                     noc_async_writes_flushed();
                     pop_tiles(CB_OUT, h * SUBBLOCK_W);
                     if (src == cb_end) {
@@ -158,12 +149,12 @@ private:
         const uint32_t finished = get_semaphore(SEM_FINISHED), released = get_semaphore(SEM_STEP);
         if (get_arg_val<uint32_t>(ARG_IS_FIRST_CORE) == 0) {
             noc_semaphore_inc(
-                get_noc_addr(get_arg_val<uint32_t>(ARG_FIRST_CORE_X), get_arg_val<uint32_t>(ARG_FIRST_CORE_Y), finished),
+                get_noc_addr(
+                    get_arg_val<uint32_t>(ARG_FIRST_CORE_X), get_arg_val<uint32_t>(ARG_FIRST_CORE_Y), finished),
                 1);
             return;
         }
-        noc_semaphore_wait_min(
-            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(finished), (NUM_CORES - 1) * (step + 1));
+        noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(finished), (NUM_CORES - 1) * (step + 1));
         *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(released) = step + 1;
         if constexpr (NUM_CORES > 1) {
             const uint64_t all = get_noc_multicast_addr(

@@ -59,9 +59,7 @@ FORCE_INLINE void pop_tiles(uint32_t cb, uint32_t tiles) { get_cb_tiles_acked_pt
 struct FlatRegion {
     const uint32_t start = get_local_cb_interface(0).fifo_limit - get_local_cb_interface(0).fifo_size;
 
-    uint32_t weights(uint32_t step) const {
-        return start + step % NUM_WEIGHT_AREAS * WEIGHT_AREA_TILES * TILE_BYTES;
-    }
+    uint32_t weights(uint32_t step) const { return start + step % NUM_WEIGHT_AREAS * WEIGHT_AREA_TILES * TILE_BYTES; }
     template <typename Cfg, uint32_t CB>
     uint32_t at() const {
         return start + (NUM_WEIGHT_AREAS * WEIGHT_AREA_TILES + Cfg::template cb_start<CB>()) * TILE_BYTES;
@@ -70,6 +68,73 @@ struct FlatRegion {
 
 // Every tensor is a DRAM-interleaved one of bf16 tiles.
 constexpr auto accessor_args = TensorAccessorArgs<ACCESSOR_CT_BASE>();
+
+// Moves a block of tile pages between such a tensor and consecutive L1 tiles, one NoC packet each: `rows` rows (at
+// least one) of `n` pages, `pitch` pages apart, from `page` on.  Compared with
+// noc_async_read_one_packet(accessor.get_noc_addr(page), ...) the bank of a page follows from that of the one before,
+// and only the NoC registers that change from page to page are written.
+template <bool WRITE>
+FORCE_INLINE void move_tiles(uint32_t address, uint32_t page, uint32_t pitch, uint32_t rows, uint32_t n, uint32_t l1) {
+    static_assert(noc_mode == DM_DEDICATED_NOC);  // of the counters below
+    constexpr uint32_t CMD_BUF = WRITE ? write_cmd_buf : read_cmd_buf;
+    const auto& bank_xy = dram_bank_to_noc_xy[noc_index];
+    uint32_t tile_bytes = TILE_BYTES;
+    asm("" : "+r"(tile_bytes));  // does not fit in an immediate: the compiler would add it in two instructions
+    if (n == pitch) {
+        n *= rows;
+        rows = 1;
+    }
+    if constexpr (WRITE) {
+        noc_nonposted_writes_num_issued[noc_index] += rows * n;
+        noc_nonposted_writes_acked[noc_index] += rows * n;
+    } else {
+        noc_reads_num_issued[noc_index] += rows * n;
+    }
+    for (; rows > 0; --rows, page += pitch) {
+        const uint32_t bank_row = interleaved_addr_gen::get_bank_offset_index<true>(page);
+        const uint32_t bank = interleaved_addr_gen::get_bank_index<true>(page, bank_row);
+        uint32_t bank_address = address + bank_row * TILE_BYTES;
+        const auto* xy = &bank_xy[bank];
+        const auto* offset = &bank_to_dram_offset[bank];
+        const uint32_t end = l1 + n * TILE_BYTES;
+        do {
+            const uint32_t dram = bank_address + *offset;
+            const uint32_t coordinate = *xy;
+            while (!noc_cmd_buf_ready(noc_index, CMD_BUF)) {
+            }
+            if constexpr (WRITE) {
+                DEBUG_SANITIZE_NOC_WRITE_TRANSACTION(noc_index, get_noc_addr_helper(coordinate, dram), l1, TILE_BYTES);
+                NOC_CMD_BUF_WRITE_REG(noc_index, CMD_BUF, NOC_RET_ADDR_COORDINATE, coordinate);
+                NOC_CMD_BUF_WRITE_REG(noc_index, CMD_BUF, NOC_RET_ADDR_LO, dram);
+                NOC_CMD_BUF_WRITE_REG(noc_index, CMD_BUF, NOC_TARG_ADDR_LO, l1);
+            } else {
+                DEBUG_SANITIZE_NOC_READ_TRANSACTION(noc_index, get_noc_addr_helper(coordinate, dram), l1, TILE_BYTES);
+                NOC_CMD_BUF_WRITE_REG(noc_index, CMD_BUF, NOC_TARG_ADDR_COORDINATE, coordinate);
+                NOC_CMD_BUF_WRITE_REG(noc_index, CMD_BUF, NOC_TARG_ADDR_LO, dram);
+                NOC_CMD_BUF_WRITE_REG(noc_index, CMD_BUF, NOC_RET_ADDR_LO, l1);
+            }
+            NOC_CMD_BUF_WRITE_REG(noc_index, CMD_BUF, NOC_CMD_CTRL, NOC_CTRL_SEND_REQ);
+            ++offset;
+            if (++xy == &bank_xy[NUM_DRAM_BANKS]) {
+                xy = &bank_xy[0];
+                offset = &bank_to_dram_offset[0];
+                bank_address += tile_bytes;
+            }
+            l1 += tile_bytes;
+        } while (l1 != end);
+    }
+}
+// Before the first of several read_tiles / write_tiles, and again after any other read / write: the registers that they
+// leave alone.
+FORCE_INLINE void begin_read_tiles() { noc_async_read_one_packet_set_state(0, TILE_BYTES); }
+FORCE_INLINE void begin_write_tiles() { noc_async_write_one_packet_set_state(0, TILE_BYTES); }
+FORCE_INLINE void read_tiles(uint32_t address, uint32_t page, uint32_t pitch, uint32_t rows, uint32_t n, uint32_t dst) {
+    move_tiles<false>(address, page, pitch, rows, n, dst);
+}
+FORCE_INLINE void write_tiles(
+    uint32_t address, uint32_t page, uint32_t pitch, uint32_t rows, uint32_t n, uint32_t src) {
+    move_tiles<true>(address, page, pitch, rows, n, src);
+}
 
 inline void zero(uint32_t dst, uint32_t bytes) {
     const uint64_t zeros = self(MEM_ZEROS_BASE);
@@ -86,8 +151,7 @@ template <typename Accessor>
 FORCE_INLINE void read_half_tile(
     const Accessor& src, uint32_t page, uint32_t src_half, uint32_t dst, uint32_t dst_half) {
     noc_async_read(src.get_noc_addr(page, src_half * FACE_BYTES), dst + dst_half * FACE_BYTES, FACE_BYTES);
-    noc_async_read(
-        src.get_noc_addr(page, (2 + src_half) * FACE_BYTES), dst + (2 + dst_half) * FACE_BYTES, FACE_BYTES);
+    noc_async_read(src.get_noc_addr(page, (2 + src_half) * FACE_BYTES), dst + (2 + dst_half) * FACE_BYTES, FACE_BYTES);
 }
 FORCE_INLINE void zero_half_tile(uint32_t dst, uint32_t half) {
     zero(dst + half * FACE_BYTES, FACE_BYTES);
@@ -98,19 +162,31 @@ FORCE_INLINE void zero_half_tile(uint32_t dst, uint32_t half) {
 template <typename Cfg>
 inline void read_input_rows(uint32_t step, uint32_t r, uint32_t n, uint32_t dst) {
     constexpr uint32_t Ct = Cfg::Ct;
-    const auto src = TensorAccessor(accessor_args, step_arg(step, ARG_IN_ADDR), TILE_BYTES);
-    uint32_t row_page = (step_arg(step, ARG_V0) + r) * Cfg::SRC_WT + step_arg(step, ARG_IN_C0);
-    for (uint32_t i = 0; i < n; ++i, row_page += Cfg::SRC_WT) {
-        uint32_t page = row_page;
-        for (uint32_t c = 0; c < Ct; ++c, ++page, dst += TILE_BYTES) {
-            if (Cfg::SKIP_FIRST_HALF && c == 0) {
+    constexpr uint32_t FIRST = Cfg::SKIP_FIRST_HALF ? 1 : 0, LAST = Cfg::SKIP_LAST_HALF && Ct > FIRST ? Ct - 1 : Ct;
+    const uint32_t address = step_arg(step, ARG_IN_ADDR);
+    const uint32_t first_page = (step_arg(step, ARG_V0) + r) * Cfg::SRC_WT + step_arg(step, ARG_IN_C0);
+    if constexpr (LAST - FIRST == Ct) {
+        begin_read_tiles();
+        read_tiles(address, first_page, Cfg::SRC_WT, n, Ct, dst);
+    } else if constexpr (FIRST < LAST) {
+        begin_read_tiles();
+        for (uint32_t i = 0; i < n; ++i) {
+            read_tiles(
+                address, first_page + i * Cfg::SRC_WT + FIRST, 0, 1, LAST - FIRST, dst + (i * Ct + FIRST) * TILE_BYTES);
+        }
+    }
+    if constexpr (LAST - FIRST < Ct) {
+        const auto src = TensorAccessor(accessor_args, address, TILE_BYTES);
+        uint32_t page = first_page;
+        for (uint32_t i = 0; i < n; ++i, page += Cfg::SRC_WT, dst += Ct * TILE_BYTES) {
+            if constexpr (FIRST > 0) {
                 zero_half_tile(dst, 0);
                 read_half_tile(src, page, 1, dst, 1);
-            } else if (Cfg::SKIP_LAST_HALF && c == Ct - 1) {
-                read_half_tile(src, page, 0, dst, 0);
-                zero_half_tile(dst, 1);
-            } else {
-                noc_async_read_one_packet(src.get_noc_addr(page), dst, TILE_BYTES);
+            }
+            if constexpr (LAST < Ct) {
+                const uint32_t tile = dst + LAST * TILE_BYTES;
+                read_half_tile(src, page + LAST, 0, tile, 0);
+                zero_half_tile(tile, 1);
             }
         }
     }

@@ -71,9 +71,17 @@ struct Reader {
     template <typename Cfg>
     FORCE_INLINE void read_residual(uint32_t step, const FlatGeometry& g) {
         constexpr uint32_t KC = Cfg::KC, TILES = Cfg::template CB_TILES<CB_RESIDUAL>;
-        const auto res = TensorAccessor(accessor_args, step_arg(step, ARG_RES_ADDR), TILE_BYTES);
+        const uint32_t address = step_arg(step, ARG_RES_ADDR);
         const uint32_t half0 = step_arg(step, ARG_RES_HALF0), k0 = step_arg(step, ARG_K0);
         uint32_t dst = region.at<Cfg, CB_RESIDUAL>();
+        if (half0 % 2 == 0 && 2 * (k0 + KC) <= Cfg::OUT_HALVES) {  // whole tiles
+            begin_read_tiles();
+            read_tiles(address, g.t0 * Cfg::RES_WT + half0 / 2 + k0, Cfg::RES_WT, g.nt, KC, dst);
+            noc_async_read_barrier();
+            push_tiles(CB_RESIDUAL, TILES);
+            return;
+        }
+        const auto res = TensorAccessor(accessor_args, address, TILE_BYTES);
         for (uint32_t r = 0; r < g.nt; ++r) {
             const uint32_t row_page = (g.t0 + r) * Cfg::RES_WT;
             for (uint32_t c = 0; c < KC; ++c, dst += TILE_BYTES) {

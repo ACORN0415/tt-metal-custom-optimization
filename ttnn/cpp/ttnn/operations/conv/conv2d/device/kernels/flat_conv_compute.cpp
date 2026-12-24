@@ -135,8 +135,9 @@ private:
     FORCE_INLINE uint32_t untilize_input(const FlatGeometry& g) {
         constexpr uint32_t PIXEL = 4 * Cfg::Ct;  // one pixel's stick
         if constexpr (Cfg::STRIDE == 1) {
-            PACK((get_local_cb_interface(CB_F).fifo_wr_ptr +=
-                  static_cast<uint32_t>(static_cast<int32_t>(g.v0 * 32) - g.f0) * PIXEL));
+            PACK(
+                (get_local_cb_interface(CB_F).fifo_wr_ptr +=
+                 static_cast<uint32_t>(static_cast<int32_t>(g.v0 * 32) - g.f0) * PIXEL));
         }
         untilize_to_images<Cfg::Ct>(g.nv);
         uint32_t base = 0;
@@ -144,9 +145,9 @@ private:
         if constexpr (Cfg::STRIDE == 1) {
             UNPACK((base = cb_start(CB_F) + static_cast<uint32_t>(first - g.f0) * PIXEL));
         } else {
-            UNPACK((
-                base = cb_start(CB_F) + Cfg::F_BYTES / 16 +
-                       static_cast<uint32_t>(first - g.i0 * static_cast<int32_t>(Cfg::W / 2)) * 2 * PIXEL));
+            UNPACK(
+                (base = cb_start(CB_F) + Cfg::F_BYTES / 16 +
+                        static_cast<uint32_t>(first - g.i0 * static_cast<int32_t>(Cfg::W / 2)) * 2 * PIXEL));
         }
         return base;
     }
@@ -223,12 +224,10 @@ private:
         uint32_t weight = c;
         for (uint32_t y = 0; y < Cfg::KERNEL; ++y) {
             for (uint32_t k = UNUSED; k < WINDOW_ROW_W; ++k, weight += KC) {
-                matmul_block(
-                    ACT, CB_WEIGHTS, r * ACT_W + y * WINDOW_ROW_W + k, weight, 0, false, SUBBLOCK_W, h, ACT_W);
+                matmul_block(ACT, CB_WEIGHTS, r * ACT_W + y * WINDOW_ROW_W + k, weight, 0, false, SUBBLOCK_W, h, ACT_W);
             }
         }
-        finish_subblock(
-            Subblock{h, SUBBLOCK_W, KC, c, residual, Cfg::HAS_BIAS, Cfg::HAS_ACTIVATION, Cfg::RES_WT != 0});
+        finish_subblock(Subblock{h, SUBBLOCK_W, KC, c, residual, Cfg::HAS_BIAS, Cfg::HAS_ACTIVATION, Cfg::RES_WT != 0});
     }
 
     // Bias, activation and residual of the subblock in DST, then pack it.
