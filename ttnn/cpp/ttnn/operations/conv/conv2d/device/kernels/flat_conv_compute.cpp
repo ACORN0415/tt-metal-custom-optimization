@@ -32,6 +32,12 @@ struct Compute {
             return;
         }
         set_up_circular_buffers<Cfg>(region, step);
+        if constexpr (KERNEL == FLAT_UPSAMPLE) {
+            untilize_to_images<Cfg::Ct>(g.nv);
+            pop_images(g.nv * Cfg::Ct);
+            tilize_output(g.nt, Cfg::Ct);
+            return;
+        }
         uint32_t base = 0;
         if constexpr (KERNEL == 3) {
             base = untilize_input<Cfg>(g);
@@ -44,8 +50,7 @@ struct Compute {
                 if (chunk + rows == g.nt) {
                     // The data-movement kernels wait on this CB too, in the next step: it must be empty before this
                     // step's last output can be packed, i.e. before the multiplications below.
-                    UNPACK((get_local_cb_interface(CB_F).fifo_rd_ptr = cb_start(CB_F)));
-                    cb_pop_front(CB_F, g.nv * Cfg::Ct);
+                    pop_images(g.nv * Cfg::Ct);
                 }
             }
             if (chunk == 0) {
@@ -94,6 +99,36 @@ private:
         return get_local_cb_interface(cb).fifo_limit - get_local_cb_interface(cb).fifo_size;
     }
 
+    // Untilize the input tile rows into CB_F and wait until the data-movement kernels have made their images of it.
+    template <uint32_t Ct>
+    static FORCE_INLINE void untilize_to_images(uint32_t rows) {
+        reconfig_data_format(CB_SRC, CB_SRC);
+        pack_reconfig_data_format(CB_F);
+        compute_kernel_lib::untilize<Ct, CB_SRC, CB_F>(rows);
+        cb_wait_front(CB_READY_READER, 1);
+        cb_wait_front(CB_READY_WRITER, 1);
+        cb_pop_front(CB_READY_READER, 1);
+        cb_pop_front(CB_READY_WRITER, 1);
+    }
+    static FORCE_INLINE void pop_images(uint32_t tiles) {
+        UNPACK((get_local_cb_interface(CB_F).fifo_rd_ptr = cb_start(CB_F)));
+        cb_pop_front(CB_F, tiles);
+    }
+
+    // Upsample: the output image, `rows` tile rows of `width` tiles at the start of CB_ACT, straight into CB_OUT.
+    static __attribute__((noinline)) void tilize_output(uint32_t rows, uint32_t width) {
+        reconfig_data_format(CB_ACT, CB_ACT);
+        pack_reconfig_data_format(CB_OUT);
+        fast_tilize_init(CB_ACT, width, CB_OUT);
+        for (uint32_t t = 0; t < rows; ++t) {
+            cb_reserve_back(CB_OUT, width);
+            fast_tilize_block(CB_ACT, width, CB_OUT);
+            cb_push_back(CB_OUT, width);
+            UNPACK((get_local_cb_interface(CB_ACT).fifo_rd_ptr += width * (TILE_BYTES / 16)));
+        }
+        fast_tilize_uninit(CB_ACT, CB_OUT, width);
+    }
+
     // Returns (on the unpacker) the address, in 16-byte units, of the first output pixel's stick at window position
     // (0, 0).
     template <typename Cfg>
@@ -103,14 +138,7 @@ private:
             PACK((get_local_cb_interface(CB_F).fifo_wr_ptr +=
                   static_cast<uint32_t>(static_cast<int32_t>(g.v0 * 32) - g.f0) * PIXEL));
         }
-        reconfig_data_format(CB_SRC, CB_SRC);
-        pack_reconfig_data_format(CB_F);
-        compute_kernel_lib::untilize<Cfg::Ct, CB_SRC, CB_F>(g.nv);
-
-        cb_wait_front(CB_READY_READER, 1);
-        cb_wait_front(CB_READY_WRITER, 1);
-        cb_pop_front(CB_READY_READER, 1);
-        cb_pop_front(CB_READY_WRITER, 1);
+        untilize_to_images<Cfg::Ct>(g.nv);
         uint32_t base = 0;
         const int32_t first = static_cast<int32_t>(g.t0 * 32);
         if constexpr (Cfg::STRIDE == 1) {

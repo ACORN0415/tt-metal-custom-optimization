@@ -2,6 +2,11 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include <cstdlib>
+#include <string_view>
+
+#include "ttnn/operations/conv/conv2d/conv2d.hpp"
+#include "ttnn/tensor/tensor_ops.hpp"
 #include "ttnn/operations/pool/upsample/device/upsample_tiled_device_operation.hpp"
 #include "upsample.hpp"
 #include <algorithm>
@@ -180,6 +185,40 @@ ttnn::Tensor upsample_tiled(
     uint32_t output_channel_offset) {
     if (channels == 0) {
         channels = input_tensor.logical_shape()[-1] - input_channel_offset;
+    }
+    // As a step of the flat conv op: next to convs in a conv2d sequence it needs no program of its own.
+    // TT_UPSAMPLE_FLAT=0 disables.
+    const char* env = std::getenv("TT_UPSAMPLE_FLAT");
+    const uint32_t rows = batch_size * input_height * input_width;
+    const auto& s = input_tensor.logical_shape();
+    if ((env == nullptr || std::string_view(env) != "0") && rows > 0 && scale_factor[0] > 0 && scale_factor[1] > 0 &&
+        is_device_tensor(input_tensor) && s.rank() == 4 && s[2] == rows && input_channel_offset + channels <= s[3]) {
+        const uint32_t out_rows = rows * scale_factor[0] * scale_factor[1];
+        const auto out_mem_config = memory_config.value_or(input_tensor.memory_config());
+        if (output_tensor.has_value() ? output_tensor->logical_shape()[-2] == out_rows &&
+                                            output_channel_offset + channels <= output_tensor->logical_shape()[-1]
+                                      : out_mem_config.is_dram() && !out_mem_config.is_sharded() &&
+                                            output_channel_offset == 0) {
+            const ttnn::Tensor output =
+                output_tensor.has_value()
+                    ? *output_tensor
+                    : ttnn::create_device_tensor(
+                          tt::tt_metal::TensorSpec(
+                              ttnn::Shape({1, 1, out_rows, channels}),
+                              tt::tt_metal::TensorLayout(
+                                  DataType::BFLOAT16, tt::tt_metal::PageConfig(Layout::TILE), out_mem_config)),
+                          input_tensor.device());
+            if (ttnn::operations::conv::conv2d::try_upsample_flat(
+                    input_tensor,
+                    {batch_size, input_height, input_width},
+                    scale_factor,
+                    channels,
+                    input_channel_offset,
+                    output,
+                    output_channel_offset)) {
+                return output;
+            }
+        }
     }
     return ttnn::prim::upsample_tiled(
         input_tensor,

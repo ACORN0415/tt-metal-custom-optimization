@@ -25,11 +25,16 @@ namespace ttnn::prim {
 // also by channels.  Input, residual and output may be channel windows of wider tensors.  ttnn::conv2d uses this op
 // where it applies (try_conv2d_flat), one step per program, or several in a conv2d sequence
 // (ttnn::begin_conv2d_sequence).
+//
+// Or a nearest upsample (kernel == CONV2D_FLAT_UPSAMPLE) of a tile-aligned channel window, so that one between two
+// convs does not split the program (ttnn::upsample_tiled).
+constexpr uint32_t CONV2D_FLAT_UPSAMPLE = 2;
 struct Conv2dFlatStep {
     uint32_t input_height = 0;
     uint32_t input_width = 0;
-    uint32_t kernel = 3;  // 1 or 3
-    uint32_t stride = 1;
+    uint32_t kernel = 3;  // 1 or 3, or CONV2D_FLAT_UPSAMPLE
+    uint32_t stride = 1;  // upsample: vertical scale
+    uint32_t scale_w = 1;  // upsample: horizontal scale
     uint32_t in_channels = 0;
     uint32_t out_channels = 0;
     uint32_t input_channel_offset = 0;     // multiple of 16
@@ -101,6 +106,7 @@ Conv2dFlatLayout conv2d_flat_layout(
     uint32_t input_width,
     uint32_t kernel,
     uint32_t stride,
+    uint32_t scale_w,
     uint32_t in_channels,
     uint32_t out_channels,
     uint32_t input_channel_offset,

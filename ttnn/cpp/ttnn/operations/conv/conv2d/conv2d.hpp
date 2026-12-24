@@ -114,4 +114,15 @@ std::unique_ptr<op_slicing::OpSliceAttr> get_conv2d_slice_attr(
     const DeviceComputeKernelConfig& compute_config,
     MeshDevice* device);
 
+// ttnn::upsample_tiled as a step of ttnn::prim::conv2d_flat (part of the conv2d sequence, if one is active): false,
+// and nothing done, if that op does not cover it.
+bool try_upsample_flat(
+    const ttnn::Tensor& input,
+    std::array<uint32_t, 3> nhw,
+    std::array<uint32_t, 2> scale,
+    uint32_t channels,
+    uint32_t input_channel_offset,
+    const ttnn::Tensor& output,
+    uint32_t output_channel_offset);
+
 }  // namespace ttnn::operations::conv::conv2d

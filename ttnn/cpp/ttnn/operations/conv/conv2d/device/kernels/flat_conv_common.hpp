@@ -209,3 +209,41 @@ inline void make_images_stride2(const FlatGeometry& g, uint32_t f, uint32_t imag
     zero_every(image_prev + lead + ROW_BYTES - 2 * SB, image_prev + lead + body, ROW_BYTES, 2 * SB);
     noc_async_read_barrier();
 }
+
+// Upsample: waits for F, then writes the pixels [begin, end) of this core's part of the output image (begin 0 is its
+// first tile row's).  Every input row repeats STRIDE times, every pixel of it SCALE_W times.
+template <typename Cfg>
+inline void upsample_pixels(const FlatGeometry& g, uint32_t begin, uint32_t end, uint32_t f, uint32_t image) {
+    constexpr uint32_t W = Cfg::W, SB = Cfg::SB, SH = Cfg::STRIDE, SW = Cfg::SCALE_W, OW = W * SW;
+    static_assert(SB <= NOC_MAX_BURST_SIZE);
+    const uint32_t first = g.t0 * 32, total = Cfg::H * SH * OW - first;  // output pixels from this core's first on
+    const uint32_t valid = end < total ? end : total;
+    if (valid < end) {
+        const uint32_t from = begin > valid ? begin : valid;
+        zero(image + from * SB, (end - from) * SB);  // tile padding
+    }
+    cb_wait_front(CB_F, g.nv * Cfg::Ct);
+    if (begin < valid) {
+        const uint32_t out_row = (first + begin) / OW, out_x = (first + begin) % OW;
+        uint32_t row_repeat = out_row % SH, x = out_x / SW, pixel_repeat = out_x % SW;
+        uint32_t row_addr = f + ((out_row / SH) * W - g.v0 * 32) * SB, src = row_addr + x * SB;
+        noc_async_read_one_packet_set_state(self(src), SB);
+        for (uint32_t dst = image + begin * SB, last = image + valid * SB; dst < last; dst += SB) {
+            noc_async_read_one_packet_with_state(src, dst);
+            if (++pixel_repeat < SW) {
+                continue;
+            }
+            pixel_repeat = 0;
+            src += SB;
+            if (++x == W) {
+                x = 0;
+                if (++row_repeat == SH) {
+                    row_repeat = 0;
+                    row_addr += W * SB;
+                }
+                src = row_addr;
+            }
+        }
+    }
+    noc_async_read_barrier();
+}

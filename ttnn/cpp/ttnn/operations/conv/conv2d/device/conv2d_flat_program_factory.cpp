@@ -37,6 +37,7 @@ Conv2dFlatLayout conv2d_flat_layout(
     uint32_t input_width,
     uint32_t kernel,
     uint32_t stride,
+    uint32_t scale_w,
     uint32_t in_channels,
     uint32_t out_channels,
     uint32_t input_channel_offset,
@@ -44,7 +45,9 @@ Conv2dFlatLayout conv2d_flat_layout(
     uint32_t groups,
     uint32_t chunk_rows) {
     constexpr int32_t T = tt::constants::TILE_HEIGHT;
-    const int32_t H = input_height, W = input_width, OH = H / stride, OW = W / stride;
+    const bool upsample = kernel == CONV2D_FLAT_UPSAMPLE;
+    const int32_t H = input_height, W = input_width;
+    const int32_t OH = upsample ? H * stride : H / stride, OW = upsample ? W * scale_w : W / stride;
     const uint32_t in_tile_rows = tt::div_up(H * W, T), out_tile_rows = tt::div_up(OH * OW, T);
     const uint32_t kt = tt::div_up(out_channels, tt::constants::TILE_WIDTH);
 
@@ -81,6 +84,14 @@ Conv2dFlatLayout conv2d_flat_layout(
                 if (kernel == 1) {
                     c.v0 = c.t0;
                     c.nv = c.nt;
+                } else if (upsample) {
+                    // Whole input image rows.
+                    const int32_t first = p0 / OW / static_cast<int32_t>(stride);
+                    const int32_t last = (std::min(p1, OH * OW) - 1) / OW / static_cast<int32_t>(stride);
+                    c.v0 = first * W / T;
+                    c.nv = tt::div_up((last + 1) * W, T) - c.v0;
+                    c.f0 = c.v0 * T;
+                    f_rows = std::max(f_rows, c.nv * T);
                 } else if (stride == 1) {
                     c.f0 = floor_div(p0 - W - 1, T) * T;
                     const int32_t f1 = ceil_div(p1 + W + 1, T) * T;
@@ -97,7 +108,7 @@ Conv2dFlatLayout conv2d_flat_layout(
                     f_rows = std::max(f_rows, c.nv * T);
                     image_rows = std::max(image_rows, c.in);
                 }
-                if (kernel == 3) {
+                if (kernel != 1) {
                     l.cb_src_tiles = std::max(l.cb_src_tiles, std::min(c.nv, 8u) * l.ct);
                 }
             }
@@ -108,6 +119,8 @@ Conv2dFlatLayout conv2d_flat_layout(
     const uint32_t act_width = (kernel == 1 ? 1 : (stride == 1 ? 9 : 12)) * l.ct;
     if (kernel == 1) {
         // no images
+    } else if (upsample) {
+        l.cb_f_tiles = f_rows * stick / FLAT_TILE_BYTES;
     } else if (stride == 1) {
         l.image_bytes = f_rows * stick;
         l.cb_f_tiles = 3 * l.image_bytes / FLAT_TILE_BYTES;
@@ -116,11 +129,17 @@ Conv2dFlatLayout conv2d_flat_layout(
         l.image_bytes = image_rows * W * stick;
         l.cb_f_tiles = tt::div_up(l.f_bytes + 4 * l.image_bytes, FLAT_TILE_BYTES);
     }
-    (kernel == 1 ? l.cb_src_tiles : l.cb_act_tiles) = l.chunk_rows * act_width;
-    l.cb_weights_tiles = kernel * kernel * l.ct * l.cols;
+    if (upsample) {
+        l.subblock_h = 1;
+        l.subblock_w = l.cols;
+        l.cb_act_tiles = l.rows * l.ct;
+    } else {
+        (kernel == 1 ? l.cb_src_tiles : l.cb_act_tiles) = l.chunk_rows * act_width;
+        l.cb_weights_tiles = kernel * kernel * l.ct * l.cols;
+    }
     l.cb_out_tiles = l.chunk_rows * l.cols;
-    l.cb_ready_tiles = kernel == 3 ? 1 : 0;
-    l.cb_bias_tiles = l.cols;
+    l.cb_ready_tiles = kernel == 1 ? 0 : 1;
+    l.cb_bias_tiles = upsample ? 0 : l.cols;
     l.cb_residual_tiles = has_residual ? l.rows * l.cols : 0;
     l.l1_bytes = static_cast<uint64_t>(FLAT_TILE_BYTES) *
                  (l.cb_src_tiles + l.cb_f_tiles + 2 * l.cb_ready_tiles + l.cb_act_tiles + l.cb_weights_tiles +
@@ -165,6 +184,7 @@ Conv2dFlatLayout layout_of(const Conv2dFlatStep& step, CoreCoord grid) {
         step.input_width,
         step.kernel,
         step.stride,
+        step.scale_w,
         step.in_channels,
         step.out_channels,
         step.input_channel_offset,
@@ -180,7 +200,7 @@ uint32_t reader_rows(const Conv2dFlatStep& step, const Conv2dFlatLayout& l, cons
     if (c.nv * l.ct > l.cb_src_tiles) {
         return c.nv;
     }
-    if (step.kernel == 3) {
+    if (step.kernel != 1) {
         return tt::div_up(c.nv, 2);
     }
     const uint32_t pages_read = c.nv * l.ct, pages_written = c.nt * l.cols;
@@ -188,6 +208,9 @@ uint32_t reader_rows(const Conv2dFlatStep& step, const Conv2dFlatLayout& l, cons
 }
 
 uint32_t weight_slices(const Conv2dFlatStep& step, const Conv2dFlatLayout& l) {
+    if (step.kernel == CONV2D_FLAT_UPSAMPLE) {
+        return 0;
+    }
     return std::min({l.group_cores, step.kernel * step.kernel * l.ct, FLAT_MAX_WEIGHT_SLICES});
 }
 
@@ -218,6 +241,7 @@ std::vector<uint32_t> config_of(
         l.chunk_rows,
         weight_slices(step, l),
         (step.bias.has_value() ? 1u : 0u) | (step.activation.has_value() ? 2u : 0u),
+        step.scale_w,
         l.cb_src_tiles,
         l.cb_f_tiles,
         l.cb_ready_tiles,

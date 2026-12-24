@@ -51,6 +51,25 @@ void validate_flat_conv_step(const Conv2dFlatStep& args, const std::vector<Tenso
     };
     const Tensor &input = tensor(args.input), &weights = tensor(args.weights), &output = tensor(args.output);
     const uint32_t H = args.input_height, W = args.input_width, s = args.stride;
+    auto same_buffer = [](const Tensor& a, const Tensor& b) { return a.buffer()->address() == b.buffer()->address(); };
+    if (args.kernel == CONV2D_FLAT_UPSAMPLE) {
+        constexpr uint32_t T = tt::constants::TILE_WIDTH;
+        TT_FATAL(
+            H > 0 && W > 0 && s > 0 && args.scale_w > 0 && args.groups == 1 && args.in_channels > 0 &&
+                args.in_channels == args.out_channels && args.in_channels % T == 0 &&
+                args.input_channel_offset % T == 0 && args.output_channel_offset % T == 0 &&
+                !args.residual.has_value() && !args.bias.has_value() && !args.activation.has_value(),
+            "conv2d_flat: an upsample takes an image, scales, and tile-aligned channel windows, nothing else");
+        const uint32_t in_end = args.input_channel_offset + args.in_channels;
+        const uint32_t out_end = args.output_channel_offset + args.in_channels;
+        validate_flat_conv_tensor(input, H * W, in_end, "input");
+        validate_flat_conv_tensor(output, H * s * W * args.scale_w, out_end, "output");
+        TT_FATAL(
+            !same_buffer(output, input) || in_end <= args.output_channel_offset ||
+                out_end <= args.input_channel_offset,
+            "conv2d_flat: input and output channel windows of the same tensor must not overlap");
+        return;
+    }
     TT_FATAL(
         (args.kernel == 1 && H > 0 && W > 0 && s == 1 && args.input_channel_offset % tt::constants::TILE_WIDTH == 0) ||
             (args.kernel == 3 && H > 0 && W > 1 && (s == 1 || (s == 2 && H % 2 == 0 && W % 2 == 0))),
@@ -75,7 +94,6 @@ void validate_flat_conv_step(const Conv2dFlatStep& args, const std::vector<Tenso
     if (args.bias.has_value()) {
         validate_flat_conv_tensor(tensor(*args.bias), tt::constants::TILE_HEIGHT, args.out_channels, "bias");
     }
-    auto same_buffer = [](const Tensor& a, const Tensor& b) { return a.buffer()->address() == b.buffer()->address(); };
     validate_flat_conv_tensor(output, out_rows, out_end, "output");
     // Every core reads the input rows around its own while the others already write.
     TT_FATAL(
@@ -107,7 +125,7 @@ void Conv2dFlatOperation::validate_on_program_cache_miss(
     for (size_t i = 0; i < args.steps.size(); ++i) {
         const auto& step = args.steps[i];
         validate_flat_conv_step(step, tensors.tensors);
-        if (i > 0) {
+        if (i > 0 && step.kernel != CONV2D_FLAT_UPSAMPLE) {
             const auto address = [&](uint32_t tensor) { return tensors.tensors[tensor].buffer()->address(); };
             const auto written = address(args.steps[i - 1].output);
             TT_FATAL(

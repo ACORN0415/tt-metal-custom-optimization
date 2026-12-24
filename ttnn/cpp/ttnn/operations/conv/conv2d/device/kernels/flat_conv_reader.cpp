@@ -4,7 +4,7 @@
 
 // Conv2dFlatProgramFactory reader: the residual tiles, the input tile rows this core's windows touch (1x1 conv:
 // straight into the activation CB), and the images of flat_conv_common.hpp that belong to this kernel (stride 1: F and
-// column +1; stride 2: the even rows).
+// column +1; stride 2: the even rows).  An upsample step: the input, and the first half of the output image.
 #include "ttnn/cpp/ttnn/operations/conv/conv2d/device/kernels/flat_conv_common.hpp"
 
 struct Reader {
@@ -45,6 +45,10 @@ struct Reader {
             push_tiles(CB_SRC, (g.nv - rows) * Ct);
         }
 
+        if constexpr (Cfg::KERNEL == FLAT_UPSAMPLE) {
+            upsample_pixels<Cfg>(g, 0, g.nt * 16, region.at<Cfg, CB_F>(), region.at<Cfg, CB_ACT>());
+            push_tiles(CB_READY_READER, 1);
+        }
         if constexpr (Cfg::KERNEL == 3) {
             if constexpr (Cfg::RES_WT != 0) {
                 read_residual<Cfg>(step, g);

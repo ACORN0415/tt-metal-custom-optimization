@@ -28,6 +28,10 @@ struct Writer {
             noc_async_read_barrier();
             *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_INPUT)) = step + 1;
         }
+        if constexpr (Cfg::KERNEL == FLAT_UPSAMPLE) {
+            upsample_pixels<Cfg>(g, g.nt * 16, g.nt * 32, region.at<Cfg, CB_F>(), region.at<Cfg, CB_ACT>());
+            push_tiles(CB_READY_WRITER, 1);
+        }
         if constexpr (Cfg::KERNEL == 3) {
             const uint32_t f = region.at<Cfg, CB_F>();
             if constexpr (Cfg::STRIDE == 1) {

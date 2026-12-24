@@ -25,6 +25,7 @@ constexpr uint32_t ACCESSOR_CT_ARGS = get_compile_time_arg_val(4);   // words of
 constexpr uint32_t ACCESSOR_CT_BASE = 5;                             // every tensor is a DRAM-interleaved bf16 TILE one
 constexpr uint32_t STEP_CT_BASE = ACCESSOR_CT_BASE + ACCESSOR_CT_ARGS;
 constexpr uint32_t CONFIG_CT_BASE = STEP_CT_BASE + NUM_STEPS;
+constexpr uint32_t FLAT_UPSAMPLE = 2;  // the KERNEL of an upsample step
 // Weights and bias of a step arrive while the step before it still runs: consecutive steps keep them in two areas in
 // turn, at the start of the region.
 constexpr uint32_t NUM_WEIGHT_AREAS = NUM_STEPS > 1 ? 2 : 1;
@@ -36,7 +37,7 @@ enum FlatCb : uint32_t {
     CB_F,             // the flat images
     CB_READY_READER,  // tokens without data: images made
     CB_READY_WRITER,
-    CB_ACT,      // 3x3: activation matrix
+    CB_ACT,      // 3x3: activation matrix.  FLAT_UPSAMPLE: the output image, untilized; no counters, only its place
     CB_WEIGHTS,
     CB_BIAS,
     CB_RESIDUAL,
@@ -47,12 +48,12 @@ enum FlatCb : uint32_t {
 // Must match FlatConfig in conv2d_flat_program_factory.cpp.
 template <uint32_t C>
 struct Config {
-    static constexpr uint32_t WORDS = 20 + NUM_FLAT_CBS;
+    static constexpr uint32_t WORDS = 21 + NUM_FLAT_CBS;
     template <uint32_t I>
     static constexpr uint32_t arg = get_compile_time_arg_val(CONFIG_CT_BASE + C * WORDS + I);
 
-    static constexpr uint32_t KERNEL = arg<0>;  // 1 or 3
-    static constexpr uint32_t STRIDE = arg<1>;
+    static constexpr uint32_t KERNEL = arg<0>;  // 1 or 3; FLAT_UPSAMPLE: no conv, but a nearest upsample
+    static constexpr uint32_t STRIDE = arg<1>;  // FLAT_UPSAMPLE: rows written per row read
     static constexpr uint32_t Ct = arg<2>;  // activation stick width in tiles
     static constexpr uint32_t H = arg<3>;
     static constexpr uint32_t W = arg<4>;
@@ -73,8 +74,9 @@ struct Config {
     static constexpr uint32_t SLICES = arg<18>;      // weight slices; semaphore ids 0..
     static constexpr bool HAS_BIAS = (arg<19> & 1) != 0;
     static constexpr bool HAS_ACTIVATION = (arg<19> & 2) != 0;
+    static constexpr uint32_t SCALE_W = arg<20>;  // FLAT_UPSAMPLE: pixels written per pixel read
     template <uint32_t CB>
-    static constexpr uint32_t CB_TILES = arg<20 + CB>;
+    static constexpr uint32_t CB_TILES = arg<21 + CB>;
     // Place of a circular buffer, in tiles from the end of the weight areas: in the order of FlatCb, except that
     // weights and bias are in the areas.
     template <uint32_t CB>
@@ -180,14 +182,16 @@ inline void set_up_circular_buffers(uint32_t region, uint32_t step) {
 #endif
     };
     const uint32_t others = region + NUM_WEIGHT_AREAS * WEIGHT_AREA_TILES * TILE;
-    if constexpr (Cfg::KERNEL == 3) {
+    if constexpr (Cfg::KERNEL != 1) {
         set(CB_F, others + Cfg::template cb_start<CB_F>() * TILE, Cfg::template CB_TILES<CB_F>);
         set(CB_ACT, others + Cfg::template cb_start<CB_ACT>() * TILE, Cfg::template CB_TILES<CB_ACT>);
     }
 #if COMPILE_FOR_TRISC == 0
     const uint32_t weights = region + step % NUM_WEIGHT_AREAS * WEIGHT_AREA_TILES * TILE;
     set(CB_SRC, others, Cfg::template CB_TILES<CB_SRC>);
-    set(CB_WEIGHTS, weights, Cfg::template CB_TILES<CB_WEIGHTS>);
+    if constexpr (Cfg::KERNEL != FLAT_UPSAMPLE) {
+        set(CB_WEIGHTS, weights, Cfg::template CB_TILES<CB_WEIGHTS>);
+    }
     if constexpr (Cfg::HAS_BIAS) {
         set(CB_BIAS, weights + Cfg::template CB_TILES<CB_WEIGHTS> * TILE, Cfg::template CB_TILES<CB_BIAS>);
     }

@@ -1271,6 +1271,19 @@ void run_flat_sequence() {
     }
 }
 
+bool flat_windows_overlap(
+    const ttnn::Tensor& a, uint32_t a0, uint32_t a1, const ttnn::Tensor& b, uint32_t b0, uint32_t b1) {
+    return a.buffer()->address() == b.buffer()->address() && a0 < b1 && b0 < a1;
+}
+
+// Gives the output of a step its mesh topology, like that of any operation: the program returns only the output of its
+// last step.
+void label_flat_output(ttnn::Tensor output, const std::vector<std::reference_wrapper<const ttnn::Tensor>>& operands) {
+    const auto [placements, shape] = ttnn::device_operation::detail::compute_output_placements_and_shape(operands);
+    output.update_tensor_topology(
+        tt::tt_metal::TensorTopology(shape, placements, output.tensor_topology().mesh_coords()));
+}
+
 struct FlatStepTensors {
     ttnn::Tensor input, weights;
     std::optional<ttnn::Tensor> bias, residual;
@@ -1279,14 +1292,21 @@ struct FlatStepTensors {
 
 // Runs the step, or in a sequence adds it to the program being collected; that one is launched first if the step
 // does not fit in.
+// No compute_config: an upsample, which goes with any.
 void run_flat_step(
-    ttnn::prim::Conv2dFlatStep step, const FlatStepTensors& t, const DeviceComputeKernelConfig& compute_config) {
+    ttnn::prim::Conv2dFlatStep step,
+    const FlatStepTensors& t,
+    const std::optional<DeviceComputeKernelConfig>& requested_compute_config) {
     auto& sequence = g_flat_sequence;
     auto& steps = sequence.params.steps;
     auto other_kind = [&](const ttnn::prim::Conv2dFlatStep& s) {
         return s.activation.has_value() && step.activation.has_value() &&
                !ttnn::prim::same_activation(*s.activation, *step.activation);
     };
+    const DeviceComputeKernelConfig compute_config = requested_compute_config.value_or(
+        !steps.empty() ? sequence.params.compute_kernel_config
+                       : get_conv_default_compute_kernel_config(
+                             t.input.device(), DataType::BFLOAT16, DataType::BFLOAT16));
     const QueueId queue = ttnn::core::get_current_command_queue_id_for_thread();
     // A program runs on the mesh coordinates of its first tensor.
     auto coordinates = [](const ttnn::Tensor& tensor) { return tensor.device_storage().get_coords(); };
@@ -1295,7 +1315,8 @@ void run_flat_step(
     auto written_by_last_step = [&](const ttnn::Tensor& tensor) {
         return sequence.inputs.tensors[steps.back().output].buffer()->address() == tensor.buffer()->address();
     };
-    if (!steps.empty() && (written_by_last_step(t.weights) || (t.bias.has_value() && written_by_last_step(*t.bias)) ||
+    const bool upsample = step.kernel == ttnn::prim::CONV2D_FLAT_UPSAMPLE;  // no weights
+    if (!steps.empty() && ((!upsample && written_by_last_step(t.weights)) || (t.bias.has_value() && written_by_last_step(*t.bias)) ||
                            steps.size() == ttnn::prim::CONV2D_FLAT_MAX_STEPS || sequence.queue != queue ||
                            !std::ranges::equal(coordinates(sequence.inputs.tensors.front()), coordinates(t.input)) ||
                            sequence.inputs.tensors.front().device() != t.input.device() ||
@@ -1343,6 +1364,76 @@ void run_flat_step(
         run_flat_sequence();
     }
 }
+
+}  // namespace
+
+bool try_upsample_flat(
+    const ttnn::Tensor& input,
+    std::array<uint32_t, 3> nhw,
+    std::array<uint32_t, 2> scale,
+    uint32_t channels,
+    uint32_t input_channel_offset,
+    const ttnn::Tensor& output,
+    uint32_t output_channel_offset) {
+    constexpr uint32_t T = tt::constants::TILE_WIDTH;
+    auto flat_tensor = [](const ttnn::Tensor& t) {
+        const auto& tile = t.tensor_spec().tile();
+        return is_device_tensor(t) && t.device_storage().is_uniform_storage() &&  // the output is on every device
+               t.layout() == Layout::TILE && t.dtype() == DataType::BFLOAT16 &&
+               t.memory_config().is_dram() && !t.memory_config().is_sharded() && t.logical_shape().rank() == 4 &&
+               t.logical_shape()[0] == 1 && t.logical_shape()[1] == 1 && tile.get_height() == T &&
+               tile.get_width() == T && !tile.get_transpose_of_faces() && !tile.get_transpose_within_face();
+    };
+    if (!flat_tensor(input) || !flat_tensor(output) || channels == 0 || channels % T != 0 ||
+        input_channel_offset % T != 0 || output_channel_offset % T != 0 ||
+        flat_windows_overlap(
+            input,
+            input_channel_offset,
+            input_channel_offset + channels,
+            output,
+            output_channel_offset,
+            output_channel_offset + channels)) {
+        return false;
+    }
+    auto* device = input.device();
+    const auto layout = ttnn::prim::conv2d_flat_layout(
+        device->compute_with_storage_grid_size(),
+        nhw[0] * nhw[1],  // the images need not be told apart
+        nhw[2],
+        ttnn::prim::CONV2D_FLAT_UPSAMPLE,
+        scale[0],
+        scale[1],
+        channels,
+        channels,
+        input_channel_offset,
+        /*has_residual=*/false,
+        /*groups=*/1,
+        /*chunk_rows=*/0);
+    if (layout.l1_bytes > std::min<uint64_t>(
+                              device->allocator()->get_bank_size(tt::tt_metal::BufferType::L1) * 3 / 4,
+                              ttnn::operations::core::available_program_l1_capacity(device))) {
+        return false;
+    }
+    label_flat_output(output, {input});
+    run_flat_step(
+        ttnn::prim::Conv2dFlatStep{
+            .input_height = nhw[0] * nhw[1],
+            .input_width = nhw[2],
+            .kernel = ttnn::prim::CONV2D_FLAT_UPSAMPLE,
+            .stride = scale[0],
+            .scale_w = scale[1],
+            .in_channels = channels,
+            .out_channels = channels,
+            .input_channel_offset = input_channel_offset,
+            .output_channel_offset = output_channel_offset,
+            .groups = 1,
+            .chunk_rows = layout.chunk_rows},
+        FlatStepTensors{.input = input, .weights = input, .output = output},
+        std::nullopt);
+    return true;
+}
+
+namespace {
 
 struct FlatConvResult {
     ttnn::Tensor output;
@@ -1398,7 +1489,8 @@ std::optional<FlatConvResult> try_conv2d_flat(
     }
     auto flat_tensor = [](const ttnn::Tensor& t, uint32_t rows, uint32_t channels_end) {
         const auto& s = t.logical_shape();
-        return is_device_tensor(t) && t.layout() == Layout::TILE && t.dtype() == DataType::BFLOAT16 &&
+        return is_device_tensor(t) && t.device_storage().is_uniform_storage() &&  // the output is on every device
+               t.layout() == Layout::TILE && t.dtype() == DataType::BFLOAT16 &&
                t.memory_config().is_dram() && !t.memory_config().is_sharded() && s.rank() == 4 && s[0] == 1 &&
                s[1] == 1 && s[2] == rows && channels_end <= s[3] &&
                t.tensor_spec().tile().get_height() == tt::constants::TILE_HEIGHT &&
@@ -1432,20 +1524,17 @@ std::optional<FlatConvResult> try_conv2d_flat(
                            : !(memory_config.has_value() && memory_config->is_dram() && !memory_config->is_sharded())) {
         return std::nullopt;
     }
-    auto windows_overlap = [](const ttnn::Tensor& a, uint32_t a0, uint32_t a1, const ttnn::Tensor& b, uint32_t b0, uint32_t b1) {
-        return a.buffer()->address() == b.buffer()->address() && a0 < b1 && b0 < a1;
-    };
     const uint32_t output_end =
         output_channel_offset + tt::round_up(out_channels, tt::constants::TILE_WIDTH);  // whole tiles are written
     if (output.has_value() &&
-        windows_overlap(
+        flat_windows_overlap(
             *output, output_channel_offset, output_end, input, input_channel_offset, input_channel_offset + in_channels)) {
         return std::nullopt;
     }
     if (residual.has_value() &&
         (!flat_tensor(*residual, out_rows, residual_channel_offset + out_channels) ||
          (output.has_value() && residual_channel_offset != output_channel_offset &&
-          windows_overlap(
+          flat_windows_overlap(
               *output,
               output_channel_offset,
               output_end,
@@ -1495,6 +1584,7 @@ std::optional<FlatConvResult> try_conv2d_flat(
                 input_width,
                 k,
                 s,
+                /*scale_w=*/1,
                 in_channels,
                 out_channels,
                 input_channel_offset,
@@ -1559,20 +1649,14 @@ std::optional<FlatConvResult> try_conv2d_flat(
                              tt::tt_metal::TensorLayout(
                                  DataType::BFLOAT16, tt::tt_metal::PageConfig(Layout::TILE), *memory_config)),
                          device);
-    {
-        // Label the output like any operation's: the program returns only the output of its last step.
-        std::vector<std::reference_wrapper<const Tensor>> operands = {input, r.weights};
-        if (r.bias.has_value()) {
-            operands.push_back(*r.bias);
-        }
-        if (residual.has_value()) {
-            operands.push_back(*residual);
-        }
-        const auto [placements, shape] =
-            ttnn::device_operation::detail::compute_output_placements_and_shape(operands);
-        r.output.update_tensor_topology(tt::tt_metal::TensorTopology(
-            shape, placements, r.output.tensor_topology().mesh_coords()));
+    std::vector<std::reference_wrapper<const Tensor>> operands = {input, r.weights};
+    if (r.bias.has_value()) {
+        operands.push_back(*r.bias);
     }
+    if (residual.has_value()) {
+        operands.push_back(*residual);
+    }
+    label_flat_output(r.output, operands);
     run_flat_step(
         ttnn::prim::Conv2dFlatStep{
             .input_height = rows,
