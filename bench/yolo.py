@@ -93,6 +93,12 @@ def up(x, H, W, Cc):
 def buf(H, W, ch):
     return ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, H * W, ch]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG)
 def forward(x):
+    # Consecutive convs run as one program; the other operations split the sequence.
+    if os.environ.get("SEQ", "1") == "1":
+        with ttnn.conv2d_sequence():
+            return forward_(x)
+    return forward_(x)
+def forward_(x):
     if os.environ.get("NECK_CAT", "1") == "1":
         return forward_neck_cat(x)
     H = S
