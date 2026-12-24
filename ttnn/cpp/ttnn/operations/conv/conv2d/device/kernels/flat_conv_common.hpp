@@ -136,13 +136,27 @@ FORCE_INLINE void write_tiles(
     move_tiles<true>(address, page, pitch, rows, n, src);
 }
 
+// Zero n bytes (at most MEM_ZEROS_SIZE) at every `pitch` bytes of [dst, end).
+FORCE_INLINE void zero_chunks(uint32_t dst, uint32_t end, uint32_t pitch, uint32_t n) {
+    // Only the destination changes from one read to the next.
+    noc_async_read_one_packet_set_state(self(MEM_ZEROS_BASE), n);
+    NOC_CMD_BUF_WRITE_REG(noc_index, read_cmd_buf, NOC_TARG_ADDR_LO, MEM_ZEROS_BASE);
+    uint32_t issued = 0;
+    for (; dst < end; dst += pitch, ++issued) {
+        while (!noc_cmd_buf_ready(noc_index, read_cmd_buf)) {
+        }
+        NOC_CMD_BUF_WRITE_REG(noc_index, read_cmd_buf, NOC_RET_ADDR_LO, dst);
+        NOC_CMD_BUF_WRITE_REG(noc_index, read_cmd_buf, NOC_CMD_CTRL, NOC_CTRL_SEND_REQ);
+    }
+    noc_reads_num_issued[noc_index] += issued;
+}
 inline void zero(uint32_t dst, uint32_t bytes) {
-    const uint64_t zeros = self(MEM_ZEROS_BASE);
-    while (bytes > 0) {
-        const uint32_t n = bytes < MEM_ZEROS_SIZE ? bytes : MEM_ZEROS_SIZE;
-        noc_async_read(zeros, dst, n);
-        dst += n;
-        bytes -= n;
+    const uint32_t rest = bytes % MEM_ZEROS_SIZE, end = dst + bytes - rest;
+    if (dst < end) {
+        zero_chunks(dst, end, MEM_ZEROS_SIZE, MEM_ZEROS_SIZE);
+    }
+    if (rest > 0) {
+        noc_async_read_one_packet(self(MEM_ZEROS_BASE), end, rest);
     }
 }
 
@@ -192,21 +206,19 @@ inline void read_input_rows(uint32_t step, uint32_t r, uint32_t n, uint32_t dst)
     }
 }
 
-// Zero n bytes at every step bytes of [dst, end).
-inline void zero_every(uint32_t dst, uint32_t end, uint32_t step, uint32_t n) {
+// Zero n bytes at every `pitch` bytes of [dst, end).
+inline void zero_every(uint32_t dst, uint32_t end, uint32_t pitch, uint32_t n) {
     while (n > 0) {
         const uint32_t m = n < MEM_ZEROS_SIZE ? n : MEM_ZEROS_SIZE;
-        noc_async_read_one_packet_set_state(self(MEM_ZEROS_BASE), m);
-        for (uint32_t d = dst; d < end; d += step) {
-            noc_async_read_one_packet_with_state(MEM_ZEROS_BASE, d);
-        }
+        zero_chunks(dst, end, pitch, m);
         dst += m;
         n -= m;
     }
 }
 
 // Stride 1: the pixels of F, counted from its start, that this core's windows touch, [first, end).  Those before
-// `lead` lie above the image and those from `valid` on below it; the untilizer writes [lead, read).
+// `lead` lie above the image and those from `valid` on below it; the untilizer writes [lead, read).  Only the windows
+// of output pixels in the image count: what the padding of the last output tiles is computed from does not matter.
 struct FlatSpan {
     uint32_t first, lead, valid, read, end;
     bool has_border() const { return first < lead || valid < end; }
@@ -216,7 +228,8 @@ FORCE_INLINE FlatSpan flat_span(const FlatGeometry& g) {
     constexpr uint32_t W = Cfg::W, HW = Cfg::H * Cfg::W;
     const uint32_t first_read = g.v0 * 32, lead = static_cast<uint32_t>(static_cast<int32_t>(first_read) - g.f0);
     const uint32_t output = static_cast<uint32_t>(static_cast<int32_t>(g.t0 * 32) - g.f0);  // first output pixel
-    const uint32_t end = output + g.nt * 32 + W + 1, read = lead + g.nv * 32, below = lead + HW - first_read;
+    const uint32_t read = lead + g.nv * 32, below = lead + HW - first_read, tiles_end = output + g.nt * 32;
+    const uint32_t end = (tiles_end < below ? tiles_end : below) + W + 1;
     return {output - W - 1, lead, below < end ? below : end, read, end};
 }
 // By the reader, in F: the pixels outside the image that the untilizer does not write.
@@ -266,14 +279,20 @@ inline void make_images_stride2(const FlatGeometry& g, uint32_t f, uint32_t imag
     const uint32_t r0 = g.i0 < 0 ? 0 : g.i0;
     const uint32_t end_row = static_cast<uint32_t>(g.i0 + static_cast<int32_t>(g.in));
     const uint32_t r1 = end_row < OH ? end_row : OH;
-    const uint32_t lead = above * ROW_BYTES, body = (r1 - r0) * ROW_BYTES, total = g.in * ROW_BYTES;
-    // The first pixel pair any window touches: one output row and one pair before the first output pixel.
-    const uint32_t first =
-        static_cast<uint32_t>(static_cast<int32_t>(g.t0 * 32 - OW - 1) - g.i0 * static_cast<int32_t>(OW)) * 2 * SB;
+    const uint32_t lead = above * ROW_BYTES, body = (r1 - r0) * ROW_BYTES;
+    // The first pixel pair any window touches: one output row and one pair before the first output pixel.  The last one
+    // is that of the last output pixel in the image (see FlatSpan).
+    const int32_t origin = g.i0 * static_cast<int32_t>(OW);
+    const uint32_t first = static_cast<uint32_t>(static_cast<int32_t>(g.t0 * 32 - OW - 1) - origin) * 2 * SB;
+    const uint32_t tiles_end = (g.t0 + g.nt) * 32, last = tiles_end < OH * OW ? tiles_end : OH * OW;
+    const uint32_t touched = static_cast<uint32_t>(static_cast<int32_t>(last) - origin) * 2 * SB;
+    const uint32_t total = touched < g.in * ROW_BYTES ? touched : g.in * ROW_BYTES;
     if (first < lead) {
         zero(image + first, lead - first);
     }
-    zero(image + lead + body, total - lead - body);
+    if (lead + body < total) {
+        zero(image + lead + body, total - lead - body);
+    }
     cb_wait_front(CB_F, g.nv * Cfg::Ct);
     uint32_t src = f + ((2 * r0 + ODD) * W - g.v0 * 32) * SB, dst = image + lead;
     for (uint32_t r = r0; r < r1; ++r, src += 2 * ROW_BYTES, dst += ROW_BYTES) {
