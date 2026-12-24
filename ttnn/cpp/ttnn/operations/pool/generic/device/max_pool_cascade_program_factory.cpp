@@ -42,10 +42,11 @@ tt::tt_metal::ProgramDescriptor MaxPoolCascadeProgramFactory::create_descriptor(
     const auto cores = grid_to_cores(ncores, grid.x, grid.y, true);
     CoreRangeSet all_cores = num_cores_to_corerangeset(ncores, grid, true);
 
-    const uint32_t R = K / 2, Wp = W + 2 * R, Hp = H + 2 * R;
-    // Compute range: every position from the first interior row of image 0 to the last of image N-1.
-    const uint32_t T = tt::div_up(N * Hp * Wp - 2 * R * Wp, 64);
-    const uint32_t S = 2 * R * Wp + T * 64;
+    // R sticks of border between two rows, and R rows between two images: what is right of one is left of the next.
+    const uint32_t R = K / 2, Wp = W + R, Hp = H + R;
+    // Compute range: every position from the first pixel of image 0 to the last of image N-1.
+    const uint32_t T = tt::div_up(((N - 1) * Hp + H - 1) * Wp + W, 64);
+    const uint32_t S = 2 * (R * Wp + R) + T * 64;
     constexpr uint32_t SB = 32;
 
     const tt::DataFormat df = datatype_to_dataformat_converter(input.dtype());

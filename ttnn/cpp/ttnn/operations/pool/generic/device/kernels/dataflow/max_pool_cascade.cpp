@@ -3,13 +3,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // MaxPoolCascadeProgramFactory data movement.  Per 16-channel group (one face column of a tile column) the image
-// is kept row-major in L1 as 32-byte sticks, padded by R = kernel/2 sticks of -inf on every side (Hp x Wp per
-// image), in two buffers A and B of S sticks each.  The compute kernel reads its K shifted windows straight out of
-// one buffer (a shift is just a stick offset: cb_buf has 32-byte pages) and packs the max into the other; the -inf
-// border makes every out-of-image read harmless, so no shifted copies are made.  Passes alternate row (A to B) and
-// column (B to A); after each column pass (a finished pool) this kernel restores the border of the result to -inf
-// and, while the next row pass reads it, gathers its interior into the dense scratch and writes it to its channel
-// window of the output tiles.
+// is kept row-major in L1 as 32-byte sticks in two buffers A and B of S sticks each, with R = kernel/2 sticks of -inf
+// before every row (Wp = W + R sticks apart) and R rows of -inf before, between and after the images (Hp = H + R rows
+// apart): the border right of a row is the one left of the next.  The compute kernel reads its K shifted windows
+// straight out of one buffer (a shift is just a stick offset: cb_buf has 32-byte pages) and packs the max into the
+// other; the -inf border makes every out-of-image read harmless, so no shifted copies are made.  Passes alternate row
+// (A to B) and column (B to A); after each column pass (a finished pool) this kernel restores the border of the result
+// to -inf, gathers its interior into the dense scratch while the next row pass reads it, and writes that to its channel
+// window of the output tiles during the next column pass.
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 
@@ -35,7 +36,7 @@ void kernel_main() {
     constexpr uint32_t G = get_compile_time_arg_val(16);       // groups per pool output
     constexpr auto src_args = TensorAccessorArgs<17>();
     constexpr auto dst_args = TensorAccessorArgs<src_args.next_compile_time_args_offset()>();
-    constexpr uint32_t Wp = W + 2 * R, Hp = H + 2 * R;
+    constexpr uint32_t Wp = W + R, Hp = H + R;
     constexpr uint32_t NHW = N * H * W;
     constexpr uint32_t NI = R * Wp + R;
     const uint32_t src_addr = get_arg_val<uint32_t>(0);
@@ -53,10 +54,18 @@ void kernel_main() {
     auto local = [&](uint32_t from, uint32_t to, uint32_t nsticks) {
         noc_async_write(from, me | to, nsticks * SB);
     };
-    auto fill = [](uint32_t addr, uint32_t nsticks, uint32_t word) {
+    // One stick word by word, then copies that double each time.
+    auto fill = [&](uint32_t addr, uint32_t nsticks, uint32_t word) {
+        if (nsticks == 0) {
+            return;
+        }
         volatile tt_l1_ptr uint32_t* p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(addr);
-        for (uint32_t i = 0; i < nsticks * (SB / 4); ++i) {
+        for (uint32_t i = 0; i < SB / 4; ++i) {
             p[i] = word;
+        }
+        for (uint32_t done = 1; done < nsticks; done *= 2) {
+            local(addr, addr + done * SB, done < nsticks - done ? done : nsticks - done);
+            noc_async_write_barrier();
         }
     };
     auto read_group = [&](uint32_t g) {
@@ -70,16 +79,38 @@ void kernel_main() {
             }
         }
     };
-    auto interior = [&](uint32_t image, uint32_t r) {
-        return image + (((r / H) * Hp + R + r % H) * Wp + R) * SB;
+    // `count` copies of `nsticks` within L1; the distances are in sticks.
+    auto local_rows = [&](uint32_t from,
+                          uint32_t from_step,
+                          uint32_t to,
+                          uint32_t to_step,
+                          uint32_t nsticks,
+                          uint32_t count) {
+        const bool one_packet = nsticks * SB <= NOC_MAX_BURST_SIZE;
+        if (one_packet) {
+            noc_async_write_one_packet_set_state(me, nsticks * SB);
+        }
+        for (uint32_t i = 0; i < count; ++i, from += from_step * SB, to += to_step * SB) {
+            if (one_packet) {
+                noc_async_write_one_packet_with_state(from, to);
+            } else {
+                local(from, to, nsticks);
+            }
+        }
     };
-
-    // Pool results are always in buffer A (every pool is two passes).
-    auto write_pool = [&](uint32_t g, uint32_t pool) {
-        for (uint32_t r = 0; r < N * H; ++r) {
-            local(interior(buf, r), dense + r * W * SB, W);
+    // The interior of the images in buffer A from (true) or to the dense scratch.
+    auto copy_interior = [&](bool from_dense) {
+        for (uint32_t n = 0; n < N; ++n) {
+            const uint32_t image = buf + (n * Hp * Wp + R * Wp + R) * SB, rows = dense + n * H * W * SB;
+            if (from_dense) {
+                local_rows(rows, W, image, Wp, W, H);
+            } else {
+                local_rows(image, Wp, rows, W, W, H);
+            }
         }
         noc_async_write_barrier();
+    };
+    auto write_output = [&](uint32_t g, uint32_t pool) {
         const uint32_t go = dst_g0 + pool * G + g;
         for (uint32_t mt = 0; mt < Mt; ++mt) {
             for (uint32_t fr = 0; fr < 2; ++fr) {
@@ -90,6 +121,14 @@ void kernel_main() {
             }
         }
         noc_async_write_barrier();
+    };
+    auto start_pass = [] {
+        cb_reserve_back(cb_go, 1);
+        cb_push_back(cb_go, 1);
+    };
+    auto wait_for_pass = [] {
+        cb_wait_front(cb_done, 1);
+        cb_pop_front(cb_done, 1);
     };
 
     read_group(g_begin);
@@ -104,34 +143,30 @@ void kernel_main() {
             read_group(g);
         }
         noc_async_read_barrier();
-        for (uint32_t r = 0; r < N * H; ++r) {
-            local(dense + r * W * SB, interior(buf, r), W);
-        }
-        noc_async_write_barrier();
+        copy_interior(true);
         fill(dense + NHW * SB, Mt * 32 - NHW, 0);  // the outputs' padding rows
         for (uint32_t pool = 0; pool < npools; ++pool) {
-            for (uint32_t dir = 0; dir < 2; ++dir) {
-                cb_reserve_back(cb_go, 1);
-                cb_push_back(cb_go, 1);
-                if (dir == 0 && pool > 0) {
-                    // While the row pass reads the previous pool's result (in buffer A), write it out.
-                    write_pool(g, pool - 1);
-                }
-                cb_wait_front(cb_done, 1);
-                cb_pop_front(cb_done, 1);
+            // The result of the pool before is in buffer A (every pool is two passes) until the column pass.
+            start_pass();
+            if (pool > 0) {
+                copy_interior(false);
             }
+            wait_for_pass();
+            start_pass();
+            if (pool > 0) {
+                write_output(g, pool - 1);
+            }
+            wait_for_pass();
             if (pool + 1 < npools || g + 1 < g_end) {
                 for (uint32_t n = 0; n < N; ++n) {
-                    const uint32_t img = buf + n * Hp * Wp * SB;
-                    local(ninf, img, NI);  // top border rows + left border of the first row
-                    for (uint32_t h = 0; h + 1 < H; ++h) {
-                        local(ninf, img + ((R + h) * Wp + R + W) * SB, 2 * R);
-                    }
-                    local(ninf, img + ((R + H - 1) * Wp + R + W) * SB, NI);  // right border + bottom rows
+                    const uint32_t second_row = buf + ((n * Hp + R + 1) * Wp) * SB;
+                    local_rows(ninf, 0, second_row, Wp, R, H - 1);
+                    local(ninf, second_row + (H - 1) * Wp * SB, NI);  // the rows below, and left of the next image
                 }
                 noc_async_write_barrier();
             }
         }
-        write_pool(g, npools - 1);
+        copy_interior(false);
+        write_output(g, npools - 1);
     }
 }

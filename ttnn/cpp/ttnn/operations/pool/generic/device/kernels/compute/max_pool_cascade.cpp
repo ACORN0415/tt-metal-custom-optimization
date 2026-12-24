@@ -32,8 +32,8 @@ void kernel_main() {
         cb_wait_front(cb_go, 1);
         cb_pop_front(cb_go, 1);
         const uint32_t step = (p % 2 == 0) ? 1 : Wp;
-        const uint32_t src = (p % 2) * S + R * Wp;
-        const uint32_t dst = ((p + 1) % 2) * S + R * Wp;
+        const uint32_t src = (p % 2) * S + R * Wp + R;
+        const uint32_t dst = ((p + 1) % 2) * S + R * Wp + R;
         const uint32_t stride = p % PASSES < 2 ? step : R * step;
         for (uint32_t t = 0; t < T; ++t) {
             tile_regs_acquire();
