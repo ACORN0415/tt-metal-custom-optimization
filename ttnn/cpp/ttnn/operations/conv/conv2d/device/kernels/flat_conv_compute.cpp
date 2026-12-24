@@ -33,7 +33,7 @@ struct Compute {
         }
         set_up_circular_buffers<Cfg>(region, step);
         if constexpr (KERNEL == FLAT_UPSAMPLE) {
-            untilize_to_images<Cfg::Ct>(g.nv);
+            untilize_to_images<Cfg::Ct>(g.nv, CB_ACT, Cfg::Ct, CB_OUT);
             pop_images(g.nv * Cfg::Ct);
             tilize_output(g.nt, Cfg::Ct);
             return;
@@ -46,6 +46,9 @@ struct Compute {
         for (uint32_t chunk = 0; chunk < g.nt; chunk += CHUNK_ROWS) {
             const uint32_t rows = g.nt - chunk < CHUNK_ROWS ? g.nt - chunk : CHUNK_ROWS;
             if constexpr (KERNEL == 3) {
+                if (chunk > 0) {
+                    init_tilize(CB_F, windows<Cfg>().block_w, CB_ACT);
+                }
                 base = tilize_windows<Cfg>(base, rows);
                 if (chunk + rows == g.nt) {
                     // The data-movement kernels wait on this CB too, in the next step: it must be empty before this
@@ -53,6 +56,9 @@ struct Compute {
                     pop_images(g.nv * Cfg::Ct);
                 }
             }
+            // Before waiting for anything.
+            finish_operation();
+            init_multiply<Cfg>(rows < SUBBLOCK_H ? rows : SUBBLOCK_H);
             if (chunk == 0) {
                 cb_wait_front(CB_WEIGHTS, Cfg::WEIGHT_ROWS * KC);
                 if constexpr (Cfg::HAS_BIAS) {
@@ -62,11 +68,13 @@ struct Compute {
                     cb_wait_front(CB_RESIDUAL, RESIDUAL_TILES);
                 }
             }
-            finish_operation();
             for (uint32_t r = 0; r < rows; r += SUBBLOCK_H) {
                 const uint32_t h = rows - r < SUBBLOCK_H ? rows - r : SUBBLOCK_H;
-                cb_wait_front(ACT, (r + h) * ACT_W);
                 for (uint32_t c = 0; c < KC; c += SUBBLOCK_W) {
+                    if (r + c > 0) {
+                        init_multiply<Cfg>(h);
+                    }
+                    cb_wait_front(ACT, (r + h) * ACT_W);
                     multiply<Cfg>(r, (chunk + r) * KC + c, c, h);
                 }
             }
@@ -107,11 +115,18 @@ private:
         PACK((TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::PACK | p_stall::THCON)));
     }
 
+    static FORCE_INLINE void init_tilize(uint32_t images, uint32_t block_w, uint32_t tiles) {
+        finish_operation();
+        fast_tilize_init(images, block_w, tiles);
+    }
+
     // Untilize the input tile rows into CB_F and wait until the data-movement kernels have made their images of it.
+    // Meanwhile get ready to tilize blocks of `block_w` tiles from `images` into `tiles`.
     template <uint32_t Ct>
-    static FORCE_INLINE void untilize_to_images(uint32_t rows) {
+    static FORCE_INLINE void untilize_to_images(uint32_t rows, uint32_t images, uint32_t block_w, uint32_t tiles) {
         finish_operation();
         compute_kernel_lib::untilize<Ct, CB_SRC, CB_F>(rows);
+        init_tilize(images, block_w, tiles);
         cb_wait_front(CB_READY_READER, 1);
         cb_wait_front(CB_READY_WRITER, 1);
         cb_pop_front(CB_READY_READER, 1);
@@ -124,8 +139,6 @@ private:
 
     // Upsample: the output image, `rows` tile rows of `width` tiles at the start of CB_ACT, straight into CB_OUT.
     static __attribute__((noinline)) void tilize_output(uint32_t rows, uint32_t width) {
-        finish_operation();
-        fast_tilize_init(CB_ACT, width, CB_OUT);
         for (uint32_t t = 0; t < rows; ++t) {
             cb_reserve_back(CB_OUT, width);
             fast_tilize_block(CB_ACT, width, CB_OUT);
@@ -145,7 +158,7 @@ private:
                 (get_local_cb_interface(CB_F).fifo_wr_ptr +=
                  static_cast<uint32_t>(static_cast<int32_t>(g.v0 * 32) - g.f0) * PIXEL));
         }
-        untilize_to_images<Cfg::Ct>(g.nv);
+        untilize_to_images<Cfg::Ct>(g.nv, CB_F, windows<Cfg>().block_w, CB_ACT);
         uint32_t base = 0;
         const int32_t first = static_cast<int32_t>(g.t0 * 32);
         if constexpr (Cfg::STRIDE == 1) {
@@ -195,7 +208,7 @@ private:
         return w;
     }
 
-    // The activation matrix of `rows` tile rows; returns the base of the next ones.
+    // After init_tilize: the activation matrix of `rows` tile rows; returns the base of the next ones.
     template <typename Cfg>
     FORCE_INLINE uint32_t tilize_windows(uint32_t base, uint32_t rows) {
         static constexpr Windows w = windows<Cfg>();
@@ -204,9 +217,7 @@ private:
     }
     static __attribute__((noinline)) void tilize(const Windows& w, uint32_t base, uint32_t rows) {
         const uint32_t blocks = w.blocks, block_w = w.block_w;
-        finish_operation();
         cb_reserve_back(CB_ACT, rows * blocks * block_w);
-        fast_tilize_init(CB_F, block_w, CB_ACT);
         for (uint32_t t = 0; t < rows; ++t, base += w.next_row) {
             for (uint32_t i = 0; i < blocks; ++i) {
                 UNPACK((get_local_cb_interface(CB_F).fifo_rd_ptr = base + w.start[i]));
@@ -217,6 +228,10 @@ private:
         fast_tilize_uninit(CB_F, CB_ACT, block_w);
     }
 
+    template <typename Cfg>
+    static FORCE_INLINE void init_multiply(uint32_t h) {
+        matmul_block_init(Cfg::KERNEL == 1 ? CB_SRC : CB_ACT, CB_WEIGHTS, false, Cfg::SUBBLOCK_W, h, act_width<Cfg>());
+    }
     // One output subblock: h rows from activation row r on, columns [c, c + SUBBLOCK_W); its first residual tile.
     template <typename Cfg>
     FORCE_INLINE void multiply(uint32_t r, uint32_t residual, uint32_t c, uint32_t h) {
@@ -224,7 +239,6 @@ private:
         constexpr uint32_t ACT_W = act_width<Cfg>(), WINDOW_ROW_W = window_row_width<Cfg>();
         constexpr uint32_t ACT = Cfg::KERNEL == 1 ? CB_SRC : CB_ACT;
         constexpr uint32_t UNUSED = Cfg::STRIDE == 1 ? 0 : Cfg::Ct;
-        matmul_block_init(ACT, CB_WEIGHTS, false, SUBBLOCK_W, h, ACT_W);
         tile_regs_acquire();
         uint32_t weight = c;
         for (uint32_t y = 0; y < Cfg::KERNEL; ++y) {
