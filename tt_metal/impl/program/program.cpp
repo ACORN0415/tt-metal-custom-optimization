@@ -1518,6 +1518,14 @@ CBHandle detail::ProgramImpl::add_circular_buffer_(const std::shared_ptr<Circula
         this->compile_and_allocate_needed_ = true;
     }
 
+    std::unordered_set<uint8_t> kernel_managed_indices;
+    for (uint8_t buffer_index : config.buffer_indices()) {
+        if (!config.local_buffer_indices().contains(buffer_index) &&
+            !config.remote_buffer_indices().contains(buffer_index)) {
+            kernel_managed_indices.insert(buffer_index);
+        }
+    }
+
     // Mark which buffer indices are being used on each core the circular buffer is used on
     for (const CoreRange& core_range : circular_buffer->core_ranges().ranges()) {
         for (auto x = core_range.start_coord.x; x <= core_range.end_coord.x; x++) {
@@ -1543,6 +1551,9 @@ CBHandle detail::ProgramImpl::add_circular_buffer_(const std::shared_ptr<Circula
                 };
                 add_buffer_indices(circular_buffer->config().local_buffer_indices(), local_cb_indices);
                 add_buffer_indices(circular_buffer->config().remote_buffer_indices(), remote_cb_indices);
+                // Those whose interfaces the kernels set up (CBDescriptorOptions) are neither.
+                std::bitset<NUM_CIRCULAR_BUFFERS> other_cb_indices;
+                add_buffer_indices(kernel_managed_indices, other_cb_indices);
             }
         }
     }

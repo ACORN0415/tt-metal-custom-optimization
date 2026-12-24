@@ -180,6 +180,7 @@ static inline ttsl::hash::hash_t hash_cb_descriptor(const CBDescriptor& cb) {
     ttsl::hash::hash_combine(
         hash, cb.buffer != nullptr || cb.tensor != nullptr || cb.experimental_options.globally_allocated_bound_later);
     ttsl::hash::hash_combine(hash, cb.global_circular_buffer != nullptr);
+    ttsl::hash::hash_combine(hash, cb.experimental_options.kernels_set_up_interfaces);
     return hash;
 }
 

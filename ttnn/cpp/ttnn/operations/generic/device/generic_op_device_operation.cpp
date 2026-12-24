@@ -101,6 +101,7 @@ ttsl::hash::hash_t compute_program_descriptor_hash(const tt::tt_metal::ProgramDe
         ttsl::hash::hash_combine(
             hash,
             cb.buffer != nullptr || cb.tensor != nullptr || cb.experimental_options.globally_allocated_bound_later);
+        ttsl::hash::hash_combine(hash, cb.experimental_options.kernels_set_up_interfaces);
         // A global CB's buffer and config addresses and its sender/receiver layout are baked into the
         // program, and a cache hit does not re-point them (only tensor-backed CBs are), so key which
         // global CB this is, not just whether there is one.

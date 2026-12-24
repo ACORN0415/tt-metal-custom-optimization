@@ -160,27 +160,45 @@ FORCE_INLINE FlatGeometry flat_geometry(uint32_t step) {
 #ifdef COMPILE_FOR_TRISC
 #if COMPILE_FOR_TRISC == 1  // the math RISC has no use for them
 FORCE_INLINE uint32_t cb_region_start() { return 0; }
+FORCE_INLINE void init_circular_buffers() {}
 template <typename Cfg>
 FORCE_INLINE void set_up_circular_buffers(uint32_t, uint32_t) {}
 #else
 FORCE_INLINE uint32_t cb_region_start() {
     return get_local_cb_interface(0).fifo_limit - get_local_cb_interface(0).fifo_size;
 }
+FORCE_INLINE void set_circular_buffer(uint32_t id, uint32_t addr, uint32_t tiles) {
+    constexpr uint32_t TILE = TILE_BYTES / 16;  // addresses are in 16-byte units here
+    auto& cb = get_local_cb_interface(id);
+    cb.fifo_size = tiles * TILE;
+    cb.fifo_limit = addr + tiles * TILE;
+#if COMPILE_FOR_TRISC == 0
+    cb.fifo_rd_ptr = addr;
+#else
+    cb.fifo_num_pages = tiles;
+    cb.fifo_wr_ptr = addr;
+    cb.fifo_wr_tile_ptr = 0;
+#endif
+}
+// Once per program: what does not depend on the step.  The firmware leaves all but the first CB to the kernels
+// (CBDescriptorOptions::kernels_set_up_interfaces).
+FORCE_INLINE void init_circular_buffers() {
+    auto init = [](auto... ids) {
+        ((get_local_cb_interface(ids).fifo_page_size = TILE_BYTES / 16), ...);
+        ((get_local_cb_interface(ids).tiles_acked_received_init = 0), ...);
+    };
+#if COMPILE_FOR_TRISC == 0
+    init(CB_F, CB_READY_READER, CB_READY_WRITER, CB_ACT, CB_WEIGHTS, CB_BIAS, CB_RESIDUAL);
+    set_circular_buffer(CB_READY_READER, 0, 1);  // tokens: no data, any address
+    set_circular_buffer(CB_READY_WRITER, 0, 1);
+#else
+    init(CB_F, CB_ACT, CB_OUT);
+#endif
+}
 template <typename Cfg>
 inline void set_up_circular_buffers(uint32_t region, uint32_t step) {
-    constexpr uint32_t TILE = TILE_BYTES / 16;  // addresses are in 16-byte units here
-    auto set = [](uint32_t id, uint32_t addr, uint32_t tiles) {
-        auto& cb = get_local_cb_interface(id);
-        cb.fifo_size = tiles * TILE;
-        cb.fifo_limit = addr + tiles * TILE;
-#if COMPILE_FOR_TRISC == 0
-        cb.fifo_rd_ptr = addr;
-#else
-        cb.fifo_num_pages = tiles;
-        cb.fifo_wr_ptr = addr;
-        cb.fifo_wr_tile_ptr = 0;
-#endif
-    };
+    constexpr uint32_t TILE = TILE_BYTES / 16;
+    constexpr auto set = set_circular_buffer;
     const uint32_t others = region + NUM_WEIGHT_AREAS * WEIGHT_AREA_TILES * TILE;
     if constexpr (Cfg::KERNEL != 1) {
         set(CB_F, others + Cfg::template cb_start<CB_F>() * TILE, Cfg::template CB_TILES<CB_F>);

@@ -353,6 +353,7 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
     ProgramDescriptor desc;
     // One region for all circular buffers; the kernels divide it for each step.
     CBDescriptor cbs{.total_size = static_cast<uint32_t>(l1_bytes), .core_ranges = all_cores};
+    cbs.experimental_options.kernels_set_up_interfaces = true;
     for (uint32_t id = 0; id < NUM_FLAT_CBS; ++id) {
         cbs.format_descriptors.push_back(CBFormatDescriptor{
             .buffer_index = static_cast<uint8_t>(id),

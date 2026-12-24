@@ -288,6 +288,7 @@ private:
 };
 
 void kernel_main() {
+    init_circular_buffers();
     compute_kernel_hw_startup(CB_SRC, CB_F);  // every CB holds bf16 tiles: once is enough
 #ifdef SFPU_OP_INIT_ACTIVATION
     SFPU_OP_INIT_ACTIVATION

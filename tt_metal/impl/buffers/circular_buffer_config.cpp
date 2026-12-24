@@ -4,6 +4,7 @@
 
 #include "tt-metalium/workload/legacy/circular_buffer_config.hpp"
 
+#include <algorithm>
 #include <tt_stl/assert.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include "tt-metalium/memory/buffer/buffer.hpp"
@@ -131,6 +132,9 @@ CircularBufferConfig::CircularBufferConfig(const CBDescriptor& descriptor) : tot
         process_format_descriptor(format_descriptor);
         this->buffer_indices_.insert(format_descriptor.buffer_index);
         this->local_buffer_indices_.insert(format_descriptor.buffer_index);
+    }
+    if (descriptor.experimental_options.kernels_set_up_interfaces && !this->local_buffer_indices_.empty()) {
+        this->local_buffer_indices_ = {*std::ranges::min_element(this->local_buffer_indices_)};
     }
     for (const auto& format_descriptor : descriptor.remote_format_descriptors) {
         process_format_descriptor(format_descriptor);
