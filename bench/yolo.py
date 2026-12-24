@@ -1,7 +1,7 @@
 """YOLOv8n @320 forward on ttnn (random weights): total and per-layer sim clocks.  RES=1 fuses bottleneck adds."""
 import sys, os, json; sys.path.insert(0, "/bench")
 import torch, ttnn, simclock
-dev = ttnn.open_device(device_id=0, l1_small_size=32768); torch.manual_seed(0)
+dev = ttnn.open_device(device_id=0, l1_small_size=32768, worker_l1_size=(ttnn._ttnn.device.get_max_worker_l1_unreserved_size() - int(os.environ["KC"])*1024 if "KC" in os.environ else ttnn._ttnn.device.DEFAULT_WORKER_L1_SIZE)); torch.manual_seed(0)
 S = int(os.environ.get("YS", "320")); USE_RES = os.environ.get("RES", "1") == "1"
 convs = {}
 def conv(name, x, H, W, C, K, k, s):

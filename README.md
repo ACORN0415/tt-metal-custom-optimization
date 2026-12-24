@@ -1,7 +1,7 @@
 # tt-opt — Blackhole(TensixNeo)용 tt-metal 최적화 브랜치
 
 [tenstorrent/tt-metal](https://github.com/tenstorrent/tt-metal) 위에 YOLO 계열 비전 모델이 많이 쓰는 연산
-(conv2d, concat, slice, max_pool2d, matmul)을 빠르게 만드는 패치 40개(+ 정확성 보완 1개)를 얹은 브랜치입니다.
+(conv2d, concat, slice, max_pool2d, matmul)을 빠르게 만드는 패치 41개(+ 정확성 보완 1개)를 얹은 브랜치입니다.
 원본 README 는 [README.upstream.md](README.upstream.md) 에 있습니다.
 
 - 기준 커밋: `4c605266` (upstream main)
@@ -79,6 +79,7 @@
 | 38 | `78fed0a6` | YOLO neck 의 upsample 을 시퀀스에 | upsample 이 conv 사이에 끼어 프로그램을 끊음(앞뒤로 나뉘고 자기 프로그램도 하나) | upsample 을 conv2d_flat 의 세 번째 단계 종류로 추가(가중치 없음, 두 데이터 커널이 픽셀을 반복하고 compute 가 tilize). 안 되는 경우는 기존 upsample_tiled | YOLO 68,642 → 65,408 (비트 동일), 프로그램 15 → 11 | `TT_UPSAMPLE_FLAT=0` |
 | 39 | `4df584c1` | 33번의 단계 사이 대기 | 단계가 시작된 뒤에야 읽기 커널이 테두리·행 범위를 계산 | 쓰기 커널이 출력을 쓰는 동안 다음 단계 준비를 미리 하고, 입력 행은 읽기 커널이 적은 쪽을 맡음 | YOLO 65,408 → 64,835 (비트 동일) | - |
 | 40 | `921d0e8d` | SPPF max_pool cascade 의 테두리 공유 | 이미지마다 네 변에 −inf 테두리를 따로 두고, 스틱 하나씩 복사해 채움 | 이웃한 행·이미지가 테두리를 함께 쓰고((H+R)×(W+R)), 채우기는 이미 채운 것을 두 배씩 복사, 행 복사는 상태 유지 1패킷 쓰기, 출력은 다음 풀의 열 계산 중에 DRAM 으로 | SPPF 풀링 7,340 → 4,972, YOLO 64,835 → 62,531 (비트 동일) | - |
+| 41 | `985b16d6` | 33번의 프로그램 크기를 실제 커널 버퍼에 맞춤 | 한 프로그램에 넣는 단계 수가 기본 커널 버퍼(69KB) 기준 상수로 고정, 안 들어가면 반으로 나눔 | 장치의 실제 커널 버퍼 크기로 계산하고, 안 들어가면 들어가는 만큼만 먼저 실행하고 나머지는 다음 프로그램에 이어 담음. 한도 14 → 48단계. DRAM 이 모자라면 모아 둔 conv 를 먼저 실행해 비움 | 기본 설정은 62,531 그대로. `ttnn.open_device(worker_l1_size=...)` 를 줄여 버퍼를 키우면 140KB 58,653(27.7×), 200KB 57,063(28.5×), 프로그램 11 → 6 → 4 (비트 동일). 그만큼 텐서용 L1 은 줄어듦 | - |
 
 - 34번은 `976a9bec` 이후 버전을 쓰세요. 그 전에는 바로 앞 conv 의 출력을 가중치로 쓰는 conv(동적 가중치)를 `conv2d_sequence` 안에서 부르면 갱신 전 값으로 계산했습니다. 가중치가 고정된 모델은 영향이 없습니다.
 
