@@ -201,10 +201,10 @@ uint32_t reader_rows(const Conv2dFlatStep& step, const Conv2dFlatLayout& l, cons
         return c.nv;
     }
     if (step.kernel != 1) {
-        return tt::div_up(c.nv, 2);
+        return std::max(c.nv / 2, 1u);
     }
     const uint32_t pages_read = c.nv * l.ct, pages_written = c.nt * l.cols;
-    return pages_read > pages_written ? c.nv - (pages_read - pages_written) / 2 / l.ct : c.nv;
+    return pages_read > pages_written ? c.nv - tt::div_up((pages_read - pages_written) / 2, l.ct) : c.nv;
 }
 
 uint32_t weight_slices(const Conv2dFlatStep& step, const Conv2dFlatLayout& l) {

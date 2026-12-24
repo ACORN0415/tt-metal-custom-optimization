@@ -12,16 +12,22 @@ struct Reader {
 
     template <typename Cfg>
     __attribute__((noinline)) void run(uint32_t step) {
-        constexpr uint32_t Ct = Cfg::Ct, KC = Cfg::KC;
+        constexpr uint32_t Ct = Cfg::Ct;
         const FlatGeometry g = flat_geometry(step);
         if (g.nt == 0) {
             return;
         }
         get_local_cb_interface(CB_SRC).fifo_num_pages = Cfg::template CB_TILES<CB_SRC>;  // what cb_reserve_back goes by
         const uint32_t src = region.at<Cfg, CB_SRC>();
-        wait_for_step(step);
+        FlatSpan span{};
         if constexpr (Cfg::KERNEL == 3 && Cfg::STRIDE == 1) {
-            clear_border(flat_span<Cfg>(g), region.at<Cfg, CB_F>(), Cfg::SB);  // the barriers below cover it
+            span = flat_span<Cfg>(g);
+        }
+        const bool has_border = span.has_border();
+        const uint32_t rows = step_arg(step, ARG_READER_ROWS);
+        wait_for_step(step);
+        if (has_border) {
+            clear_border(span, region.at<Cfg, CB_F>(), Cfg::SB);  // the barriers below cover it
         }
         if constexpr (Cfg::KERNEL == 1 && Cfg::RES_WT != 0) {
             read_residual<Cfg>(step, g);  // first: the compute kernel wants it before it frees any activation
@@ -29,7 +35,6 @@ struct Reader {
 
         // This kernel's share of the input, a few rows per DRAM round trip, never across the end of the CB.
         constexpr uint32_t SRC_CB_ROWS = Cfg::template CB_TILES<CB_SRC> / Ct, READ_ROWS = 4;
-        const uint32_t rows = step_arg(step, ARG_READER_ROWS);
         for (uint32_t r = 0, cb_row = 0, batch = 0; r < rows; r += batch) {
             batch = rows - r < READ_ROWS ? rows - r : READ_ROWS;
             batch = SRC_CB_ROWS - cb_row < batch ? SRC_CB_ROWS - cb_row : batch;
