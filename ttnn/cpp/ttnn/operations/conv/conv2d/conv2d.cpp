@@ -7,8 +7,10 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <unordered_set>
 #include <utility>
 
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
@@ -1219,29 +1221,61 @@ struct FlatSequence {
 };
 thread_local FlatSequence g_flat_sequence;
 
+// Launches the steps as one program, or, if its kernels turn out not to fit in the kernel config buffer (how much code
+// a conv takes is only estimated: conv2d_flat_fits_one_program), as two halves.
+void launch_flat_steps(const ttnn::prim::Conv2dFlatParams& params, const ttnn::prim::Conv2dFlatInputs& inputs) {
+    // Programs known not to fit: they need not be compiled again.
+    static std::mutex mutex;
+    static std::unordered_set<std::uint64_t> too_large;
+    std::vector<tt::tt_metal::TensorSpec> specs;
+    for (const auto& t : inputs.tensors) {
+        specs.push_back(t.tensor_spec());
+    }
+    const std::uint64_t key = ttsl::hash::hash_objects_with_default_seed(params, specs);
+    const size_t n = params.steps.size();
+    const bool known = [&] {
+        const std::lock_guard lock(mutex);
+        return too_large.contains(key);
+    }();
+    if (!known) {
+        try {
+            ttnn::prim::conv2d_flat(params, inputs);
+            return;
+        } catch (const std::exception& e) {
+            if (n == 1) {
+                throw;
+            }
+            if (std::string_view(e.what()).find("too large for kernel config buffer") == std::string_view::npos) {
+                const auto& first = params.steps.front();
+                TT_THROW(
+                    "conv2d sequence: launching {} collected convs failed (the first: {}x{}, {} to {} channels); their "
+                    "outputs were not computed: {}",
+                    n,
+                    first.input_height,
+                    first.input_width,
+                    first.in_channels,
+                    first.out_channels,
+                    e.what());
+            }
+            log_debug(tt::LogOp, "conv2d sequence: the kernels of {} convs do not fit in one program", n);
+        }
+        const std::lock_guard lock(mutex);
+        too_large.insert(key);
+    }
+    for (const auto& [begin, end] : {std::pair{size_t{0}, n / 2}, std::pair{n / 2, n}}) {
+        auto half = params;
+        half.steps = {params.steps.begin() + begin, params.steps.begin() + end};
+        launch_flat_steps(half, inputs);
+    }
+}
+
 void run_flat_sequence() {
     ttnn::set_deferred_work(nullptr);
     if (!g_flat_sequence.params.steps.empty()) {
         const auto params = std::exchange(g_flat_sequence.params, {});
         const auto inputs = std::exchange(g_flat_sequence.inputs, {});
         const auto queue = ttnn::core::with_command_queue_id(*g_flat_sequence.queue);
-        try {
-            ttnn::prim::conv2d_flat(params, inputs);
-        } catch (const std::exception& e) {
-            if (params.steps.size() == 1) {
-                throw;
-            }
-            const auto& first = params.steps.front();
-            TT_THROW(
-                "conv2d sequence: launching {} collected convs failed (the first: {}x{}, {} to {} channels); their "
-                "outputs were not computed: {}",
-                params.steps.size(),
-                first.input_height,
-                first.input_width,
-                first.in_channels,
-                first.out_channels,
-                e.what());
-        }
+        launch_flat_steps(params, inputs);
     }
 }
 

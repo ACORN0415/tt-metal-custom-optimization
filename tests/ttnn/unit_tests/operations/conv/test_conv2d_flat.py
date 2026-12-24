@@ -452,7 +452,7 @@ def _c2f(device, c, n):
     return run
 
 
-@pytest.mark.parametrize("c, n", [(16, 1), (32, 2), (64, 3), (32, 4)])
+@pytest.mark.parametrize("c, n", [(16, 1), (32, 2), (64, 3), (32, 7)])
 def test_sequence_c2f(device, c, n):
     torch.manual_seed(0)
     block = _c2f(device, c, n)
@@ -469,7 +469,7 @@ def test_sequence_c2f(device, c, n):
         assert device.num_program_cache_entries() == entries
     with ttnn.conv2d_sequence():
         _, ops = _operations(lambda: (block(x), ttnn.synchronize_device(device), ttnn.to_torch(x)))
-    assert _flat_programs(ops) == (1 if n < 4 else 2)  # 2 * n + 2 convs, at most 8 to a program
+    assert _flat_programs(ops) == (1 if n < 7 else 2)  # 2 * n + 2 convs, at most 14 to a program
 
 
 def test_sequence_of_different_convs(device):
@@ -553,20 +553,30 @@ def test_sequence_is_dropped_on_an_exception(device):
 
 
 def test_sequence_of_large_kernels(device):
-    # Eight 3x3 convs with nothing in common: more code than the kernel config buffer holds.
+    # 3x3 convs with nothing in common, each with the most code: more than the kernel config buffer holds.  They run in
+    # smaller programs; the second time without trying the large ones again.
     torch.manual_seed(0)
     convs, tensors = [], []
-    for h in (20, 24, 40, 48):
-        for residual in (False, True):
-            convs.append(Conv(device, h, h, 32, 64))
-            r = _to_device(torch.randn(1, 1, h * h, 64), device) if residual else None
-            tensors.append((_to_device(torch.randn(1, 1, h * h, 32), device), r))
-    run = lambda: [conv(x, residual_tensor=r) for conv, (x, r) in zip(convs, tensors)]
+    for i in range(10):
+        h, stride = 20 + 4 * i, 1 + i % 2
+        convs.append(Conv(device, h, h, 48, 48, stride))
+        x = _to_device(torch.randn(1, 1, h * h, 96), device)
+        r = _to_device(torch.randn(1, 1, (h // stride) ** 2, 96), device)
+        tensors.append((x, r))
+
+    def run():
+        return [
+            conv(x, input_channel_offset=16, residual_tensor=r, residual_channel_offset=16)
+            for conv, (x, r) in zip(convs, tensors)
+        ]
+
     alone = [ttnn.to_torch(y) for y in run()]
-    with ttnn.conv2d_sequence():
-        together = run()
-    for a, b in zip(alone, together):
-        assert torch.equal(a, ttnn.to_torch(b))
+    for _ in range(2):
+        with ttnn.conv2d_sequence():
+            together, ops = _operations(lambda: [run(), ttnn.synchronize_device(device)][0])
+        for a, b in zip(alone, together):
+            assert torch.equal(a, ttnn.to_torch(b))
+    assert 2 <= _flat_programs(ops) <= 5
 
 
 @pytest.mark.parametrize("what", ["synchronize", "allocate_l1", "graph_capture", "command_queue"])

@@ -59,11 +59,12 @@ struct Conv2dFlatInputs {
     std::vector<Tensor> tensors;  // each tensor of the steps once
 };
 
-// Limits of a program.  Its kernels must fit in the 69 KB kernel config buffer: steps that differ only in tensors,
-// channel offsets of whole tiles and the like share their code, and every other one adds up to 18 KB (3x3) or 10 KB
-// (1x1), here 2 units or 1.  A YOLO C2f block takes 6.
-constexpr uint32_t CONV2D_FLAT_MAX_STEPS = 8;
-constexpr uint32_t CONV2D_FLAT_MAX_CODE = 6;
+// Limits of a program: 341 runtime arguments per core, and kernels that fit in the 69 KB kernel config buffer.  Steps
+// that differ only in tensors, channel offsets of whole tiles and the like share their code; every other one adds up to
+// 13 KB (3x3) or 6 KB (1x1), usually less, to 14 KB: here 2 units or 1.  A YOLO C2f block takes 6.  The estimate may be
+// too low for the largest kernels: ttnn::conv2d then splits the program.
+constexpr uint32_t CONV2D_FLAT_MAX_STEPS = 14;
+constexpr uint32_t CONV2D_FLAT_MAX_CODE = 10;
 uint32_t conv2d_flat_code(const Conv2dFlatParams& params, const Conv2dFlatInputs& tensors);
 // L1 of the program: with several steps, two sets of weights.
 uint64_t conv2d_flat_l1_bytes(const Conv2dFlatParams& params, const Conv2dFlatInputs& tensors);

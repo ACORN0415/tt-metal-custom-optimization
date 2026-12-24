@@ -123,45 +123,64 @@ private:
         return base;
     }
 
+    // Where the blocks of an activation tile row start, in 16-byte units from the stick of its first output pixel: 3
+    // window rows of 3 blocks of Ct tiles (stride 1), or of 2 blocks of 2 * Ct (stride 2: pixel pairs; the first Ct
+    // tiles of a window row are window column -2 and are never multiplied).
+    struct Windows {
+        uint32_t start[9];
+        uint32_t blocks, block_w;
+        uint32_t next_row;  // from one tile row to the next
+    };
+    template <typename Cfg>
+    static constexpr Windows windows() {
+        constexpr uint32_t PIXEL = 4 * Cfg::Ct, ROW = Cfg::W * PIXEL, IMG = Cfg::IMG_BYTES / 16;
+        Windows w{};
+        if (Cfg::STRIDE == 1) {
+            for (uint32_t y = 0; y < 3; ++y) {
+                const uint32_t row = (y - 1) * ROW;
+                w.start[3 * y] = row + 2 * IMG - PIXEL;
+                w.start[3 * y + 1] = row;
+                w.start[3 * y + 2] = row + IMG + PIXEL;
+            }
+            w.blocks = 9;
+            w.block_w = Cfg::Ct;
+        } else {
+            // Even rows for the middle; odd rows for the next one and, one output row (W / 2 pairs) up, the one
+            // before.  The pair before a pair comes from the image next to it.
+            const uint32_t before = IMG - 2 * PIXEL;
+            const uint32_t row[3] = {2 * IMG - ROW, 0, 2 * IMG};
+            for (uint32_t y = 0; y < 3; ++y) {
+                w.start[2 * y] = row[y] + before;
+                w.start[2 * y + 1] = row[y];
+            }
+            w.blocks = 6;
+            w.block_w = 2 * Cfg::Ct;
+        }
+        w.next_row = 32 * Cfg::STRIDE * PIXEL;
+        return w;
+    }
+
     // The activation matrix of `rows` tile rows; returns the base of the next ones.
     template <typename Cfg>
     FORCE_INLINE uint32_t tilize_windows(uint32_t base, uint32_t rows) {
-        constexpr uint32_t PIXEL = 4 * Cfg::Ct, W = Cfg::W, IMG = Cfg::IMG_BYTES / 16;
-        constexpr uint32_t BLOCK_W = Cfg::STRIDE == 1 ? Cfg::Ct : 2 * Cfg::Ct;
+        static constexpr Windows w = windows<Cfg>();
+        tilize(w, base, rows);
+        return base + rows * w.next_row;
+    }
+    static __attribute__((noinline)) void tilize(const Windows& w, uint32_t base, uint32_t rows) {
+        const uint32_t blocks = w.blocks, block_w = w.block_w;
         reconfig_data_format(CB_F, CB_F);
         pack_reconfig_data_format(CB_ACT);
-        cb_reserve_back(CB_ACT, rows * act_width<Cfg>());
-        fast_tilize_init(CB_F, BLOCK_W, CB_ACT);
-        for (uint32_t t = 0; t < rows; ++t) {
-            for (int32_t dy = -1; dy <= 1; ++dy) {
-                if constexpr (Cfg::STRIDE == 1) {
-                    for (int32_t dx = -1; dx <= 1; ++dx) {
-                        UNPACK((
-                            get_local_cb_interface(CB_F).fifo_rd_ptr =
-                                base + (dx == 0 ? 0 : (dx > 0 ? IMG : 2 * IMG)) +
-                                static_cast<uint32_t>(
-                                    (dy * static_cast<int32_t>(W) + dx) * static_cast<int32_t>(PIXEL))));
-                        fast_tilize_block(CB_F, BLOCK_W, CB_ACT);
-                        cb_push_back(CB_ACT, BLOCK_W);
-                    }
-                } else {
-                    // Even rows for dy 0; odd rows for dy +1 and, one output row (W / 2 pairs) up, for dy -1.
-                    for (int32_t pair = -1; pair <= 0; ++pair) {
-                        UNPACK((
-                            get_local_cb_interface(CB_F).fifo_rd_ptr =
-                                base + (dy == 0 ? 0 : 2 * IMG) + (pair < 0 ? IMG : 0) +
-                                static_cast<uint32_t>(
-                                    ((dy < 0 ? -static_cast<int32_t>(W / 2) : 0) + pair) * 2 *
-                                    static_cast<int32_t>(PIXEL))));
-                        fast_tilize_block(CB_F, BLOCK_W, CB_ACT);
-                        cb_push_back(CB_ACT, BLOCK_W);
-                    }
-                }
+        cb_reserve_back(CB_ACT, rows * blocks * block_w);
+        fast_tilize_init(CB_F, block_w, CB_ACT);
+        for (uint32_t t = 0; t < rows; ++t, base += w.next_row) {
+            for (uint32_t i = 0; i < blocks; ++i) {
+                UNPACK((get_local_cb_interface(CB_F).fifo_rd_ptr = base + w.start[i]));
+                fast_tilize_block(CB_F, block_w, CB_ACT);
+                cb_push_back(CB_ACT, block_w);
             }
-            base += 32 * Cfg::STRIDE * PIXEL;
         }
-        fast_tilize_uninit(CB_F, CB_ACT, BLOCK_W);
-        return base;
+        fast_tilize_uninit(CB_F, CB_ACT, block_w);
     }
 
     // One output subblock: h rows from activation row r on, columns [c, c + SUBBLOCK_W); its first residual tile.
