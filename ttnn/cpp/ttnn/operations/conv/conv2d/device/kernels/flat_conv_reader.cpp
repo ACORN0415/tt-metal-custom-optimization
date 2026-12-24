@@ -10,8 +10,14 @@
 struct Reader {
     const FlatRegion region;
 
+    template <typename Step>
+    FORCE_INLINE void run(uint32_t step) {
+        run_step<typename Step::Cfg>(step, Step::SRC_WT, Step::RES_WT);
+    }
+
+private:
     template <typename Cfg>
-    __attribute__((noinline)) void run(uint32_t step) {
+    __attribute__((noinline)) void run_step(uint32_t step, uint32_t src_wt, uint32_t res_wt) {
         constexpr uint32_t Ct = Cfg::Ct;
         const FlatGeometry g = flat_geometry(step);
         if (g.nt == 0) {
@@ -29,8 +35,8 @@ struct Reader {
         if (has_border) {
             clear_border(span, region.at<Cfg, CB_F>(), Cfg::SB);  // the barriers below cover it
         }
-        if constexpr (Cfg::KERNEL == 1 && Cfg::RES_WT != 0) {
-            read_residual<Cfg>(step, g);  // first: the compute kernel wants it before it frees any activation
+        if constexpr (Cfg::KERNEL == 1 && Cfg::HAS_RESIDUAL) {
+            read_residual<Cfg>(step, res_wt, g);  // first: the compute kernel wants it before it frees any activation
         }
 
         // This kernel's share of the input, a few rows per DRAM round trip, never across the end of the CB.
@@ -39,7 +45,7 @@ struct Reader {
             batch = rows - r < READ_ROWS ? rows - r : READ_ROWS;
             batch = SRC_CB_ROWS - cb_row < batch ? SRC_CB_ROWS - cb_row : batch;
             cb_reserve_back(CB_SRC, batch * Ct);
-            read_input_rows<Cfg>(step, r, batch, src + cb_row * Ct * TILE_BYTES);
+            read_input_rows<Cfg>(step, src_wt, r, batch, src + cb_row * Ct * TILE_BYTES);
             cb_row = cb_row + batch == SRC_CB_ROWS ? 0 : cb_row + batch;
             noc_async_read_barrier();
             push_tiles(CB_SRC, batch * Ct);
@@ -55,8 +61,8 @@ struct Reader {
             push_tiles(CB_READY_READER, 1);
         }
         if constexpr (Cfg::KERNEL == 3) {
-            if constexpr (Cfg::RES_WT != 0) {
-                read_residual<Cfg>(step, g);
+            if constexpr (Cfg::HAS_RESIDUAL) {
+                read_residual<Cfg>(step, res_wt, g);
             }
             const uint32_t f = region.at<Cfg, CB_F>();
             if constexpr (Cfg::STRIDE == 1) {
@@ -69,21 +75,21 @@ struct Reader {
     }
 
     template <typename Cfg>
-    FORCE_INLINE void read_residual(uint32_t step, const FlatGeometry& g) {
+    FORCE_INLINE void read_residual(uint32_t step, uint32_t res_wt, const FlatGeometry& g) {
         constexpr uint32_t KC = Cfg::KC, TILES = Cfg::template CB_TILES<CB_RESIDUAL>;
         const uint32_t address = step_arg(step, ARG_RES_ADDR);
         const uint32_t half0 = step_arg(step, ARG_RES_HALF0), k0 = step_arg(step, ARG_K0);
         uint32_t dst = region.at<Cfg, CB_RESIDUAL>();
         if (half0 % 2 == 0 && 2 * (k0 + KC) <= Cfg::OUT_HALVES) {  // whole tiles
             begin_read_tiles();
-            read_tiles(address, g.t0 * Cfg::RES_WT + half0 / 2 + k0, Cfg::RES_WT, g.nt, KC, dst);
+            read_tiles(address, g.t0 * res_wt + half0 / 2 + k0, res_wt, g.nt, KC, dst);
             noc_async_read_barrier();
             push_tiles(CB_RESIDUAL, TILES);
             return;
         }
         const auto res = TensorAccessor(accessor_args, address, TILE_BYTES);
         for (uint32_t r = 0; r < g.nt; ++r) {
-            const uint32_t row_page = (g.t0 + r) * Cfg::RES_WT;
+            const uint32_t row_page = (g.t0 + r) * res_wt;
             for (uint32_t c = 0; c < KC; ++c, dst += TILE_BYTES) {
                 const uint32_t out_half = 2 * (k0 + c), res_half = half0 + out_half;
                 const bool has_second = out_half + 1 < Cfg::OUT_HALVES;

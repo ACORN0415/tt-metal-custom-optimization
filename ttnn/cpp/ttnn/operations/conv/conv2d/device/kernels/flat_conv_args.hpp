@@ -24,7 +24,8 @@ constexpr uint32_t WEIGHT_AREA_TILES = get_compile_time_arg_val(3);  // the most
 constexpr uint32_t ACCESSOR_CT_ARGS = get_compile_time_arg_val(4);   // words of the (one) tensor accessor
 constexpr uint32_t ACCESSOR_CT_BASE = 5;                             // every tensor is a DRAM-interleaved bf16 TILE one
 constexpr uint32_t STEP_CT_BASE = ACCESSOR_CT_BASE + ACCESSOR_CT_ARGS;
-constexpr uint32_t CONFIG_CT_BASE = STEP_CT_BASE + NUM_STEPS;
+constexpr uint32_t STEP_CT_ARGS = 4;  // see run_steps
+constexpr uint32_t CONFIG_CT_BASE = STEP_CT_BASE + NUM_STEPS * STEP_CT_ARGS;
 constexpr uint32_t FLAT_UPSAMPLE = 2;  // the KERNEL of an upsample step
 // Weights and bias of a step arrive while the step before it still runs: consecutive steps keep them in two areas in
 // turn, at the start of the region.
@@ -48,7 +49,7 @@ enum FlatCb : uint32_t {
 // Must match FlatConfig in conv2d_flat_program_factory.cpp.
 template <uint32_t C>
 struct Config {
-    static constexpr uint32_t WORDS = 21 + NUM_FLAT_CBS;
+    static constexpr uint32_t WORDS = 18 + NUM_FLAT_CBS;
     template <uint32_t I>
     static constexpr uint32_t arg = get_compile_time_arg_val(CONFIG_CT_BASE + C * WORDS + I);
 
@@ -59,24 +60,22 @@ struct Config {
     static constexpr uint32_t W = arg<4>;
     static constexpr uint32_t F_BYTES = arg<5>;    // stride 2: bytes of F, in front of the images
     static constexpr uint32_t IMG_BYTES = arg<6>;  // bytes of one image
-    static constexpr uint32_t SRC_WT = arg<7>;     // input width in tiles
     // The channel window starts / ends in the middle of a tile: the other half belongs to someone else, read zeros.
-    static constexpr bool SKIP_FIRST_HALF = arg<8> != 0;
-    static constexpr bool SKIP_LAST_HALF = arg<9> != 0;
-    static constexpr uint32_t RES_WT = arg<10>;      // residual width in tiles, 0: no residual
-    static constexpr uint32_t OUT_HALVES = arg<11>;  // output channels / 16, rounded up
-    static constexpr uint32_t KT = arg<12>;          // output (and weight) width in tiles
-    static constexpr uint32_t KC = arg<13>;          // output tile columns per core
-    static constexpr uint32_t DST_WT = arg<14>;      // output tensor width in tiles
-    static constexpr uint32_t SUBBLOCK_W = arg<15>;
-    static constexpr uint32_t SUBBLOCK_H = arg<16>;
-    static constexpr uint32_t CHUNK_ROWS = arg<17>;  // tile rows tilized before they are multiplied
-    static constexpr uint32_t SLICES = arg<18>;      // weight slices; semaphore ids 0..
-    static constexpr bool HAS_BIAS = (arg<19> & 1) != 0;
-    static constexpr bool HAS_ACTIVATION = (arg<19> & 2) != 0;
-    static constexpr uint32_t SCALE_W = arg<20>;  // FLAT_UPSAMPLE: pixels written per pixel read
+    static constexpr bool SKIP_FIRST_HALF = (arg<7> & 1) != 0;
+    static constexpr bool SKIP_LAST_HALF = (arg<7> & 2) != 0;
+    static constexpr uint32_t OUT_HALVES = arg<8>;  // output channels / 16, rounded up
+    static constexpr uint32_t KT = arg<9>;          // output (and weight) width in tiles
+    static constexpr uint32_t KC = arg<10>;         // output tile columns per core
+    static constexpr uint32_t SUBBLOCK_W = arg<11>;
+    static constexpr uint32_t SUBBLOCK_H = arg<12>;
+    static constexpr uint32_t CHUNK_ROWS = arg<13>;  // tile rows tilized before they are multiplied
+    static constexpr uint32_t SLICES = arg<14>;      // weight slices; semaphore ids 0..
+    static constexpr bool HAS_BIAS = (arg<15> & 1) != 0;
+    static constexpr bool HAS_ACTIVATION = (arg<15> & 2) != 0;
+    static constexpr uint32_t SCALE_W = arg<16>;  // FLAT_UPSAMPLE: pixels written per pixel read
+    static constexpr bool HAS_RESIDUAL = arg<17> != 0;
     template <uint32_t CB>
-    static constexpr uint32_t CB_TILES = arg<21 + CB>;
+    static constexpr uint32_t CB_TILES = arg<18 + CB>;
     // Place of a circular buffer, in tiles from the end of the weight areas: in the order of FlatCb, except that
     // weights and bias are in the areas.
     template <uint32_t CB>
@@ -213,7 +212,7 @@ inline void set_up_circular_buffers(uint32_t region, uint32_t step) {
     if constexpr (Cfg::HAS_BIAS) {
         set(CB_BIAS, weights + Cfg::template CB_TILES<CB_WEIGHTS> * TILE, Cfg::template CB_TILES<CB_BIAS>);
     }
-    if constexpr (Cfg::RES_WT != 0) {
+    if constexpr (Cfg::HAS_RESIDUAL) {
         set(CB_RESIDUAL, others + Cfg::template cb_start<CB_RESIDUAL>() * TILE, Cfg::template CB_TILES<CB_RESIDUAL>);
     }
 #else
@@ -223,13 +222,21 @@ inline void set_up_circular_buffers(uint32_t region, uint32_t step) {
 #endif
 #endif
 
+// A step: its configuration, and the widths in tiles of the tensors it reads and writes.  Those are no part of the
+// configuration: the steps that differ in nothing else share their code.
 template <uint32_t STEP>
-using StepConfig = Config<get_compile_time_arg_val(STEP_CT_BASE + STEP)>;
+struct Step {
+    static constexpr uint32_t BASE = STEP_CT_BASE + STEP * STEP_CT_ARGS;
+    using Cfg = Config<get_compile_time_arg_val(BASE)>;
+    static constexpr uint32_t SRC_WT = get_compile_time_arg_val(BASE + 1);
+    static constexpr uint32_t RES_WT = get_compile_time_arg_val(BASE + 2);
+    static constexpr uint32_t DST_WT = get_compile_time_arg_val(BASE + 3);
+};
 
-// run<Config<c>>(step) for every step, c being its configuration.
+// run<Step<s>>(s) for every step.
 template <typename Kernel>
 FORCE_INLINE void run_steps(Kernel& kernel) {
     [&]<uint32_t... S>(std::integer_sequence<uint32_t, S...>) {
-        (kernel.template run<StepConfig<S>>(S), ...);
+        (kernel.template run<Step<S>>(S), ...);
     }(std::make_integer_sequence<uint32_t, NUM_STEPS>{});
 }

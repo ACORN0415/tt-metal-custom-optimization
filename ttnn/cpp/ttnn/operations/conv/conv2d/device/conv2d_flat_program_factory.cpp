@@ -220,10 +220,8 @@ uint32_t weight_slices(const Conv2dFlatStep& step, const Conv2dFlatLayout& l) {
 }
 
 // The compile-time words of a step: Config in kernels/flat_conv_args.hpp.
-std::vector<uint32_t> config_of(
-    const Conv2dFlatStep& step, const Conv2dFlatLayout& l, const std::vector<Tensor>& tensors) {
+std::vector<uint32_t> config_of(const Conv2dFlatStep& step, const Conv2dFlatLayout& l) {
     constexpr uint32_t TW = tt::constants::TILE_WIDTH;
-    auto width = [&](uint32_t tensor) -> uint32_t { return tensors[tensor].padded_shape()[-1] / TW; };
     const uint32_t first_half = step.input_channel_offset % TW;
     return {
         step.kernel,
@@ -233,20 +231,17 @@ std::vector<uint32_t> config_of(
         step.input_width,
         l.f_bytes,
         l.image_bytes,
-        width(step.input),
-        first_half != 0,
-        (first_half + step.in_channels) % TW != 0,
-        step.residual.has_value() ? width(*step.residual) : 0,
+        (first_half != 0 ? 1u : 0u) | ((first_half + step.in_channels) % TW != 0 ? 2u : 0u),
         tt::div_up(step.out_channels, 16),
         l.groups * l.cols,
         l.cols,
-        width(step.output),
         l.subblock_w,
         l.subblock_h,
         l.chunk_rows,
         weight_slices(step, l),
         (step.bias.has_value() ? 1u : 0u) | (step.activation.has_value() ? 2u : 0u),
         step.scale_w,
+        step.residual.has_value(),
         l.cb_src_tiles,
         l.cb_f_tiles,
         l.cb_ready_tiles,
@@ -292,7 +287,9 @@ uint64_t conv2d_flat_l1_bytes(const Conv2dFlatParams& params, const Conv2dFlatIn
     return program_l1(layouts).second;
 }
 
-constexpr uint32_t FLAT_CODE_UNIT_BYTES = 5 * 1024;
+// Rather low: a program that turns out too large is launched again without its last steps (launch_flat_steps), but one
+// that could have held more is not noticed.
+constexpr uint32_t FLAT_CODE_UNIT_BYTES = 4608;
 
 uint32_t conv2d_flat_max_code(tt::tt_metal::distributed::MeshDevice* device) {
     if (device->arch() == tt::ARCH::WORMHOLE_B0) {
@@ -311,7 +308,7 @@ uint32_t conv2d_flat_code(const Conv2dFlatParams& params, const Conv2dFlatInputs
     std::vector<std::vector<uint32_t>> configs;
     for (const auto& step : params.steps) {
         const CoreCoord grid = tensors.tensors[step.input].device()->compute_with_storage_grid_size();
-        auto config = config_of(step, layout_of(step, grid), tensors.tensors);
+        auto config = config_of(step, layout_of(step, grid));
         if (std::find(configs.begin(), configs.end(), config) == configs.end()) {
             configs.push_back(std::move(config));
         }
@@ -333,7 +330,7 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
     for (const auto& step : args.steps) {
         const auto& l = layouts.emplace_back(layout_of(step, grid));
         grid_rows = std::max(grid_rows, l.groups * l.group_grid_rows);
-        auto config = config_of(step, l, tensors);
+        auto config = config_of(step, l);
         const auto it = std::find(configs.begin(), configs.end(), config);
         config_index.push_back(it - configs.begin());
         if (it == configs.end()) {
@@ -361,7 +358,8 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
             .page_size = FLAT_TILE_BYTES});
     }
     desc.cbs.push_back(std::move(cbs));
-    // Two sets for the weight slices, then SEM_FINISHED, SEM_STEP, SEM_INPUT and SEM_BORDER (kernels/flat_conv_common.hpp).
+    // Two sets for the weight slices, then SEM_FINISHED, SEM_STEP, SEM_INPUT and SEM_BORDER
+    // (kernels/flat_conv_common.hpp).
     for (uint32_t id = 0; id < 2 * FLAT_MAX_WEIGHT_SLICES / 4 + 4; ++id) {
         desc.semaphores.push_back(SemaphoreDescriptor{.id = id, .core_ranges = all_cores, .initial_value = 0});
     }
@@ -375,7 +373,13 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
         weight_area_tiles,
         static_cast<uint32_t>(accessor.size())};
     compile_time_args.insert(compile_time_args.end(), accessor.begin(), accessor.end());
-    compile_time_args.insert(compile_time_args.end(), config_index.begin(), config_index.end());
+    auto width = [&](uint32_t tensor) -> uint32_t { return tensors[tensor].padded_shape()[-1] / TW; };
+    for (size_t s = 0; s < args.steps.size(); ++s) {  // Step in kernels/flat_conv_args.hpp
+        const auto& step = args.steps[s];
+        compile_time_args.insert(
+            compile_time_args.end(),
+            {config_index[s], width(step.input), step.residual ? width(*step.residual) : 0, width(step.output)});
+    }
     for (const auto& config : configs) {
         compile_time_args.insert(compile_time_args.end(), config.begin(), config.end());
     }

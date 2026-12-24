@@ -21,8 +21,14 @@
 struct Compute {
     const uint32_t region = cb_region_start();
 
+    template <typename Step>
+    FORCE_INLINE void run(uint32_t step) {
+        run_step<typename Step::Cfg>(step);
+    }
+
+private:
     template <typename Cfg>
-    __attribute__((noinline)) void run(uint32_t step) {
+    __attribute__((noinline)) void run_step(uint32_t step) {
         constexpr uint32_t KERNEL = Cfg::KERNEL, KC = Cfg::KC, CHUNK_ROWS = Cfg::CHUNK_ROWS;
         constexpr uint32_t SUBBLOCK_H = Cfg::SUBBLOCK_H, SUBBLOCK_W = Cfg::SUBBLOCK_W;
         constexpr uint32_t ACT = KERNEL == 1 ? CB_SRC : CB_ACT;
@@ -90,7 +96,6 @@ struct Compute {
         }
     }
 
-private:
     // One activation tile row: 3 window rows of 3 blocks of Ct tiles (stride 1), or of 2 blocks of 2 * Ct (stride 2:
     // pixel pairs; the first Ct tiles of a window row are window column -2 and are never multiplied).
     template <typename Cfg>
@@ -246,7 +251,8 @@ private:
                 matmul_block(ACT, CB_WEIGHTS, r * ACT_W + y * WINDOW_ROW_W + k, weight, 0, false, SUBBLOCK_W, h, ACT_W);
             }
         }
-        finish_subblock(Subblock{h, SUBBLOCK_W, KC, c, residual, Cfg::HAS_BIAS, Cfg::HAS_ACTIVATION, Cfg::RES_WT != 0});
+        finish_subblock(
+            Subblock{h, SUBBLOCK_W, KC, c, residual, Cfg::HAS_BIAS, Cfg::HAS_ACTIVATION, Cfg::HAS_RESIDUAL});
     }
 
     // Bias, activation and residual of the subblock in DST, then pack it.

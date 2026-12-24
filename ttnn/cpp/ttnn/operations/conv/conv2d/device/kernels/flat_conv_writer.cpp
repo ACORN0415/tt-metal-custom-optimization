@@ -12,7 +12,7 @@ struct Writer {
 
     // Up to where the compute kernel has what it needs.
     template <typename Cfg>
-    __attribute__((noinline)) void begin(uint32_t step) {
+    __attribute__((noinline)) void begin(uint32_t step, uint32_t src_wt) {
         const FlatGeometry g = flat_geometry(step);
         wait_for_step(step);
         if (g.nt == 0) {
@@ -24,7 +24,11 @@ struct Writer {
         const uint32_t reader_rows = step_arg(step, ARG_READER_ROWS);
         if (reader_rows < g.nv) {
             read_input_rows<Cfg>(
-                step, reader_rows, g.nv - reader_rows, region.at<Cfg, CB_SRC>() + reader_rows * Cfg::Ct * TILE_BYTES);
+                step,
+                src_wt,
+                reader_rows,
+                g.nv - reader_rows,
+                region.at<Cfg, CB_SRC>() + reader_rows * Cfg::Ct * TILE_BYTES);
             noc_async_read_barrier();
             *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_INPUT)) = step + 1;
         }
@@ -91,10 +95,10 @@ struct Writer {
     }
 
     template <typename Cfg>
-    __attribute__((noinline)) void end(uint32_t step) {
+    __attribute__((noinline)) void end(uint32_t step, uint32_t dst_wt) {
         const FlatGeometry g = flat_geometry(step);
         if (g.nt > 0) {
-            write_output<Cfg>(step, g);
+            write_output<Cfg>(step, dst_wt, g);
         }
         // Output tiles and the next step's weights have landed.
         noc_async_write_barrier();
@@ -122,11 +126,11 @@ private:
 
     // Subblocks in the order the compute kernel packs them.
     template <typename Cfg>
-    FORCE_INLINE void write_output(uint32_t step, const FlatGeometry& g) {
+    FORCE_INLINE void write_output(uint32_t step, uint32_t dst_wt, const FlatGeometry& g) {
         constexpr uint32_t KC = Cfg::KC, SUBBLOCK_H = Cfg::SUBBLOCK_H, SUBBLOCK_W = Cfg::SUBBLOCK_W;
         const uint32_t out = step_arg(step, ARG_OUT_ADDR);
         begin_write_tiles();
-        const uint32_t first_page = g.t0 * Cfg::DST_WT + step_arg(step, ARG_OUT_C0) + step_arg(step, ARG_K0);
+        const uint32_t first_page = g.t0 * dst_wt + step_arg(step, ARG_OUT_C0) + step_arg(step, ARG_K0);
         const uint32_t cb_start = region.at<Cfg, CB_OUT>();
         const uint32_t cb_end = cb_start + Cfg::template CB_TILES<CB_OUT> * TILE_BYTES;
         uint32_t src = cb_start;
@@ -136,7 +140,7 @@ private:
                 const uint32_t h = chunk_end - r < SUBBLOCK_H ? chunk_end - r : SUBBLOCK_H;
                 for (uint32_t c = 0; c < KC; c += SUBBLOCK_W) {
                     cb_wait_front(CB_OUT, h * SUBBLOCK_W);
-                    write_tiles(out, first_page + r * Cfg::DST_WT + c, Cfg::DST_WT, h, SUBBLOCK_W, src);
+                    write_tiles(out, first_page + r * dst_wt + c, dst_wt, h, SUBBLOCK_W, src);
                     src += h * SUBBLOCK_W * TILE_BYTES;
                     noc_async_writes_flushed();
                     pop_tiles(CB_OUT, h * SUBBLOCK_W);
@@ -148,8 +152,8 @@ private:
         }
     }
 
-    // Tell the first core that this one is done with the step; it releases the next step once all are.  Both messages are
-    // the same in every step and nothing else uses their command buffers: after the first time only the request to
+    // Tell the first core that this one is done with the step; it releases the next step once all are.  Both messages
+    // are the same in every step and nothing else uses their command buffers: after the first time only the request to
     // send is written again.
     template <uint32_t CMD_BUF>
     static FORCE_INLINE void send_again() {
@@ -193,14 +197,15 @@ private:
 
 void kernel_main() {
     Writer writer;
-    writer.send_weights<StepConfig<0>>(0);
+    writer.send_weights<Step<0>::Cfg>(0);
     [&]<uint32_t... S>(std::integer_sequence<uint32_t, S...>) {
         auto run = [&]<uint32_t STEP>() {
-            writer.begin<StepConfig<STEP>>(STEP);
+            using Cfg = typename Step<STEP>::Cfg;
+            writer.begin<Cfg>(STEP, Step<STEP>::SRC_WT);
             if constexpr (STEP + 1 < NUM_STEPS) {
-                writer.send_weights<StepConfig<STEP + 1>>(STEP + 1);
+                writer.send_weights<typename Step<STEP + 1>::Cfg>(STEP + 1);
             }
-            writer.end<StepConfig<STEP>>(STEP);
+            writer.end<Cfg>(STEP, Step<STEP>::DST_WT);
         };
         (run.template operator()<S>(), ...);
     }(std::make_integer_sequence<uint32_t, NUM_STEPS>{});

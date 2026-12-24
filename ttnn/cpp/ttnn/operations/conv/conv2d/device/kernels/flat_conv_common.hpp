@@ -176,15 +176,15 @@ FORCE_INLINE void zero_half_tile(uint32_t dst, uint32_t half) {
     zero(dst + (2 + half) * FACE_BYTES, FACE_BYTES);
 }
 
-// Issue the reads of n input tile rows from row r (counted from v0) on.
+// Issue the reads of n input tile rows from row r (counted from v0) on, of a tensor src_wt tiles wide.
 template <typename Cfg>
-inline void read_input_rows(uint32_t step, uint32_t r, uint32_t n, uint32_t dst) {
+inline void read_input_rows(uint32_t step, uint32_t src_wt, uint32_t r, uint32_t n, uint32_t dst) {
     constexpr uint32_t Ct = Cfg::Ct, ROW_BYTES = Ct * TILE_BYTES;
     begin_read_tiles();
     read_tiles(
         step_arg(step, ARG_IN_ADDR),
-        (step_arg(step, ARG_V0) + r) * Cfg::SRC_WT + step_arg(step, ARG_IN_C0),
-        Cfg::SRC_WT,
+        (step_arg(step, ARG_V0) + r) * src_wt + step_arg(step, ARG_IN_C0),
+        src_wt,
         n,
         Ct,
         dst);
