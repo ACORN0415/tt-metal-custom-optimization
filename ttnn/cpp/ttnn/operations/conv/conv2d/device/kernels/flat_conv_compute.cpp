@@ -62,8 +62,7 @@ struct Compute {
                     cb_wait_front(CB_RESIDUAL, RESIDUAL_TILES);
                 }
             }
-            reconfig_data_format(CB_WEIGHTS, ACT);
-            pack_reconfig_data_format(CB_OUT);
+            finish_operation();
             for (uint32_t r = 0; r < rows; r += SUBBLOCK_H) {
                 const uint32_t h = rows - r < SUBBLOCK_H ? rows - r : SUBBLOCK_H;
                 cb_wait_front(ACT, (r + h) * ACT_W);
@@ -99,11 +98,19 @@ private:
         return get_local_cb_interface(cb).fifo_limit - get_local_cb_interface(cb).fifo_size;
     }
 
+    // Between two operations nothing has to be reconfigured, because every CB has the same format and tile size.  But
+    // the unpacker, the math engine and the packer must be done with the last one before the next one's init changes
+    // their registers.
+    static FORCE_INLINE void finish_operation() {
+        UNPACK((TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::UNPACK)));
+        MATH((TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::MATH | p_stall::WAIT_SFPU)));
+        PACK((TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::PACK | p_stall::THCON)));
+    }
+
     // Untilize the input tile rows into CB_F and wait until the data-movement kernels have made their images of it.
     template <uint32_t Ct>
     static FORCE_INLINE void untilize_to_images(uint32_t rows) {
-        reconfig_data_format(CB_SRC, CB_SRC);
-        pack_reconfig_data_format(CB_F);
+        finish_operation();
         compute_kernel_lib::untilize<Ct, CB_SRC, CB_F>(rows);
         cb_wait_front(CB_READY_READER, 1);
         cb_wait_front(CB_READY_WRITER, 1);
@@ -117,8 +124,7 @@ private:
 
     // Upsample: the output image, `rows` tile rows of `width` tiles at the start of CB_ACT, straight into CB_OUT.
     static __attribute__((noinline)) void tilize_output(uint32_t rows, uint32_t width) {
-        reconfig_data_format(CB_ACT, CB_ACT);
-        pack_reconfig_data_format(CB_OUT);
+        finish_operation();
         fast_tilize_init(CB_ACT, width, CB_OUT);
         for (uint32_t t = 0; t < rows; ++t) {
             cb_reserve_back(CB_OUT, width);
@@ -198,8 +204,7 @@ private:
     }
     static __attribute__((noinline)) void tilize(const Windows& w, uint32_t base, uint32_t rows) {
         const uint32_t blocks = w.blocks, block_w = w.block_w;
-        reconfig_data_format(CB_F, CB_F);
-        pack_reconfig_data_format(CB_ACT);
+        finish_operation();
         cb_reserve_back(CB_ACT, rows * blocks * block_w);
         fast_tilize_init(CB_F, block_w, CB_ACT);
         for (uint32_t t = 0; t < rows; ++t, base += w.next_row) {
