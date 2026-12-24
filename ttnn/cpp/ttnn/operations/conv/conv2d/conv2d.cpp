@@ -1746,6 +1746,120 @@ Conv2dResultWithOptions conv2d_with_residual(
                 return_weights_and_bias);
         }
     }
+    // Stem conv on a host image (few channels, so kh * kw * C fits a tile or two): im2col on the host and one
+    // interleaved matmul, instead of a sliding-window conv whose activation reads are 6-24-byte sticks.  ttsim,
+    // 20 cores, YOLOv8n stem 3->16 @320 3x3/s2: 16.7k clocks for the folded conv (patch 19).
+    // TT_CONV_STEM_HOST_IM2COL=0 disables.
+    {
+        const char* env = std::getenv("TT_CONV_STEM_HOST_IM2COL");
+        const uint32_t k = in_channels * kernel_size[0] * kernel_size[1];
+        const uint32_t k_padded = tt::round_up(k, tt::constants::TILE_WIDTH);
+        const auto& ws = weight_arg.logical_shape();
+        const bool host_weights = !is_device_tensor(weight_arg) && weight_arg.layout() == Layout::ROW_MAJOR &&
+                                  ws.rank() == 4 && ws[0] == out_channels && ws[1] == in_channels &&
+                                  ws[2] == kernel_size[0] && ws[3] == kernel_size[1];
+        const bool device_weights = is_device_tensor(weight_arg) && weight_arg.layout() == Layout::TILE &&
+                                    ws.rank() == 4 && ws[0] == 1 && ws[1] == 1 && ws[2] == k_padded &&
+                                    ws[3] == out_channels;
+        if ((env == nullptr || std::string_view(env) != "0") && !is_device_tensor(input_arg) &&
+            input_arg.layout() == Layout::ROW_MAJOR &&
+            (input_arg.dtype() == DataType::BFLOAT16 || input_arg.dtype() == DataType::FLOAT32) &&
+            input_arg.logical_shape().volume() == (uint64_t)batch_size * input_height * input_width * in_channels &&
+            groups == 1 && dilation[0] == 1 && dilation[1] == 1 && in_channels <= 4 && k_padded <= 64 &&
+            conv_config_.value_or(Conv2dConfig()).padding_mode ==
+                operations::sliding_window::PaddingMode::Zeros &&
+            (kernel_size[0] > 1 || kernel_size[1] > 1) && !residual_arg.has_value() &&
+            !output_tensor.has_value() && memory_config.has_value() && memory_config->is_dram() &&
+            !memory_config->is_sharded() && (host_weights || device_weights) &&
+            (!bias_arg.has_value() || !is_device_tensor(*bias_arg) ||
+             bias_arg->layout() == Layout::TILE)) {
+            const auto padding_n4 = operations::sliding_window::get_pair_n4_padding(padding);
+            auto [oh, ow] = operations::conv::calculate_output_image_size(
+                {input_height, input_width}, kernel_size, stride, padding_n4, dilation);
+            const Conv2dConfig conv_config = conv_config_.value_or(Conv2dConfig());
+            const DataType out_dtype = dtype.value_or(input_arg.dtype());
+            Tensor a = operations::conv::im2col_host_input_nhwc(
+                input_arg, kernel_size, stride, padding_n4, batch_size, input_height, input_width, in_channels, k_padded);
+            a = ttnn::to_device(ttnn::to_layout(a, Layout::TILE), device, ttnn::DRAM_MEMORY_CONFIG);
+            Tensor w = weight_arg;
+            if (host_weights) {
+                w = ttnn::to_device(
+                    ttnn::to_layout(operations::conv::im2col_host_weights(weight_arg, k_padded), Layout::TILE),
+                    device,
+                    ttnn::DRAM_MEMORY_CONFIG);
+                if (conv_config.weights_dtype.has_value() && *conv_config.weights_dtype != w.dtype()) {
+                    w = ttnn::typecast(w, *conv_config.weights_dtype);
+                }
+            }
+            // The matmul is a 1x1 conv of the im2col'ed image: conv2d_flat, if it covers this one, else ttnn::linear.
+            const bool host_bias = bias_arg.has_value() && !is_device_tensor(*bias_arg);
+            std::optional<Tensor> b = bias_arg.has_value() ? std::optional<Tensor>(*bias_arg) : std::nullopt;
+            if (host_bias) {
+                b = ttnn::to_device(
+                    ttnn::to_layout(operations::conv::flat_host_bias(*b, out_channels), Layout::TILE),
+                    device,
+                    ttnn::DRAM_MEMORY_CONFIG);
+                if (b->dtype() != w.dtype()) {
+                    b = ttnn::typecast(*b, w.dtype());
+                }
+            }
+            if (auto flat = try_conv2d_flat(
+                    a,
+                    w,
+                    device,
+                    k_padded,
+                    out_channels,
+                    batch_size,
+                    oh,
+                    ow,
+                    {1, 1},
+                    {1, 1},
+                    std::array<uint32_t, 2>{0, 0},
+                    {1, 1},
+                    1,
+                    dtype,
+                    b,
+                    conv_config,
+                    compute_config_,
+                    memory_config,
+                    slice_config_,
+                    std::nullopt,
+                    std::nullopt,
+                    0,
+                    0,
+                    0)) {
+                return result_to_result_with_options(
+                    Result{flat->output, oh, ow, w, b}, return_output_dim, return_weights_and_bias);
+            }
+            if (b.has_value() && is_flat_conv_bias(*b, out_channels)) {
+                b = ttnn::to_device(
+                    ttnn::to_layout(
+                        operations::conv::first_row_host(
+                            ttnn::to_layout(ttnn::from_device(*b), Layout::ROW_MAJOR)),
+                        Layout::TILE),
+                    device,
+                    ttnn::DRAM_MEMORY_CONFIG);
+            }
+            const DeviceComputeKernelConfig compute_config = compute_config_.value_or(
+                operations::conv::get_conv_default_compute_kernel_config(device, input_arg.dtype(), w.dtype()));
+            const auto g = device->compute_with_storage_grid_size();
+            Tensor out = ttnn::linear(
+                a,
+                w,
+                b,
+                false,
+                false,
+                *memory_config,
+                out_dtype,
+                std::nullopt,
+                conv_config.activation,
+                compute_config,
+                CoreGrid(g.x, g.y));
+            a.deallocate(/*force*/ true);
+            return result_to_result_with_options(
+                Result{out, oh, ow, w, b}, return_output_dim, return_weights_and_bias);
+        }
+    }
     // The other paths take whole tensors, and know nothing of weights prepared for the flat conv.
     std::optional<ttnn::Tensor> input_slice, residual_slice, host_weights, host_bias;
     if (input_channel_offset.has_value() &&
@@ -1783,78 +1897,6 @@ Conv2dResultWithOptions conv2d_with_residual(
         host_bias.has_value() ? std::optional<const ttnn::Tensor>(*host_bias) : bias_arg;
     const std::optional<const ttnn::Tensor> residual_tensor =
         residual_slice.has_value() ? std::optional<const ttnn::Tensor>(*residual_slice) : residual_arg;
-    // Stem conv on a host image (few channels, so kh * kw * C fits a tile or two): im2col on the host and one
-    // interleaved matmul, instead of a sliding-window conv whose activation reads are 6-24-byte sticks.  ttsim,
-    // 20 cores, YOLOv8n stem 3->16 @320 3x3/s2: 16.7k clocks for the folded conv (patch 19).
-    // TT_CONV_STEM_HOST_IM2COL=0 disables.
-    {
-        const char* env = std::getenv("TT_CONV_STEM_HOST_IM2COL");
-        const uint32_t k = in_channels * kernel_size[0] * kernel_size[1];
-        const uint32_t k_padded = tt::round_up(k, tt::constants::TILE_WIDTH);
-        const auto& ws = weight_tensor.logical_shape();
-        const bool host_weights = !is_device_tensor(weight_tensor) && weight_tensor.layout() == Layout::ROW_MAJOR &&
-                                  ws.rank() == 4 && ws[0] == out_channels && ws[1] == in_channels &&
-                                  ws[2] == kernel_size[0] && ws[3] == kernel_size[1];
-        const bool device_weights = is_device_tensor(weight_tensor) && weight_tensor.layout() == Layout::TILE &&
-                                    ws.rank() == 4 && ws[0] == 1 && ws[1] == 1 && ws[2] == k_padded &&
-                                    ws[3] == out_channels;
-        if ((env == nullptr || std::string_view(env) != "0") && !is_device_tensor(input_tensor) &&
-            input_tensor.layout() == Layout::ROW_MAJOR &&
-            (input_tensor.dtype() == DataType::BFLOAT16 || input_tensor.dtype() == DataType::FLOAT32) &&
-            input_tensor.logical_shape().volume() == (uint64_t)batch_size * input_height * input_width * in_channels &&
-            groups == 1 && dilation[0] == 1 && dilation[1] == 1 && in_channels <= 4 && k_padded <= 64 &&
-            conv_config_.value_or(Conv2dConfig()).padding_mode ==
-                operations::sliding_window::PaddingMode::Zeros &&
-            (kernel_size[0] > 1 || kernel_size[1] > 1) && !residual_tensor.has_value() &&
-            !output_tensor.has_value() && memory_config.has_value() && memory_config->is_dram() &&
-            !memory_config->is_sharded() && (host_weights || device_weights) &&
-            (!bias_tensor.has_value() || !is_device_tensor(*bias_tensor) ||
-             bias_tensor->layout() == Layout::TILE)) {
-            const auto padding_n4 = operations::sliding_window::get_pair_n4_padding(padding);
-            auto [oh, ow] = operations::conv::calculate_output_image_size(
-                {input_height, input_width}, kernel_size, stride, padding_n4, dilation);
-            const Conv2dConfig conv_config = conv_config_.value_or(Conv2dConfig());
-            const DataType out_dtype = dtype.value_or(input_tensor.dtype());
-            Tensor a = operations::conv::im2col_host_input_nhwc(
-                input_tensor, kernel_size, stride, padding_n4, batch_size, input_height, input_width, in_channels, k_padded);
-            a = ttnn::to_device(ttnn::to_layout(a, Layout::TILE), device, ttnn::DRAM_MEMORY_CONFIG);
-            Tensor w = weight_tensor;
-            if (host_weights) {
-                w = ttnn::to_device(
-                    ttnn::to_layout(operations::conv::im2col_host_weights(weight_tensor, k_padded), Layout::TILE),
-                    device,
-                    ttnn::DRAM_MEMORY_CONFIG);
-                if (conv_config.weights_dtype.has_value() && *conv_config.weights_dtype != w.dtype()) {
-                    w = ttnn::typecast(w, *conv_config.weights_dtype);
-                }
-            }
-            std::optional<Tensor> b = bias_tensor.has_value() ? std::optional<Tensor>(*bias_tensor) : std::nullopt;
-            if (b.has_value() && !is_device_tensor(*b)) {
-                b = ttnn::to_device(ttnn::to_layout(*b, Layout::TILE), device, ttnn::DRAM_MEMORY_CONFIG);
-                if (b->dtype() != w.dtype()) {
-                    b = ttnn::typecast(*b, w.dtype());
-                }
-            }
-            const DeviceComputeKernelConfig compute_config = compute_config_.value_or(
-                operations::conv::get_conv_default_compute_kernel_config(device, input_tensor.dtype(), w.dtype()));
-            const auto g = device->compute_with_storage_grid_size();
-            Tensor out = ttnn::linear(
-                a,
-                w,
-                b,
-                false,
-                false,
-                *memory_config,
-                out_dtype,
-                std::nullopt,
-                conv_config.activation,
-                compute_config,
-                CoreGrid(g.x, g.y));
-            a.deallocate(/*force*/ true);
-            return result_to_result_with_options(
-                Result{out, oh, ow, w, b}, return_output_dim, return_weights_and_bias);
-        }
-    }
     auto finish = [&](Result r) {
         if (output_tensor.has_value()) {
             TT_FATAL(
