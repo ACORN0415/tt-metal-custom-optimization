@@ -1295,8 +1295,10 @@ void run_flat_step(
     sequence.params.compute_kernel_config = compute_config;
     const size_t tensors_before = sequence.inputs.tensors.size();
     append();
-    if (steps.size() > 1 && ttnn::prim::conv2d_flat_code(sequence.params, sequence.inputs) >
-                                ttnn::prim::CONV2D_FLAT_MAX_CODE) {
+    if (steps.size() > 1 &&
+        (ttnn::prim::conv2d_flat_code(sequence.params, sequence.inputs) > ttnn::prim::CONV2D_FLAT_MAX_CODE ||
+         ttnn::prim::conv2d_flat_l1_bytes(sequence.params, sequence.inputs) >
+             ttnn::operations::core::available_program_l1_capacity(t.input.device()))) {
         steps.pop_back();
         sequence.inputs.tensors.resize(tensors_before, t.input);
         run_flat_sequence();

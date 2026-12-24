@@ -2,63 +2,63 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Conv2dFlatProgramFactory writer: weights and bias (read by a few cores of the group, a slice each, and multicast),
-// the images of flat_conv_common.hpp that belong to this kernel (stride 1: column -1; stride 2: the odd rows), and
+// Conv2dFlatProgramFactory writer: weights and bias (read by a few cores of the group, a slice each, and multicast; a
+// step ahead), a share of the input tile rows, the images of flat_conv_common.hpp that belong to this kernel (stride 1: column -1; stride 2: the odd rows), and
 // the output tiles as the compute kernel produces them.
 #include "ttnn/cpp/ttnn/operations/conv/conv2d/device/kernels/flat_conv_common.hpp"
 
 struct Writer {
     const uint32_t region = cb_region_start();
 
+    // Up to where the compute kernel has what it needs.
     template <typename Cfg>
-    __attribute__((noinline)) void run(uint32_t step) {
-        constexpr uint32_t Ct = Cfg::Ct, KC = Cfg::KC;
+    __attribute__((noinline)) void begin(uint32_t step) {
+        set_up_circular_buffers<Cfg>(region, step);
         const FlatGeometry g = flat_geometry(step);
         wait_for_step(step);
-        set_up_circular_buffers<Cfg>(region);
-        send_weights<Cfg>(step);
-        if (g.nt > 0) {
-            if constexpr (Cfg::KERNEL == 3) {
-                const uint32_t f = get_read_ptr(CB_F);
-                if constexpr (Cfg::STRIDE == 1) {
-                    make_image_stride1<Cfg, true>(g, f, f + 2 * Cfg::IMG_BYTES);
-                } else {
-                    make_images_stride2<Cfg, 1>(
-                        g, f, f + Cfg::F_BYTES + 2 * Cfg::IMG_BYTES, f + Cfg::F_BYTES + 3 * Cfg::IMG_BYTES);
-                }
-                cb_reserve_back(CB_READY_WRITER, 1);
-                cb_push_back(CB_READY_WRITER, 1);
-            }
-            for (uint32_t s = 0; s < Cfg::SLICES; ++s) {
-                noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(s)), step + 1);
-            }
-            cb_reserve_back(CB_WEIGHTS, Cfg::WEIGHT_ROWS * KC);
-            cb_push_back(CB_WEIGHTS, Cfg::WEIGHT_ROWS * KC);
-            if constexpr (Cfg::HAS_BIAS) {
-                cb_reserve_back(CB_BIAS, KC);
-                cb_push_back(CB_BIAS, KC);
-            }
-            write_output<Cfg>(step, g);
+        if (g.nt == 0) {
+            return;
         }
-        if (step + 1 < NUM_STEPS) {
-            finish_step(step);
+        if constexpr (Cfg::KERNEL == 1) {
+            push_weights<Cfg>(step);  // it multiplies the first rows as soon as they arrive
+        }
+        const uint32_t reader_rows = step_arg(step, ARG_READER_ROWS);
+        if (reader_rows < g.nv) {
+            read_input_rows<Cfg>(
+                step, reader_rows, g.nv - reader_rows, get_write_ptr(CB_SRC) + reader_rows * Cfg::Ct * TILE_BYTES);
+            noc_async_read_barrier();
+            *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_INPUT)) = step + 1;
+        }
+        if constexpr (Cfg::KERNEL == 3) {
+            const uint32_t f = get_read_ptr(CB_F);
+            if constexpr (Cfg::STRIDE == 1) {
+                make_image_stride1<Cfg, true>(g, f, f + 2 * Cfg::IMG_BYTES);
+            } else {
+                make_images_stride2<Cfg, 1>(
+                    g, f, f + Cfg::F_BYTES + 2 * Cfg::IMG_BYTES, f + Cfg::F_BYTES + 3 * Cfg::IMG_BYTES);
+            }
+            cb_reserve_back(CB_READY_WRITER, 1);
+            cb_push_back(CB_READY_WRITER, 1);
+            push_weights<Cfg>(step);
         }
     }
 
-    // Weights and bias: this core's slice from DRAM to all cores of its channel group.  The receivers' L1 is free
-    // (wait_for_step; before the first step, the program has only just started).
+    // Weights and bias: this core's slice from DRAM to all cores of its channel group.  Sent during the step before,
+    // whose own weights are in the other area; that of `step` was last used two steps ago, which every core has
+    // finished.  (Step 0: the program has only just started.)
     template <typename Cfg>
-    FORCE_INLINE void send_weights(uint32_t step) {
+    __attribute__((noinline)) void send_weights(uint32_t step) {
         constexpr uint32_t KC = Cfg::KC, SLICES = Cfg::SLICES;
         const uint32_t slice = step_arg(step, ARG_SLICE);
         if (slice >= SLICES) {
             return;
         }
         const uint32_t k0 = step_arg(step, ARG_K0), others = step_arg(step, ARG_OTHERS);
-        const uint32_t bias = get_write_ptr(CB_BIAS);
+        const uint32_t weights = region + step % NUM_WEIGHT_AREAS * WEIGHT_AREA_TILES * TILE_BYTES;
+        const uint32_t bias = weights + Cfg::template CB_TILES<CB_WEIGHTS> * TILE_BYTES;
         const auto w = TensorAccessor(accessor_args, step_arg(step, ARG_WEIGHTS_ADDR), TILE_BYTES);
         const uint32_t r0 = Cfg::WEIGHT_ROWS * slice / SLICES, r1 = Cfg::WEIGHT_ROWS * (slice + 1) / SLICES;
-        const uint32_t start = get_write_ptr(CB_WEIGHTS) + r0 * KC * TILE_BYTES;
+        const uint32_t start = weights + r0 * KC * TILE_BYTES;
         uint32_t dst = start;
         for (uint32_t r = r0; r < r1; ++r) {
             for (uint32_t c = 0; c < KC; ++c, dst += TILE_BYTES) {
@@ -73,7 +73,7 @@ struct Writer {
             }
         }
         noc_async_read_barrier();
-        const uint32_t semaphore = get_semaphore(slice);
+        const uint32_t semaphore = weight_semaphore(step, slice);
         *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(semaphore) = step + 1;
         if (others > 0) {
             const uint64_t group = get_noc_multicast_addr(
@@ -85,6 +85,34 @@ struct Writer {
             // The data must leave before the flag: on Blackhole they go through separate command FIFOs.
             noc_async_writes_flushed();
             noc_semaphore_set_multicast(semaphore, group | semaphore, others);
+        }
+    }
+
+    template <typename Cfg>
+    __attribute__((noinline)) void end(uint32_t step) {
+        const FlatGeometry g = flat_geometry(step);
+        if (g.nt > 0) {
+            write_output<Cfg>(step, g);
+        }
+        // Output tiles and the next step's weights have landed.
+        noc_async_write_barrier();
+        if (step + 1 < NUM_STEPS) {
+            finish_step(step);
+        }
+    }
+
+private:
+    template <typename Cfg>
+    FORCE_INLINE void push_weights(uint32_t step) {
+        for (uint32_t s = 0; s < Cfg::SLICES; ++s) {
+            noc_semaphore_wait_min(
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(weight_semaphore(step, s)), step + 1);
+        }
+        cb_reserve_back(CB_WEIGHTS, Cfg::WEIGHT_ROWS * Cfg::KC);
+        cb_push_back(CB_WEIGHTS, Cfg::WEIGHT_ROWS * Cfg::KC);
+        if constexpr (Cfg::HAS_BIAS) {
+            cb_reserve_back(CB_BIAS, Cfg::KC);
+            cb_push_back(CB_BIAS, Cfg::KC);
         }
     }
 
@@ -112,7 +140,6 @@ struct Writer {
                 }
             }
         }
-        noc_async_write_barrier();
     }
 
     // Tell the first core that this one is done with the step; it releases the next step once all are.
@@ -137,13 +164,20 @@ struct Writer {
             noc_semaphore_set_multicast(released, all, NUM_CORES - 1);
         }
     }
-
-    static constexpr auto accessor_args = TensorAccessorArgs<ACCESSOR_CT_BASE>();
 };
 
 void kernel_main() {
     Writer writer;
-    run_steps(writer);
-    noc_async_write_barrier();
+    writer.send_weights<StepConfig<0>>(0);
+    [&]<uint32_t... S>(std::integer_sequence<uint32_t, S...>) {
+        auto run = [&]<uint32_t STEP>() {
+            writer.begin<StepConfig<STEP>>(STEP);
+            if constexpr (STEP + 1 < NUM_STEPS) {
+                writer.send_weights<StepConfig<STEP + 1>>(STEP + 1);
+            }
+            writer.end<StepConfig<STEP>>(STEP);
+        };
+        (run.template operator()<S>(), ...);
+    }(std::make_integer_sequence<uint32_t, NUM_STEPS>{});
     noc_async_atomic_barrier();
 }

@@ -65,6 +65,8 @@ struct Conv2dFlatInputs {
 constexpr uint32_t CONV2D_FLAT_MAX_STEPS = 8;
 constexpr uint32_t CONV2D_FLAT_MAX_CODE = 6;
 uint32_t conv2d_flat_code(const Conv2dFlatParams& params, const Conv2dFlatInputs& tensors);
+// L1 of the program: with several steps, two sets of weights.
+uint64_t conv2d_flat_l1_bytes(const Conv2dFlatParams& params, const Conv2dFlatInputs& tensors);
 
 // How the work is split, and the L1 it takes.
 struct Conv2dFlatLayout {

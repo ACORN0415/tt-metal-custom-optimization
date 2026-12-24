@@ -20,10 +20,14 @@
 constexpr uint32_t NUM_STEPS = get_compile_time_arg_val(0);
 constexpr uint32_t NUM_CONFIGS = get_compile_time_arg_val(1);
 constexpr uint32_t NUM_CORES = get_compile_time_arg_val(2);         // of the program
-constexpr uint32_t ACCESSOR_CT_ARGS = get_compile_time_arg_val(3);  // words of the (one) tensor accessor
-constexpr uint32_t ACCESSOR_CT_BASE = 4;                            // every tensor is a DRAM-interleaved bf16 TILE one
+constexpr uint32_t WEIGHT_AREA_TILES = get_compile_time_arg_val(3);  // the most weights and bias of a step
+constexpr uint32_t ACCESSOR_CT_ARGS = get_compile_time_arg_val(4);   // words of the (one) tensor accessor
+constexpr uint32_t ACCESSOR_CT_BASE = 5;                             // every tensor is a DRAM-interleaved bf16 TILE one
 constexpr uint32_t STEP_CT_BASE = ACCESSOR_CT_BASE + ACCESSOR_CT_ARGS;
 constexpr uint32_t CONFIG_CT_BASE = STEP_CT_BASE + NUM_STEPS;
+// Weights and bias of a step arrive while the step before it still runs: consecutive steps keep them in two areas in
+// turn, at the start of the region.
+constexpr uint32_t NUM_WEIGHT_AREAS = NUM_STEPS > 1 ? 2 : 1;
 
 // Circular buffers, also the order in which a step lays them out.  Each has the same producer and the same consumer
 // RISC in every step: they keep their tile counts to themselves.
@@ -98,6 +102,7 @@ enum FlatStepArg : uint32_t {
     ARG_I0,  // stride 2: the images hold output rows [i0, i0 + in)
     ARG_IN,
     ARG_K0,  // first output tile column of this core
+    ARG_READER_ROWS,  // of the nv input tile rows, how many the reader reads; the writer reads the rest
     ARG_IN_ADDR,
     ARG_IN_C0,  // first input tile column read
     ARG_RES_ADDR,
@@ -146,16 +151,19 @@ constexpr uint32_t CB_ADDR_SHIFT = 0;
 #if defined(COMPILE_FOR_TRISC) && COMPILE_FOR_TRISC == 1  // the math RISC has no use for them
 FORCE_INLINE uint32_t cb_region_start() { return 0; }
 template <typename Cfg>
-FORCE_INLINE void set_up_circular_buffers(uint32_t) {}
+FORCE_INLINE void set_up_circular_buffers(uint32_t, uint32_t) {}
 #else
 FORCE_INLINE uint32_t cb_region_start() {
     return get_local_cb_interface(0).fifo_limit - get_local_cb_interface(0).fifo_size;
 }
 template <typename Cfg>
-inline void set_up_circular_buffers(uint32_t region) {
+inline void set_up_circular_buffers(uint32_t region, uint32_t step) {
     [&]<uint32_t... CB>(std::integer_sequence<uint32_t, CB...>) {
-        uint32_t addr = region;
+        constexpr uint32_t AREA = WEIGHT_AREA_TILES * (TILE_BYTES >> CB_ADDR_SHIFT);
+        uint32_t next = region + NUM_WEIGHT_AREAS * AREA;
+        uint32_t next_weight = region + step % NUM_WEIGHT_AREAS * AREA;
         auto set = [&](uint32_t id, uint32_t tiles) {
+            uint32_t& addr = id == CB_WEIGHTS || id == CB_BIAS ? next_weight : next;
             auto& cb = get_local_cb_interface(id);
             const uint32_t size = tiles * (TILE_BYTES >> CB_ADDR_SHIFT);
             cb.fifo_size = size;
@@ -171,10 +179,13 @@ inline void set_up_circular_buffers(uint32_t region) {
 }
 #endif
 
+template <uint32_t STEP>
+using StepConfig = Config<get_compile_time_arg_val(STEP_CT_BASE + STEP)>;
+
 // run<Config<c>>(step) for every step, c being its configuration.
 template <typename Kernel>
 FORCE_INLINE void run_steps(Kernel& kernel) {
     [&]<uint32_t... S>(std::integer_sequence<uint32_t, S...>) {
-        (kernel.template run<Config<get_compile_time_arg_val(STEP_CT_BASE + S)>>(S), ...);
+        (kernel.template run<StepConfig<S>>(S), ...);
     }(std::make_integer_sequence<uint32_t, NUM_STEPS>{});
 }

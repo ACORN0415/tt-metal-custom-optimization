@@ -24,8 +24,8 @@ using namespace tt::tt_metal;
 namespace {
 constexpr uint32_t FLAT_TILE_BYTES = 2048;
 constexpr uint32_t FLAT_DST_TILES = 8;
-constexpr uint32_t FLAT_MAX_WEIGHT_SLICES = 8;
-constexpr uint32_t FLAT_STEP_RT_ARGS = 22;  // FlatStepArg in kernels/flat_conv_args.hpp
+constexpr uint32_t FLAT_MAX_WEIGHT_SLICES = 6;  // MAX_WEIGHT_SLICES in kernels/flat_conv_common.hpp
+constexpr uint32_t FLAT_STEP_RT_ARGS = 23;  // FlatStepArg in kernels/flat_conv_args.hpp
 
 int32_t floor_div(int32_t a, int32_t b) { return a >= 0 ? a / b : -((-a + b - 1) / b); }
 int32_t ceil_div(int32_t a, int32_t b) { return -floor_div(-a, b); }
@@ -62,7 +62,9 @@ Conv2dFlatLayout conv2d_flat_layout(
             l.subblock_w = w;
         }
     }
-    l.subblock_h = std::min(FLAT_DST_TILES / l.subblock_w, l.rows);
+    // A 1x1 conv multiplies the rows as they arrive: a few subblocks per core, so that reading, multiplying and writing
+    // overlap.
+    l.subblock_h = std::min(FLAT_DST_TILES / l.subblock_w, kernel == 1 ? tt::div_up(l.rows, 4) : l.rows);
     l.chunk_rows = chunk_rows == 0 ? l.rows : std::min(chunk_rows, l.rows);
 
     uint32_t f_rows = 0, image_rows = 0;  // pixels of F; output rows of an image (stride 2)
@@ -171,6 +173,20 @@ Conv2dFlatLayout layout_of(const Conv2dFlatStep& step, CoreCoord grid) {
         step.chunk_rows);
 }
 
+// How many of a core's input tile rows the reader reads; the writer reads the others at the same time.  Only if the CB
+// holds them all.  A 3x3 conv cannot start before the last row is there.  A 1x1 conv multiplies them as they come,
+// and the writer has the output to write, too: it takes fewer.
+uint32_t reader_rows(const Conv2dFlatStep& step, const Conv2dFlatLayout& l, const Conv2dFlatLayout::Core& c) {
+    if (c.nv * l.ct > l.cb_src_tiles) {
+        return c.nv;
+    }
+    if (step.kernel == 3) {
+        return tt::div_up(c.nv, 2);
+    }
+    const uint32_t pages_read = c.nv * l.ct, pages_written = c.nt * l.cols;
+    return pages_read > pages_written ? c.nv - (pages_read - pages_written) / 2 / l.ct : c.nv;
+}
+
 uint32_t weight_slices(const Conv2dFlatStep& step, const Conv2dFlatLayout& l) {
     return std::min({l.group_cores, step.kernel * step.kernel * l.ct, FLAT_MAX_WEIGHT_SLICES});
 }
@@ -224,6 +240,29 @@ uint32_t code_of(const std::vector<std::vector<uint32_t>>& configs) {
 }
 }  // namespace
 
+namespace {
+// Tiles of a weight area, and bytes of the region of all circular buffers (set_up_circular_buffers in
+// kernels/flat_conv_args.hpp).
+std::pair<uint32_t, uint64_t> program_l1(const std::vector<Conv2dFlatLayout>& layouts) {
+    uint32_t weights = 0;
+    uint64_t others = 0;
+    for (const auto& l : layouts) {
+        const uint32_t w = l.cb_weights_tiles + l.cb_bias_tiles;
+        weights = std::max(weights, w);
+        others = std::max(others, l.l1_bytes - uint64_t{w} * FLAT_TILE_BYTES);
+    }
+    return {weights, uint64_t{layouts.size() > 1 ? 2u : 1u} * weights * FLAT_TILE_BYTES + others};
+}
+}  // namespace
+
+uint64_t conv2d_flat_l1_bytes(const Conv2dFlatParams& params, const Conv2dFlatInputs& tensors) {
+    std::vector<Conv2dFlatLayout> layouts;
+    for (const auto& step : params.steps) {
+        layouts.push_back(layout_of(step, tensors.tensors[step.input].device()->compute_with_storage_grid_size()));
+    }
+    return program_l1(layouts).second;
+}
+
 uint32_t conv2d_flat_code(const Conv2dFlatParams& params, const Conv2dFlatInputs& tensors) {
     std::vector<std::vector<uint32_t>> configs;
     for (const auto& step : params.steps) {
@@ -247,11 +286,9 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
     std::vector<std::vector<uint32_t>> configs;
     std::vector<uint32_t> config_index;
     uint32_t grid_rows = 0;
-    uint64_t l1_bytes = 0;
     for (const auto& step : args.steps) {
         const auto& l = layouts.emplace_back(layout_of(step, grid));
         grid_rows = std::max(grid_rows, l.groups * l.group_grid_rows);
-        l1_bytes = std::max(l1_bytes, l.l1_bytes);
         auto config = config_of(step, l, tensors);
         const auto it = std::find(configs.begin(), configs.end(), config);
         config_index.push_back(it - configs.begin());
@@ -265,6 +302,7 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
         configs.size(),
         code_of(configs),
         CONV2D_FLAT_MAX_CODE);
+    const auto [weight_area_tiles, l1_bytes] = program_l1(layouts);
     const uint32_t num_cores = grid.x * grid_rows;
     const CoreRangeSet all_cores(CoreRange({0, 0}, {grid.x - 1, grid_rows - 1}));
 
@@ -278,8 +316,8 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
             .page_size = FLAT_TILE_BYTES});
     }
     desc.cbs.push_back(std::move(cbs));
-    // One per weight slice, then the two of the step barrier (flat_conv_common.hpp).
-    for (uint32_t id = 0; id < FLAT_MAX_WEIGHT_SLICES + 2; ++id) {
+    // Two sets for the weight slices, then SEM_FINISHED, SEM_STEP and SEM_INPUT (kernels/flat_conv_common.hpp).
+    for (uint32_t id = 0; id < 2 * FLAT_MAX_WEIGHT_SLICES + 3; ++id) {
         desc.semaphores.push_back(SemaphoreDescriptor{.id = id, .core_ranges = all_cores, .initial_value = 0});
     }
 
@@ -289,6 +327,7 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
         static_cast<uint32_t>(args.steps.size()),
         static_cast<uint32_t>(configs.size()),
         num_cores,
+        weight_area_tiles,
         static_cast<uint32_t>(accessor.size())};
     compile_time_args.insert(compile_time_args.end(), accessor.begin(), accessor.end());
     compile_time_args.insert(compile_time_args.end(), config_index.begin(), config_index.end());
@@ -355,7 +394,7 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
             const auto& l = layouts[s];
             // Cores the step has no use for only take part in the barrier.
             const auto c = i < l.cores.size() ? l.cores[i] : Conv2dFlatLayout::Core{.index = FLAT_MAX_WEIGHT_SLICES};
-            const std::array<uint32_t, 8> work = {
+            const std::array<uint32_t, 9> work = {
                 static_cast<uint32_t>(c.f0),
                 c.v0,
                 c.nv,
@@ -363,7 +402,8 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
                 c.nt,
                 static_cast<uint32_t>(c.i0),
                 c.in,
-                c.group * l.cols};
+                c.group * l.cols,
+                reader_rows(step, l, c)};
             rt.insert(rt.end(), work.begin(), work.end());
             compute_rt.insert(compute_rt.end(), work.begin(), work.end());
             compute_rt.resize(rt.size() - work.size() + FLAT_STEP_RT_ARGS, 0);

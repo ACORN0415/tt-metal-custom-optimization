@@ -24,10 +24,19 @@
 
 constexpr uint32_t FACE_BYTES = 512;
 
-// Program-wide semaphores, after those of the weight slices: a count of finished (core, step) pairs at the first
-// core, and the number of steps every core has finished, which it multicasts.
-constexpr uint32_t SEM_FINISHED = 8;
-constexpr uint32_t SEM_STEP = 9;
+// Semaphores.  One per weight slice and weight area: the last step whose slice has arrived, plus one.  Consecutive
+// steps use different ones because a core without work in the first step sends the second step's weights at once,
+// possibly before the first step's have reached everyone; steps two apart are kept in order by the barrier.
+constexpr uint32_t MAX_WEIGHT_SLICES = 6;
+FORCE_INLINE uint32_t weight_semaphore(uint32_t step, uint32_t slice) {
+    return get_semaphore(step % NUM_WEIGHT_AREAS * MAX_WEIGHT_SLICES + slice);
+}
+// The barrier: a count of finished (core, step) pairs at the first core, and the number of steps every core has
+// finished, which it multicasts.
+constexpr uint32_t SEM_FINISHED = 2 * MAX_WEIGHT_SLICES;
+constexpr uint32_t SEM_STEP = SEM_FINISHED + 1;
+// Core-local: the number of steps whose share of the input the writer has read.
+constexpr uint32_t SEM_INPUT = SEM_FINISHED + 2;
 
 // Block until every core has finished the steps before this one: their outputs are in DRAM, so this step may read
 // them, and, because a core's last output tile leaves L1 after everything else is done, its L1 is free on every core.
@@ -39,6 +48,9 @@ FORCE_INLINE void wait_for_step(uint32_t step) {
 
 FORCE_INLINE uint64_t self(uint32_t l1_addr) { return get_noc_addr(my_x[noc_index], my_y[noc_index], l1_addr); }
 
+// Every tensor is a DRAM-interleaved one of bf16 tiles.
+constexpr auto accessor_args = TensorAccessorArgs<ACCESSOR_CT_BASE>();
+
 inline void zero(uint32_t dst, uint32_t bytes) {
     const uint64_t zeros = self(MEM_ZEROS_BASE);
     while (bytes > 0) {
@@ -46,6 +58,41 @@ inline void zero(uint32_t dst, uint32_t bytes) {
         noc_async_read(zeros, dst, n);
         dst += n;
         bytes -= n;
+    }
+}
+
+// Channels 16 * src_half .. + 16 of a tile page into channels 16 * dst_half .. + 16 of the tile at dst.
+template <typename Accessor>
+FORCE_INLINE void read_half_tile(
+    const Accessor& src, uint32_t page, uint32_t src_half, uint32_t dst, uint32_t dst_half) {
+    noc_async_read(src.get_noc_addr(page, src_half * FACE_BYTES), dst + dst_half * FACE_BYTES, FACE_BYTES);
+    noc_async_read(
+        src.get_noc_addr(page, (2 + src_half) * FACE_BYTES), dst + (2 + dst_half) * FACE_BYTES, FACE_BYTES);
+}
+FORCE_INLINE void zero_half_tile(uint32_t dst, uint32_t half) {
+    zero(dst + half * FACE_BYTES, FACE_BYTES);
+    zero(dst + (2 + half) * FACE_BYTES, FACE_BYTES);
+}
+
+// Issue the reads of n input tile rows from row r (counted from v0) on.
+template <typename Cfg>
+inline void read_input_rows(uint32_t step, uint32_t r, uint32_t n, uint32_t dst) {
+    constexpr uint32_t Ct = Cfg::Ct;
+    const auto src = TensorAccessor(accessor_args, step_arg(step, ARG_IN_ADDR), TILE_BYTES);
+    uint32_t row_page = (step_arg(step, ARG_V0) + r) * Cfg::SRC_WT + step_arg(step, ARG_IN_C0);
+    for (uint32_t i = 0; i < n; ++i, row_page += Cfg::SRC_WT) {
+        uint32_t page = row_page;
+        for (uint32_t c = 0; c < Ct; ++c, ++page, dst += TILE_BYTES) {
+            if (Cfg::SKIP_FIRST_HALF && c == 0) {
+                zero_half_tile(dst, 0);
+                read_half_tile(src, page, 1, dst, 1);
+            } else if (Cfg::SKIP_LAST_HALF && c == Ct - 1) {
+                read_half_tile(src, page, 0, dst, 0);
+                zero_half_tile(dst, 1);
+            } else {
+                noc_async_read_one_packet(src.get_noc_addr(page), dst, TILE_BYTES);
+            }
+        }
     }
 }
 

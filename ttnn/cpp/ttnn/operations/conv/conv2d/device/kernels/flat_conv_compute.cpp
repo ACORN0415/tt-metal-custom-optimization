@@ -31,7 +31,7 @@ struct Compute {
         if (g.nt == 0) {
             return;
         }
-        set_up_circular_buffers<Cfg>(region);
+        set_up_circular_buffers<Cfg>(region, step);
         uint32_t base = 0;
         if constexpr (KERNEL == 3) {
             base = untilize_input<Cfg>(g);
