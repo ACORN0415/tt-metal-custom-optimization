@@ -1,7 +1,7 @@
 # tt-opt — Blackhole(TensixNeo)용 tt-metal 최적화 브랜치
 
 [tenstorrent/tt-metal](https://github.com/tenstorrent/tt-metal) 위에 YOLO 계열 비전 모델이 많이 쓰는 연산
-(conv2d, concat, slice, max_pool2d, matmul)을 빠르게 만드는 패치 48개(+ 정확성 보완 1개)를 얹은 브랜치입니다.
+(conv2d, concat, slice, max_pool2d, matmul)을 빠르게 만드는 패치 49개(+ 정확성 보완 1개)를 얹은 브랜치입니다.
 원본 README 는 [README.upstream.md](README.upstream.md) 에 있습니다.
 
 - 기준 커밋: `4c605266` (upstream main)
@@ -14,7 +14,7 @@
 
 | 대상 (20코어) | 원본 | tt-opt | 배수 |
 |---|---:|---:|---:|
-| **YOLOv8n 전체 forward @320 (호스트 입력)** | 1,626,112* | 49,853 | **32.6×** |
+| **YOLOv8n 전체 forward @320 (호스트 입력)** | 1,626,112* | 47,849 | **34.0×** |
 | **YOLOv8n C2f 블록 @80 전체** | 136,105 | 29,366 | **4.63×** |
 | YOLOv8n conv 20개 레이어 @320 | 981,583 | 377,956 | 2.60× |
 | 같은 것, 120코어 | 454,142 | 165,397 | 2.75× |
@@ -87,6 +87,7 @@
 | 46 | `6979be6e` | conv2d_flat 의 데이터 형식 재설정 | 모든 버퍼가 bf16 인데 untilize·tilize·matmul 앞에서 매번 형식 레지스터를 같은 값으로 다시 씀 | 시작할 때 한 번만 설정. 앞 연산이 끝나기를 기다리는 명령만 남김 | YOLO 54,231 → 53,602 (비트 동일) | - |
 | 47 | `962e3c34` | conv2d_flat 의 연산 초기화 순서 | unpacker 가 이미지·가중치·활성 행렬을 다 기다린 뒤에야 tilize·matmul 용 레지스터를 설정 | 설정을 먼저 하고 기다림(기다리는 시간에 숨음) | YOLO 53,602 → 50,863 (비트 동일) | - |
 | 48 | `fed2f2aa` | CB 인터페이스 설정(conv2d_flat, tt_metal) | 프로그램마다 펌웨어가 CB 번호 9개의 인터페이스를 RISC 별로 채우고(번호당 20여 명령), 커널이 단계마다 다시 설정 | CBDescriptorOptions 에 kernels_set_up_interfaces 추가: 펌웨어는 가장 낮은 번호만 채우고 나머지는 커널이 필요한 것만 채움 | YOLO 50,863 → 49,853 (비트 동일) | - |
+| 49 | `5c93083c` | conv2d_flat 의 단계 배리어 | 단계가 끝날 때마다 완료 알림(원자 증가)과 시작 알림(멀티캐스트)의 NoC 레지스터를 처음부터 다 씀 | 두 메시지는 매번 같고 그 명령 버퍼를 다른 곳에서 안 쓰므로 두 번째부터는 보내기 요청 하나만 씀 | YOLO 49,853 → 47,849 (비트 동일, 버퍼 200 KB 면 42,844) | - |
 
 - 34번은 `976a9bec` 이후 버전을 쓰세요. 그 전에는 바로 앞 conv 의 출력을 가중치로 쓰는 conv(동적 가중치)를 `conv2d_sequence` 안에서 부르면 갱신 전 값으로 계산했습니다. 가중치가 고정된 모델은 영향이 없습니다.
 
