@@ -148,26 +148,45 @@ private:
         }
     }
 
-    // Tell the first core that this one is done with the step; it releases the next step once all are.
+    // Tell the first core that this one is done with the step; it releases the next step once all are.  Both messages are
+    // the same in every step and nothing else uses their command buffers: after the first time only the request to
+    // send is written again.
+    template <uint32_t CMD_BUF>
+    static FORCE_INLINE void send_again() {
+        while (!noc_cmd_buf_ready(noc_index, CMD_BUF)) {
+        }
+        NOC_CMD_BUF_WRITE_REG(noc_index, CMD_BUF, NOC_CMD_CTRL, NOC_CTRL_SEND_REQ);
+    }
     FORCE_INLINE void finish_step(uint32_t step) {
         const uint32_t finished = get_semaphore(SEM_FINISHED), released = get_semaphore(SEM_STEP);
         if (get_arg_val<uint32_t>(ARG_IS_FIRST_CORE) == 0) {
-            noc_semaphore_inc(
-                get_noc_addr(
-                    get_arg_val<uint32_t>(ARG_FIRST_CORE_X), get_arg_val<uint32_t>(ARG_FIRST_CORE_Y), finished),
-                1);
+            if (step == 0) {
+                noc_semaphore_inc(
+                    get_noc_addr(
+                        get_arg_val<uint32_t>(ARG_FIRST_CORE_X), get_arg_val<uint32_t>(ARG_FIRST_CORE_Y), finished),
+                    1);
+            } else {
+                send_again<write_at_cmd_buf>();
+                noc_nonposted_atomics_acked[noc_index] += 1;
+            }
             return;
         }
         noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(finished), (NUM_CORES - 1) * (step + 1));
         *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(released) = step + 1;
         if constexpr (NUM_CORES > 1) {
-            const uint64_t all = get_noc_multicast_addr(
-                get_arg_val<uint32_t>(ARG_ALL_X0),
-                get_arg_val<uint32_t>(ARG_ALL_Y0),
-                get_arg_val<uint32_t>(ARG_ALL_X1),
-                get_arg_val<uint32_t>(ARG_ALL_Y1),
-                released);
-            noc_semaphore_set_multicast(released, all, NUM_CORES - 1);
+            if (step == 0) {
+                const uint64_t all = get_noc_multicast_addr(
+                    get_arg_val<uint32_t>(ARG_ALL_X0),
+                    get_arg_val<uint32_t>(ARG_ALL_Y0),
+                    get_arg_val<uint32_t>(ARG_ALL_X1),
+                    get_arg_val<uint32_t>(ARG_ALL_Y1),
+                    released);
+                noc_semaphore_set_multicast(released, all, NUM_CORES - 1);
+            } else {
+                send_again<write_reg_cmd_buf>();
+                noc_nonposted_writes_num_issued[noc_index] += 1;
+                noc_nonposted_writes_acked[noc_index] += NUM_CORES - 1;
+            }
         }
     }
 };
