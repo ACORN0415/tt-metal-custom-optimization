@@ -184,7 +184,33 @@ void bind_avg_pool2d_operation(nb::module_& mod) {
         nb::arg("config_tensor_in_dram") = false);
 }
 
+void bind_max_pool2d_cascade_operation(nb::module_& mod) {
+    ttnn::bind_function<"max_pool2d_cascade">(
+        mod,
+        R"doc(
+        num_pools chained kernel_size x kernel_size stride-1 max pools with "same" padding (YOLO SPPF) of an
+        interleaved bf16 TILE [1, 1, N*H*W, C] tensor in one op.  Reads channels [input_channel_offset, + channels);
+        pool i is written to channels [output_channel_offset + i*channels, + channels) of output_tensor (e.g. the
+        SPPF concat buffer, which is returned) or of a new tensor.  Channel windows must be 16-aligned;
+        output_tensor may be input_tensor if the windows do not overlap.
+        )doc",
+        &ttnn::max_pool2d_cascade,
+        nb::arg("input_tensor"),
+        nb::arg("batch_size"),
+        nb::arg("input_h"),
+        nb::arg("input_w"),
+        nb::arg("channels"),
+        nb::arg("kernel_size"),
+        nb::arg("num_pools"),
+        nb::kw_only(),
+        nb::arg("input_channel_offset") = 0,
+        nb::arg("output_tensor") = nb::none(),
+        nb::arg("output_channel_offset") = 0,
+        nb::arg("memory_config") = nb::none());
+}
+
 void py_module(nb::module_& mod) {
+    bind_max_pool2d_cascade_operation(mod);
     bind_max_pool2d_operation(mod);
     bind_avg_pool2d_operation(mod);
 }

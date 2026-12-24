@@ -65,6 +65,12 @@ def c2f(name, x, H, W, c1, c2, n, shortcut, o=None):
     return tile(out)
 def sppf(x, H, W, c1, c2, o=None):
     c = c1 // 2
+    if os.environ.get("SPPF_CASCADE", "1") == "1":
+        cat = buf(H, W, 4 * c)
+        C("sppf.cv1", x, H, W, c1, c, 1, o=(cat, 0))
+        ttnn.max_pool2d_cascade(cat, 1, H, W, c, 5, 3, output_tensor=cat, output_channel_offset=c)
+        out, _, _ = C("sppf.cv2", cat, H, W, 4 * c, c2, 1, o=o)
+        return out if o is not None else tile(out)
     y, _, _ = C("sppf.cv1", x, H, W, c1, c, 1)
     y = tile(y); ps = [y]
     for i in range(3):
@@ -140,12 +146,13 @@ ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NORMAL)
 simclock.reset(); c0 = simclock.clocks(); outs = forward(xin); ttnn.synchronize_device(dev); c = simclock.clocks() - c0
 g = ttnn.graph.end_graph_capture()
 segs = [s for s in simclock.segments() if s]
-ops = [n["params"].get("name", "").split("::")[-1].replace("DeviceOperation", "") for n in g
-       if n.get("node_type") == "function_start" and ("DeviceOperation" in n["params"].get("name", "") or n["params"].get("name", "").endswith("Pool2D"))]
+names = [n["params"].get("name", "").split("::")[-1] for n in g if n.get("node_type") == "function_start"]
+ops = [n.replace("DeviceOperation", "").replace("Operation", "") for n in names if n.endswith(("Operation", "Pool2D"))]
+if len(ops) != len(segs): print("WARNING: ops and segs are not aligned", len(ops), len(segs))
 by = {}
 if len(ops) == len(segs):
     for o, sg in zip(ops, segs): by[o] = by.get(o, 0) + sg
-json.dump(dict(ops=ops,segs=segs,all=[n["params"].get("name","") for n in g if n.get("node_type")=="function_start"]),open(f"/bench/yolo_prof_{os.environ.get('TAG','x')}.json","w")); import collections; print("BYOP", json.dumps(sorted(by.items(), key=lambda kv: -kv[1])), len(ops), len(segs)); print("COUNT", dict(collections.Counter(ops))); print("SEGS", segs)
+json.dump(dict(ops=ops,segs=segs,all=names),open(f"/bench/yolo_prof_{os.environ.get('TAG','x')}.json","w")); import collections; print("BYOP", json.dumps(sorted(by.items(), key=lambda kv: -kv[1])), len(ops), len(segs)); print("COUNT", dict(collections.Counter(ops))); print("SEGS", segs)
 torch.save([ttnn.to_torch(o).float() for o in outs], f"/bench/yolo_out_{os.environ.get('TAG','x')}.pt")
 print("YOLO", json.dumps(dict(size=S, clocks=c, nops=len(segs))))
 ttnn.close_device(dev)

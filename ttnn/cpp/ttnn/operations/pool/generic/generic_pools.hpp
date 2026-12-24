@@ -64,9 +64,27 @@ Tensor avg_pool2d(
     Layout output_layout = Layout::ROW_MAJOR,
     bool config_tensor_in_dram = false);
 
+// num_pools chained kernel x kernel stride-1 max pools with "same" padding (YOLO SPPF) of an interleaved bf16 TILE
+// [1, 1, N*H*W, C] tensor in one op.  Reads channels [input_channel_offset, + channels); pool i goes to channels
+// [output_channel_offset + i*channels, + channels) of output_tensor (or of a new tensor).  Windows
+// are 16-aligned; output_tensor may be the input tensor if the windows do not overlap.
+Tensor max_pool2d_cascade(
+    const Tensor& input_tensor,
+    uint32_t batch_size,
+    uint32_t input_h,
+    uint32_t input_w,
+    uint32_t channels,
+    uint32_t kernel_size,
+    uint32_t num_pools,
+    uint32_t input_channel_offset = 0,
+    const std::optional<Tensor>& output_tensor = std::nullopt,
+    uint32_t output_channel_offset = 0,
+    const std::optional<const MemoryConfig>& memory_config = std::nullopt);
+
 }  // namespace ttnn::operations::pool
 
 namespace ttnn {
+using ttnn::operations::pool::max_pool2d_cascade;
 using ttnn::operations::pool::max_pool2d;
 using ttnn::operations::pool::avg_pool2d;
 

@@ -12,6 +12,8 @@ set(TTNN_OP_POOL_API_HEADERS
 set(TTNN_OP_POOL_SRCS
     generic/device/pool_multi_core_program_factory.cpp
     generic/device/pool_op.cpp
+    generic/device/max_pool_cascade_device_operation.cpp
+    generic/device/max_pool_cascade_program_factory.cpp
     generic/generic_pools.cpp
     grid_sample/device/grid_sample_device_operation.cpp
     grid_sample/device/grid_sample_bilinear_program_factory.cpp

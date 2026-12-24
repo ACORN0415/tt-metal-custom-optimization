@@ -16,6 +16,7 @@
 #include "ttnn/operations/core/core.hpp"
 #include "ttnn/operations/pool/pool_utils.hpp"
 #include "ttnn/operations/sliding_window/halo/halo.hpp"
+#include "ttnn/operations/pool/generic/device/max_pool_cascade_device_operation.hpp"
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 #include "ttnn/operations/sliding_window/sliding_window.hpp"
 #include "ttnn/operations/data_movement/move/move.hpp"
@@ -1438,6 +1439,31 @@ Tensor avg_pool2d(
 
     // Average pool always returns just the tensor, never indices
     return result.at(0);
+}
+
+Tensor max_pool2d_cascade(
+    const Tensor& input_tensor,
+    uint32_t batch_size,
+    uint32_t input_h,
+    uint32_t input_w,
+    uint32_t channels,
+    uint32_t kernel_size,
+    uint32_t num_pools,
+    uint32_t input_channel_offset,
+    const std::optional<Tensor>& output_tensor,
+    uint32_t output_channel_offset,
+    const std::optional<const MemoryConfig>& memory_config) {
+    return ttnn::prim::max_pool2d_cascade(
+        input_tensor,
+        ttnn::prim::MaxPoolCascadeParams{
+            .nhw = {batch_size, input_h, input_w},
+            .kernel = kernel_size,
+            .num_pools = num_pools,
+            .channels = channels,
+            .input_channel_offset = input_channel_offset,
+            .output_channel_offset = output_channel_offset,
+            .output_mem_config = memory_config.value_or(input_tensor.memory_config())},
+        output_tensor);
 }
 
 }  // namespace ttnn::operations::pool

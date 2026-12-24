@@ -1,7 +1,7 @@
 # tt-opt — Blackhole(TensixNeo)용 tt-metal 최적화 브랜치
 
 [tenstorrent/tt-metal](https://github.com/tenstorrent/tt-metal) 위에 YOLO 계열 비전 모델이 많이 쓰는 연산
-(conv2d, concat, slice, max_pool2d, matmul)을 빠르게 만드는 패치 28개(+ 정확성 보완 1개)를 얹은 브랜치입니다.
+(conv2d, concat, slice, max_pool2d, matmul)을 빠르게 만드는 패치 29개(+ 정확성 보완 1개)를 얹은 브랜치입니다.
 원본 README 는 [README.upstream.md](README.upstream.md) 에 있습니다.
 
 - 기준 커밋: `4c605266` (upstream main)
@@ -14,12 +14,12 @@
 
 | 대상 (20코어) | 원본 | tt-opt | 배수 |
 |---|---:|---:|---:|
-| **YOLOv8n 전체 forward @320 (호스트 입력)** | 1,626,112* | 227,840 | **7.14×** |
+| **YOLOv8n 전체 forward @320 (호스트 입력)** | 1,626,112* | 214,272 | **7.59×** |
 | **YOLOv8n C2f 블록 @80 전체** | 136,105 | 29,366 | **4.63×** |
 | YOLOv8n conv 20개 레이어 @320 | 981,583 | 377,956 | 2.60× |
 | 같은 것, 120코어 | 454,142 | 165,397 | 2.75× |
 
-- \* 전체 모델의 기준값은 순수 원본이 아니라 "환경변수로 끌 수 있는 패치를 모두 끈" 같은 빌드입니다(1·2·10·11·15번은 켜진 채). 연산 수 375 → 약 100, 출력 PCC 0.99998 이상. 벤치: `bench/yolo.py`(무작위 가중치, 백본+SPPF+넥+검출 헤드).
+- \* 전체 모델의 기준값은 순수 원본이 아니라 "환경변수로 끌 수 있는 패치를 모두 끈" 같은 빌드입니다(1·2·10·11·15번은 켜진 채). 연산 수 375 → 81, 출력 PCC 0.99998 이상. 벤치: `bench/yolo.py`(무작위 가중치, 백본+SPPF+넥+검출 헤드).
 - 단위는 모두 **시뮬레이터 클럭**입니다(2장 참고). 실제 칩의 시간과 같지 않습니다.
 - 결과가 원본과 비트 단위로 같은 패치는 표에 "비트 동일"로 적었습니다. 나머지는 PCC(상관계수) 0.9998 이상입니다.
 
@@ -66,6 +66,7 @@
 | 26 | `07be7fa6` | 1×1 conv matmul | 자동 설정 | 코어당 출력 타일 행 ≥ 2 면 1D in1 멀티캐스트, K(≤ 6타일) 전체를 한 블록으로 | 80×80 32→32 1,290 → 1,094, 40×40 192→64 1,769 → 1,324 (비트 동일) | `TT_CONV_MM_TALL_1D=0` |
 | 27 | `0fecd6cb` | 출력 행이 적고 채널이 넓은 conv | 자동 샤딩이 항상 height(10×10 출력이면 20코어 중 4개만 일함) | height 가 그리드의 ¼ 이하만 쓰고 출력 채널 ≥ 8타일이면 block 샤딩 | 128→256 s2 @20 10,240 → 7,168, 256→256 @10 17,655 → 8,961 (PCC 0.99998) | `TT_CONV_SMALL_NHW_BLOCK=0` |
 | 28 | `0fecd6cb` | 넥 concat, upsample | concat 4개 | `upsample_tiled` 를 별도 device op 로 분리하고 입력·출력 채널 구간 지원. C2f·SPPF 출력, 다운샘플 conv, upsample 이 넥 concat 버퍼에 바로 씀. max pool 은 샤드가 타일 단위면 DRAM 입력을 halo 가 직접 읽음 | YOLO 230,912 → 227,840, concat 6 → 2 (비트 동일) | `TT_POOL_HALO_FUSED_INPUT=0` |
+| 29 | (이번 커밋) | SPPF max pool 3개 | max pool 체인 (I2S·halo·pool×2·S2I ×3) + concat | 새 연산 `ttnn.max_pool2d_cascade`: 5×5 pool 3개를 한 프로그램으로. 16채널(face 한 칸)씩 코어에 나눠 -inf 테두리를 붙인 행 우선 이미지로 L1 에 두고, compute 가 밀린 창을 32바이트 페이지 CB 의 오프셋으로 바로 읽어 SFPU max (복사 없음). 결과는 SPPF concat 버퍼의 채널 구간에 바로 쓰고 cv1 도 같은 버퍼에 씀 | 모델 안의 pool+concat 24,755 → 11,171, YOLO 227,840 → 214,272 (비트 동일) | yolo.py `SPPF_CASCADE=0` |
 
 ### conv 하나가 어떻게 바뀌었나 (8·12·13·14번)
 
