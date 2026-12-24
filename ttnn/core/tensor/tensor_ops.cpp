@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <tt_stl/reflection.hpp>
+#include "ttnn/deferred_work.hpp"
 #include "ttnn/core.hpp"
 #include "tensor/tensor_ops.hpp"
 
@@ -125,6 +126,9 @@ Tensor create_device_tensor(
     tt::tt_metal::distributed::MeshDevice* mesh_device,
     std::optional<TensorTopology> tensor_topology) {
     TT_FATAL(mesh_device != nullptr, "create_device_tensor requires a device");
+    if (tensor_spec.memory_config().is_l1()) {
+        ttnn::run_deferred_work();  // it was sized for the L1 that is free now
+    }
     auto guard = tt::tt_metal::make_allocation_context_guard("ttnn.allocate_tensor_on_device");
     GraphTracker::instance().track_function_start(
         "tt::tt_metal::create_device_tensor",
@@ -222,6 +226,7 @@ void copy_to_device(
     const std::byte* src,
     Tensor& device_tensor,
     const std::optional<BufferRegion>& region) {
+    ttnn::run_deferred_work();
     GraphTracker::instance().track_function_start("tt::tt_metal::copy_to_device", queue, src, device_tensor, region);
     enqueue_write_tensor(queue, src, device_tensor.device_storage().get_mesh_tensor(), region);
     GraphTracker::instance().track_function_end(device_tensor);
@@ -233,6 +238,7 @@ void copy_to_host(
     std::byte* dst,
     const std::optional<BufferRegion>& region,
     bool blocking) {
+    ttnn::run_deferred_work();
     GraphTracker::instance().track_function_start(
         "tt::tt_metal::copy_to_host", queue, device_tensor, dst, region, blocking);
     enqueue_read_tensor(queue, device_tensor.mesh_tensor(), dst, region, blocking);

@@ -47,6 +47,7 @@ set(TTNN_CORE_SRCS
     core/tensor/tensor_attributes.cpp
     core/tensor/tensor_impl.cpp
     core/tensor/tensor_ops.cpp
+    core/deferred_work.cpp
     core/services/h2d_socket_service.cpp
     core/services/d2h_socket_service.cpp
     core/services/layer_ack_service.cpp
@@ -260,6 +261,7 @@ set(TTNNCPP_API_HEADERS
     api/ttnn/tensor/tensor_attributes.hpp
     api/ttnn/tensor/tensor_impl.hpp
     api/ttnn/tensor/tensor_ops.hpp
+    api/ttnn/deferred_work.hpp
     api/ttnn/tensor/tensor_spec.hpp
     api/ttnn/tensor/tensor_utils.hpp
     api/ttnn/tensor/to_string.hpp

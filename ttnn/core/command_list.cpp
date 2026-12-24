@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include "ttnn/deferred_work.hpp"
 #include "ttnn/command_list.hpp"
 
 #include <bit>
@@ -486,6 +487,7 @@ CommandListBuilder::~CommandListBuilder() {
 }
 
 void CommandListBuilder::begin_recording() {
+    ttnn::run_deferred_work();  // accepted before the recording
     TT_FATAL(!recording_, "CommandListBuilder is already recording");
     TT_FATAL(
         !failed_, "An error interrupted recording into this CommandListBuilder. Call clear() before recording again");
@@ -495,6 +497,7 @@ void CommandListBuilder::begin_recording() {
 }
 
 void CommandListBuilder::end_recording() {
+    ttnn::run_deferred_work();  // part of the recording
     TT_FATAL(t_recording == this, "This CommandListBuilder is not recording on this thread");
     TT_FATAL(
         bind_scopes_.empty(),
@@ -652,6 +655,7 @@ CommandList::~CommandList() {
 void CommandList::enqueue(bool blocking, bool check_dram_overlap) {
     ZoneScoped;
     device_operation::detail::throw_if_recording_command_list("CommandList::enqueue");
+    ttnn::run_deferred_work();
     metal::EnqueueCommandList(command_queue(), metal_list_, blocking, check_dram_overlap);
 }
 

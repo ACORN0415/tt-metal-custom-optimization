@@ -4,6 +4,7 @@
 
 #include <cstdlib>
 #include <string_view>
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <optional>
@@ -17,6 +18,7 @@
 
 #include "tt-metalium/utils/math.hpp"
 #include "ttnn/operations/sliding_window/op_slicing/op_slicing.hpp"
+#include "ttnn/deferred_work.hpp"
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/tensor/types.hpp"
 #include "ttnn/types.hpp"
@@ -1208,6 +1210,106 @@ Result conv2d_DRAM(
 
 namespace {
 
+// A conv2d sequence (ttnn::begin_conv2d_sequence): the flat convs accepted but not launched yet.
+struct FlatSequence {
+    bool active = false;
+    std::optional<QueueId> queue;  // the one they were called on
+    ttnn::prim::Conv2dFlatParams params;
+    ttnn::prim::Conv2dFlatInputs inputs;
+};
+thread_local FlatSequence g_flat_sequence;
+
+void run_flat_sequence() {
+    ttnn::set_deferred_work(nullptr);
+    if (!g_flat_sequence.params.steps.empty()) {
+        const auto params = std::exchange(g_flat_sequence.params, {});
+        const auto inputs = std::exchange(g_flat_sequence.inputs, {});
+        const auto queue = ttnn::core::with_command_queue_id(*g_flat_sequence.queue);
+        try {
+            ttnn::prim::conv2d_flat(params, inputs);
+        } catch (const std::exception& e) {
+            if (params.steps.size() == 1) {
+                throw;
+            }
+            const auto& first = params.steps.front();
+            TT_THROW(
+                "conv2d sequence: launching {} collected convs failed (the first: {}x{}, {} to {} channels); their "
+                "outputs were not computed: {}",
+                params.steps.size(),
+                first.input_height,
+                first.input_width,
+                first.in_channels,
+                first.out_channels,
+                e.what());
+        }
+    }
+}
+
+struct FlatStepTensors {
+    ttnn::Tensor input, weights;
+    std::optional<ttnn::Tensor> bias, residual;
+    ttnn::Tensor output;
+};
+
+// Runs the step, or in a sequence adds it to the program being collected; that one is launched first if the step
+// does not fit in.
+void run_flat_step(
+    ttnn::prim::Conv2dFlatStep step, const FlatStepTensors& t, const DeviceComputeKernelConfig& compute_config) {
+    auto& sequence = g_flat_sequence;
+    auto& steps = sequence.params.steps;
+    auto other_kind = [&](const ttnn::prim::Conv2dFlatStep& s) {
+        return s.activation.has_value() && step.activation.has_value() &&
+               !ttnn::prim::same_activation(*s.activation, *step.activation);
+    };
+    const QueueId queue = ttnn::core::get_current_command_queue_id_for_thread();
+    // A program runs on the mesh coordinates of its first tensor.
+    auto coordinates = [](const ttnn::Tensor& tensor) { return tensor.device_storage().get_coords(); };
+    if (!steps.empty() && (steps.size() == ttnn::prim::CONV2D_FLAT_MAX_STEPS || sequence.queue != queue ||
+                           !std::ranges::equal(coordinates(sequence.inputs.tensors.front()), coordinates(t.input)) ||
+                           sequence.inputs.tensors.front().device() != t.input.device() ||
+                           ttsl::hash::hash_objects_with_default_seed(sequence.params.compute_kernel_config) !=
+                               ttsl::hash::hash_objects_with_default_seed(compute_config) ||
+                           std::any_of(steps.begin(), steps.end(), other_kind))) {
+        run_flat_sequence();
+    }
+    auto append = [&]() {
+        auto index = [&](const ttnn::Tensor& tensor) -> uint32_t {
+            auto& tensors = sequence.inputs.tensors;
+            const auto it = std::find_if(tensors.begin(), tensors.end(), [&](const ttnn::Tensor& known) {
+                return known.buffer() == tensor.buffer() && known.tensor_spec() == tensor.tensor_spec();
+            });
+            if (it != tensors.end()) {
+                return it - tensors.begin();
+            }
+            tensors.push_back(tensor);
+            return tensors.size() - 1;
+        };
+        step.input = index(t.input);
+        step.weights = index(t.weights);
+        step.bias = t.bias.has_value() ? std::optional(index(*t.bias)) : std::nullopt;
+        step.residual = t.residual.has_value() ? std::optional(index(*t.residual)) : std::nullopt;
+        step.output = index(t.output);
+        steps.push_back(step);
+    };
+    sequence.queue = queue;
+    sequence.params.compute_kernel_config = compute_config;
+    const size_t tensors_before = sequence.inputs.tensors.size();
+    append();
+    if (steps.size() > 1 && ttnn::prim::conv2d_flat_code(sequence.params, sequence.inputs) >
+                                ttnn::prim::CONV2D_FLAT_MAX_CODE) {
+        steps.pop_back();
+        sequence.inputs.tensors.resize(tensors_before, t.input);
+        run_flat_sequence();
+        sequence.params.compute_kernel_config = compute_config;
+        append();
+    }
+    if (sequence.active) {
+        ttnn::set_deferred_work(run_flat_sequence);
+    } else {
+        run_flat_sequence();
+    }
+}
+
 struct FlatConvResult {
     ttnn::Tensor output;
     ttnn::Tensor weights;
@@ -1321,7 +1423,8 @@ std::optional<FlatConvResult> try_conv2d_flat(
     const auto flat_shape = ttnn::prim::conv2d_flat_weights_shape(k, in_channels, out_channels, input_channel_offset);
     const bool prepared = is_device_tensor(weights) && weights.layout() == Layout::TILE &&
                           weights.logical_shape() == flat_shape &&
-                          weights.dtype() == DataType::BFLOAT16 && !weights.memory_config().is_sharded();
+                          weights.dtype() == DataType::BFLOAT16 && weights.memory_config().is_dram() &&
+                          !weights.memory_config().is_sharded();
     auto host_values = [&](const ttnn::Tensor& t) {
         return !is_device_tensor(t) && t.layout() == Layout::ROW_MAJOR &&
                (t.dtype() == DataType::BFLOAT16 ||
@@ -1329,7 +1432,7 @@ std::optional<FlatConvResult> try_conv2d_flat(
     };
     if (prepared) {
         if (bias.has_value() && !(is_flat_conv_bias(*bias, out_channels) && bias->dtype() == DataType::BFLOAT16 &&
-                                  !bias->memory_config().is_sharded())) {
+                                  bias->memory_config().is_dram() && !bias->memory_config().is_sharded())) {
             return std::nullopt;
         }
     } else if (
@@ -1414,8 +1517,30 @@ std::optional<FlatConvResult> try_conv2d_flat(
             r.bias = upload(flat_host_bias(*bias, out_channels));
         }
     }
-    r.output = ttnn::prim::conv2d_flat(
-        ttnn::prim::Conv2dFlatParams{
+    r.output = output.has_value()
+                   ? *output
+                   : ttnn::create_device_tensor(
+                         tt::tt_metal::TensorSpec(
+                             ttnn::Shape({1, 1, out_rows, out_channels}),
+                             tt::tt_metal::TensorLayout(
+                                 DataType::BFLOAT16, tt::tt_metal::PageConfig(Layout::TILE), *memory_config)),
+                         device);
+    {
+        // Label the output like any operation's: the program returns only the output of its last step.
+        std::vector<std::reference_wrapper<const Tensor>> operands = {input, r.weights};
+        if (r.bias.has_value()) {
+            operands.push_back(*r.bias);
+        }
+        if (residual.has_value()) {
+            operands.push_back(*residual);
+        }
+        const auto [placements, shape] =
+            ttnn::device_operation::detail::compute_output_placements_and_shape(operands);
+        r.output.update_tensor_topology(tt::tt_metal::TensorTopology(
+            shape, placements, r.output.tensor_topology().mesh_coords()));
+    }
+    run_flat_step(
+        ttnn::prim::Conv2dFlatStep{
             .input_height = rows,
             .input_width = input_width,
             .kernel = k,
@@ -1427,15 +1552,14 @@ std::optional<FlatConvResult> try_conv2d_flat(
             .output_channel_offset = output.has_value() ? output_channel_offset : 0,
             .groups = best->groups,
             .chunk_rows = best->chunk_rows,
-            .activation = config.activation,
-            .output_mem_config = output.has_value() ? output->memory_config() : *memory_config,
-            .compute_kernel_config = compute_config},
-        ttnn::prim::Conv2dFlatInputs{
+            .activation = config.activation},
+        FlatStepTensors{
             .input = input,
             .weights = r.weights,
             .bias = r.bias,
             .residual = residual.has_value() ? std::optional<Tensor>(*residual) : std::nullopt,
-            .output = output.has_value() ? std::optional<Tensor>(*output) : std::nullopt});
+            .output = r.output},
+        compute_config);
     return r;
 }
 
@@ -1468,6 +1592,25 @@ Conv2dResultWithOptions conv2d(
     bool return_output_dim,
     bool return_weights_and_bias) {
     return conv2d_with_residual(input_tensor, weight_tensor, device, in_channels, out_channels, batch_size, input_height, input_width, kernel_size, stride, padding, dilation, groups, dtype, bias_tensor, conv_config_, compute_config_, memory_config, slice_config_, return_output_dim, return_weights_and_bias, std::nullopt);
+}
+
+void begin_conv2d_sequence() {
+    auto& sequence = operations::conv::conv2d::g_flat_sequence;
+    TT_FATAL(!sequence.active, "begin_conv2d_sequence: a conv2d sequence is active on this thread");
+    sequence.active = true;
+}
+
+void end_conv2d_sequence(bool run) {
+    auto& sequence = operations::conv::conv2d::g_flat_sequence;
+    TT_FATAL(sequence.active, "end_conv2d_sequence: no conv2d sequence is active on this thread");
+    sequence.active = false;
+    if (run) {
+        operations::conv::conv2d::run_flat_sequence();
+    } else {
+        ttnn::set_deferred_work(nullptr);
+        sequence.params = {};
+        sequence.inputs = {};
+    }
 }
 
 Conv2dResultWithOptions conv2d_with_residual(

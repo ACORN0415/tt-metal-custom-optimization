@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include "ttnn/deferred_work.hpp"
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/tensor/tensor_impl.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
@@ -120,7 +121,12 @@ Tensor& Tensor::operator=(Tensor&& other) noexcept {
 
 Tensor::~Tensor() { this->deallocate_impl(/*force=*/false); }
 
-void Tensor::deallocate(bool force) { deallocate_impl(force); }
+void Tensor::deallocate(bool force) {
+    if (force) {
+        ttnn::run_deferred_work();  // it may use this tensor; without force, its own reference keeps the buffer
+    }
+    deallocate_impl(force);
+}
 
 void Tensor::deallocate_impl(bool force) {
     auto can_deallocate = []<typename T>(const std::shared_ptr<T>& shared_resource, bool force) {

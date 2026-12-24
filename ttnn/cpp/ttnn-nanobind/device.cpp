@@ -33,6 +33,7 @@
 
 #include "small_vector_caster.hpp"
 #include "tools/profiler/op_profiler.hpp"
+#include "ttnn/deferred_work.hpp"
 #include "ttnn/common/queue_id.hpp"
 #include "ttnn/device.hpp"
 #include "ttnn/operations/data_movement/common/common.hpp"
@@ -726,6 +727,7 @@ void device_module(nb::module_& m_device) {
             if (!device->is_initialized()) {
                 return;
             }
+            ttnn::run_deferred_work();
             if (cq_id.has_value()) {
                 tt::tt_metal::distributed::Synchronize(
                     *device, device->mesh_command_queue(cq_id->get()), sub_device_ids);

@@ -16,11 +16,15 @@
 
 namespace ttnn::prim {
 
-// 1x1 conv2d, and 3x3 conv2d with padding 1 and stride 1 or 2 (even H, W), of one image (1x1: H * W may span several),
-// DRAM-interleaved TILE to DRAM-interleaved TILE, without sharding, halo exchange or per-pixel window assembly: see kernels/flat_conv_common.hpp.  The cores
-// split the output by tile rows and, for small images, also by channels.  Input, residual and output may be channel
-// windows of wider tensors.  ttnn::conv2d uses it where it applies (try_conv2d_flat).
-struct Conv2dFlatParams {
+// One or more convs ("steps"), run one after the other by a single program.  A step may read what earlier ones wrote.
+//
+// A step is a 1x1 conv2d, or a 3x3 one with padding 1, stride 1 or 2 (even H, W) and a single image (1x1: H * W may
+// span several), bf16 DRAM-interleaved TILE to DRAM-interleaved TILE, without sharding, halo exchange or per-pixel
+// window assembly: see kernels/flat_conv_common.hpp.  The cores split the output by tile rows and, for small images,
+// also by channels.  Input, residual and output may be channel windows of wider tensors.  ttnn::conv2d uses this op
+// where it applies (try_conv2d_flat), one step per program, or several in a conv2d sequence
+// (ttnn::begin_conv2d_sequence).
+struct Conv2dFlatStep {
     uint32_t input_height = 0;
     uint32_t input_width = 0;
     uint32_t kernel = 3;  // 1 or 3
@@ -33,17 +37,34 @@ struct Conv2dFlatParams {
     uint32_t groups = 1;                   // channel groups (Conv2dFlatLayout::groups)
     uint32_t chunk_rows = 0;               // output tile rows whose activations are held in L1 at a time
     std::optional<ttnn::operations::unary::UnaryWithParam> activation;
-    tt::tt_metal::MemoryConfig output_mem_config;
+    // Indices into Conv2dFlatInputs::tensors.
+    uint32_t input = 0;
+    uint32_t weights = 0;            // conv2d_flat_weights_shape(): row (y, x, input channel), column output channel
+    std::optional<uint32_t> bias;      // [1, 1, 32, out_channels]: every row the bias
+    std::optional<uint32_t> residual;
+    uint32_t output = 0;
+};
+
+inline bool same_activation(
+    const ttnn::operations::unary::UnaryWithParam& a, const ttnn::operations::unary::UnaryWithParam& b) {
+    return a.op_type == b.op_type && a.params == b.params;
+}
+
+struct Conv2dFlatParams {
+    std::vector<Conv2dFlatStep> steps;  // at most one kind of activation among them
     DeviceComputeKernelConfig compute_kernel_config;
 };
 
 struct Conv2dFlatInputs {
-    Tensor input;
-    Tensor weights;  // conv2d_flat_weights_shape(): row (y, x, input channel), column output channel
-    std::optional<Tensor> bias;  // [1, 1, 32, out_channels]: every row the bias
-    std::optional<Tensor> residual;
-    std::optional<Tensor> output;
+    std::vector<Tensor> tensors;  // each tensor of the steps once
 };
+
+// Limits of a program.  Its kernels must fit in the 69 KB kernel config buffer: steps that differ only in tensors,
+// channel offsets of whole tiles and the like share their code, and every other one adds up to 18 KB (3x3) or 10 KB
+// (1x1), here 2 units or 1.  A YOLO C2f block takes 6.
+constexpr uint32_t CONV2D_FLAT_MAX_STEPS = 8;
+constexpr uint32_t CONV2D_FLAT_MAX_CODE = 6;
+uint32_t conv2d_flat_code(const Conv2dFlatParams& params, const Conv2dFlatInputs& tensors);
 
 // How the work is split, and the L1 it takes.
 struct Conv2dFlatLayout {
@@ -57,7 +78,6 @@ struct Conv2dFlatLayout {
         uint32_t in = 0;
     };
     std::vector<Core> cores;
-    CoreRangeSet all_cores;
     uint32_t groups = 1, group_grid_rows = 1, group_cores = 1;
     uint32_t ct = 0;             // activation width in tiles, over the whole (tile-aligned) input window
     uint32_t cols = 0;           // output tile columns per core
@@ -65,7 +85,9 @@ struct Conv2dFlatLayout {
     uint32_t chunk_rows = 0;
     uint32_t subblock_h = 1, subblock_w = 1;
     uint32_t f_bytes = 0, image_bytes = 0;
-    uint32_t cb_src_tiles = 0, cb_f_tiles = 0, cb_act_tiles = 0, cb_weights_tiles = 0, cb_out_tiles = 0;
+    // In the order of FlatCb in kernels/flat_conv_args.hpp.
+    uint32_t cb_src_tiles = 0, cb_f_tiles = 0, cb_ready_tiles = 0, cb_act_tiles = 0, cb_weights_tiles = 0;
+    uint32_t cb_bias_tiles = 0, cb_residual_tiles = 0, cb_out_tiles = 0;
     uint64_t l1_bytes = 0;
 };
 Conv2dFlatLayout conv2d_flat_layout(
@@ -109,8 +131,12 @@ struct Conv2dFlatOperation {
     static void validate_on_program_cache_miss(const operation_attributes_t& args, const tensor_args_t& tensors);
     static spec_return_value_t compute_output_specs(const operation_attributes_t& args, const tensor_args_t& tensors);
     static tensor_return_value_t create_output_tensors(const operation_attributes_t& args, const tensor_args_t& tensors);
+    // The caller has labelled the outputs of all steps.
+    static std::vector<tt::tt_metal::TensorTopology> compute_output_topologies(
+        const operation_attributes_t& args, const tensor_args_t& tensors);
 };
 
+// Returns the output of the last step.
 ttnn::Tensor conv2d_flat(const Conv2dFlatParams& params, const Conv2dFlatInputs& tensors);
 
 }  // namespace ttnn::prim

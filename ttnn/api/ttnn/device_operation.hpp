@@ -12,6 +12,7 @@
 #include <string_view>
 #include <tt-logger/tt-logger.hpp>
 #include <tt_stl/overloaded.hpp>
+#include "ttnn/deferred_work.hpp"
 #include "ttnn/core.hpp"
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/tensor/tensor_utils.hpp"
@@ -769,6 +770,7 @@ typename device_operation_t::tensor_return_value_t launch_operation(
     const typename device_operation_t::operation_attributes_t& operation_attributes,
     const typename device_operation_t::tensor_args_t& tensor_args,
     const CompiledLaunch* compiled) {
+    ttnn::run_deferred_work();
     std::vector<std::reference_wrapper<const Tensor>> input_tensors;
     ttsl::reflection::visit_object_of_type<Tensor>(
         [&input_tensors](const Tensor& t) { input_tensors.push_back(std::cref(t)); }, tensor_args);

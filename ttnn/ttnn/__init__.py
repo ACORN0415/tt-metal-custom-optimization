@@ -591,6 +591,7 @@ from ttnn.operations.conv2d import (
     Conv2dDRAMSliceWidth,
     Conv2dL1Full,
     Conv2dL1FullSliceConfig,
+    conv2d_sequence,
     prepare_conv_weights,
     prepare_conv_bias,
     prepare_conv_transpose2d_weights,

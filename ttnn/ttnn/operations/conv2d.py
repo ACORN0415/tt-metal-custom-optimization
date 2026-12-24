@@ -4,6 +4,7 @@
 
 from loguru import logger
 
+from contextlib import contextmanager
 from typing import Tuple, Union, Dict, Optional
 import warnings
 import math
@@ -167,6 +168,29 @@ def prepare_conv_bias(*args, **kwargs):
 
     """
     return ttnn._ttnn.operations.conv.prepare_conv_bias(*args, **kwargs)
+
+
+@contextmanager
+def conv2d_sequence():
+    """
+    Runs the consecutive :func:`ttnn.conv2d` calls inside the block as one device program where possible (as few as
+    fit), which saves most of the launch cost per conv.  It applies to the convs that need no sharding: 1x1, or 3x3
+    with padding 1, stride 1 or 2 and batch size 1; bfloat16, DRAM-interleaved TILE input and output.  Results do not
+    change: any other operation, and any access to a device tensor, first runs the convs collected so far.
+
+    Example:
+
+        >>> with ttnn.conv2d_sequence():
+        ...     x = ttnn.conv2d(input_tensor=x, ...)
+        ...     y = ttnn.conv2d(input_tensor=x, ...)
+    """
+    ttnn._ttnn.operations.conv.begin_conv2d_sequence()
+    finished = False
+    try:
+        yield
+        finished = True
+    finally:
+        ttnn._ttnn.operations.conv.end_conv2d_sequence(run=finished)
 
 
 def _golden_function(

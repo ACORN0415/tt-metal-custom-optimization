@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include "ttnn/deferred_work.hpp"
 #include "ttnn/async_runtime.hpp"
 
 #include <tt-metalium/execution/distributed.hpp>
@@ -16,6 +17,7 @@ void write_buffer(
     QueueId cq_id, Tensor& dst, std::vector<std::shared_ptr<void>> src, const std::optional<BufferRegion>& region) {
     auto* mesh_device = dst.device();
     TT_FATAL(mesh_device, "Tensor must be on device");
+    ttnn::run_deferred_work();
     auto& cq = mesh_device->mesh_command_queue(*cq_id);
     auto device_tensors = ttnn::distributed::get_device_tensors(dst);
     for (size_t i = 0; i < device_tensors.size(); i++) {
@@ -33,6 +35,7 @@ void read_buffer(
     TT_ASSERT(src_offset == 0, "src_offset is not supported");
     auto* mesh_device = src.device();
     TT_FATAL(mesh_device, "Tensor must be on device");
+    ttnn::run_deferred_work();
     auto& cq = mesh_device->mesh_command_queue(*cq_id);
     auto device_tensors = ttnn::distributed::get_device_tensors(src);
     for (size_t i = 0; i < device_tensors.size(); i++) {

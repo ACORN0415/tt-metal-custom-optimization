@@ -1,0 +1,180 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// Arguments of the three kernels of Conv2dFlatProgramFactory, and what they share to run several convs (steps) in one
+// program.
+//
+// Compile time: a header, then the configuration index of every step, then the configurations: steps that differ
+// only in runtime arguments (addresses, channel offsets, the core's share of the work) share one, and its code.
+// Runtime: PROGRAM_RT_ARGS words, then STEP_RT_ARGS words per step.
+//
+// All steps use the same circular buffer ids over one L1 region; at the start of a step every RISC points its own
+// view of them at the places the step's configuration gives.  That is safe because no RISC of any core still uses the
+// previous step's data then: see wait_for_step() in flat_conv_common.hpp.
+#pragma once
+
+#include <cstdint>
+#include <utility>
+
+constexpr uint32_t NUM_STEPS = get_compile_time_arg_val(0);
+constexpr uint32_t NUM_CONFIGS = get_compile_time_arg_val(1);
+constexpr uint32_t NUM_CORES = get_compile_time_arg_val(2);         // of the program
+constexpr uint32_t ACCESSOR_CT_ARGS = get_compile_time_arg_val(3);  // words of the (one) tensor accessor
+constexpr uint32_t ACCESSOR_CT_BASE = 4;                            // every tensor is a DRAM-interleaved bf16 TILE one
+constexpr uint32_t STEP_CT_BASE = ACCESSOR_CT_BASE + ACCESSOR_CT_ARGS;
+constexpr uint32_t CONFIG_CT_BASE = STEP_CT_BASE + NUM_STEPS;
+
+// Circular buffers, also the order in which a step lays them out.  Each has the same producer and the same consumer
+// RISC in every step: they keep their tile counts to themselves.
+enum FlatCb : uint32_t {
+    CB_SRC,           // input tiles, on their way to the untilizer (3x3) or the activation matrix itself (1x1)
+    CB_F,             // the flat images
+    CB_READY_READER,  // tokens: images made
+    CB_READY_WRITER,
+    CB_ACT,      // 3x3: activation matrix
+    CB_WEIGHTS,
+    CB_BIAS,
+    CB_RESIDUAL,
+    CB_OUT,
+    NUM_FLAT_CBS
+};
+
+// Must match FlatConfig in conv2d_flat_program_factory.cpp.
+template <uint32_t C>
+struct Config {
+    static constexpr uint32_t WORDS = 20 + NUM_FLAT_CBS;
+    template <uint32_t I>
+    static constexpr uint32_t arg = get_compile_time_arg_val(CONFIG_CT_BASE + C * WORDS + I);
+
+    static constexpr uint32_t KERNEL = arg<0>;  // 1 or 3
+    static constexpr uint32_t STRIDE = arg<1>;
+    static constexpr uint32_t Ct = arg<2>;  // activation stick width in tiles
+    static constexpr uint32_t H = arg<3>;
+    static constexpr uint32_t W = arg<4>;
+    static constexpr uint32_t F_BYTES = arg<5>;    // stride 2: bytes of F, in front of the images
+    static constexpr uint32_t IMG_BYTES = arg<6>;  // bytes of one image
+    static constexpr uint32_t SRC_WT = arg<7>;     // input width in tiles
+    // The channel window starts / ends in the middle of a tile: the other half belongs to someone else, read zeros.
+    static constexpr bool SKIP_FIRST_HALF = arg<8> != 0;
+    static constexpr bool SKIP_LAST_HALF = arg<9> != 0;
+    static constexpr uint32_t RES_WT = arg<10>;      // residual width in tiles, 0: no residual
+    static constexpr uint32_t OUT_HALVES = arg<11>;  // output channels / 16, rounded up
+    static constexpr uint32_t KT = arg<12>;          // output (and weight) width in tiles
+    static constexpr uint32_t KC = arg<13>;          // output tile columns per core
+    static constexpr uint32_t DST_WT = arg<14>;      // output tensor width in tiles
+    static constexpr uint32_t SUBBLOCK_W = arg<15>;
+    static constexpr uint32_t SUBBLOCK_H = arg<16>;
+    static constexpr uint32_t CHUNK_ROWS = arg<17>;  // tile rows tilized before they are multiplied
+    static constexpr uint32_t SLICES = arg<18>;      // weight slices; semaphore ids 0..
+    static constexpr bool HAS_BIAS = (arg<19> & 1) != 0;
+    static constexpr bool HAS_ACTIVATION = (arg<19> & 2) != 0;
+    template <uint32_t CB>
+    static constexpr uint32_t CB_TILES = arg<20 + CB>;
+
+    static constexpr uint32_t WEIGHT_ROWS = KERNEL * KERNEL * Ct;
+    static constexpr uint32_t SB = Ct * 64;  // stick bytes
+};
+
+constexpr uint32_t TILE_BYTES = 2048;
+// Words of the program, used by the writer.
+enum FlatProgramArg : uint32_t {
+    ARG_IS_FIRST_CORE,
+    ARG_FIRST_CORE_X,
+    ARG_FIRST_CORE_Y,
+    ARG_ALL_X0,  // multicast rectangle of all cores
+    ARG_ALL_Y0,
+    ARG_ALL_X1,
+    ARG_ALL_Y1,
+    PROGRAM_RT_ARGS
+};
+// Words of a step.  The compute kernel reads the first seven.
+enum FlatStepArg : uint32_t {
+    ARG_F0,  // first pixel of F (stride 1: may be negative, for zero rows above the image)
+    ARG_V0,  // input tile rows [v0, v0 + nv) are read
+    ARG_NV,
+    ARG_T0,  // output tile rows [t0, t0 + nt)
+    ARG_NT,
+    ARG_I0,  // stride 2: the images hold output rows [i0, i0 + in)
+    ARG_IN,
+    ARG_K0,  // first output tile column of this core
+    ARG_IN_ADDR,
+    ARG_IN_C0,  // first input tile column read
+    ARG_RES_ADDR,
+    ARG_RES_HALF0,  // first residual channel / 16
+    ARG_WEIGHTS_ADDR,
+    ARG_BIAS_ADDR,
+    ARG_OUT_ADDR,
+    ARG_OUT_C0,  // first output tile column written
+    ARG_SLICE,   // weight slice this core reads; >= SLICES: none
+    ARG_OTHERS,  // the other cores of its channel group, and their multicast rectangle
+    ARG_X0,
+    ARG_Y0,
+    ARG_X1,
+    ARG_Y1,
+    STEP_RT_ARGS
+};
+template <typename T = uint32_t>
+FORCE_INLINE T step_arg(uint32_t step, uint32_t i) {
+    return static_cast<T>(get_arg_val<uint32_t>(PROGRAM_RT_ARGS + step * STEP_RT_ARGS + i));
+}
+
+struct FlatGeometry {
+    int32_t f0;
+    uint32_t v0, nv, t0, nt;
+    int32_t i0;
+    uint32_t in;
+};
+FORCE_INLINE FlatGeometry flat_geometry(uint32_t step) {
+    return {
+        step_arg<int32_t>(step, ARG_F0),
+        step_arg(step, ARG_V0),
+        step_arg(step, ARG_NV),
+        step_arg(step, ARG_T0),
+        step_arg(step, ARG_NT),
+        step_arg<int32_t>(step, ARG_I0),
+        step_arg(step, ARG_IN)};
+}
+
+// This RISC's view of the circular buffers for a step.  The tile counters carry on: at the end of a step everything
+// that was pushed has been popped.  Addresses are bytes on the data-movement RISCs, 16-byte units on the TRISCs.
+#ifdef COMPILE_FOR_TRISC
+constexpr uint32_t CB_ADDR_SHIFT = 4;
+#else
+constexpr uint32_t CB_ADDR_SHIFT = 0;
+#endif
+#if defined(COMPILE_FOR_TRISC) && COMPILE_FOR_TRISC == 1  // the math RISC has no use for them
+FORCE_INLINE uint32_t cb_region_start() { return 0; }
+template <typename Cfg>
+FORCE_INLINE void set_up_circular_buffers(uint32_t) {}
+#else
+FORCE_INLINE uint32_t cb_region_start() {
+    return get_local_cb_interface(0).fifo_limit - get_local_cb_interface(0).fifo_size;
+}
+template <typename Cfg>
+inline void set_up_circular_buffers(uint32_t region) {
+    [&]<uint32_t... CB>(std::integer_sequence<uint32_t, CB...>) {
+        uint32_t addr = region;
+        auto set = [&](uint32_t id, uint32_t tiles) {
+            auto& cb = get_local_cb_interface(id);
+            const uint32_t size = tiles * (TILE_BYTES >> CB_ADDR_SHIFT);
+            cb.fifo_size = size;
+            cb.fifo_num_pages = tiles;
+            cb.fifo_rd_ptr = addr;
+            cb.fifo_wr_ptr = addr;
+            cb.fifo_wr_tile_ptr = 0;
+            addr += size;
+            cb.fifo_limit = addr;
+        };
+        (set(CB, Cfg::template CB_TILES<CB>), ...);
+    }(std::make_integer_sequence<uint32_t, NUM_FLAT_CBS>{});
+}
+#endif
+
+// run<Config<c>>(step) for every step, c being its configuration.
+template <typename Kernel>
+FORCE_INLINE void run_steps(Kernel& kernel) {
+    [&]<uint32_t... S>(std::integer_sequence<uint32_t, S...>) {
+        (kernel.template run<Config<get_compile_time_arg_val(STEP_CT_BASE + S)>>(S), ...);
+    }(std::make_integer_sequence<uint32_t, NUM_STEPS>{});
+}

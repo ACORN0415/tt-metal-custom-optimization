@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <tt_stl/reflection.hpp>
+#include "ttnn/deferred_work.hpp"
 #include "ttnn/graph/graph_processor.hpp"
 #include "ttnn/graph/graph_consts.hpp"
 #include "ttnn/types.hpp"
@@ -1345,6 +1346,7 @@ void GraphProcessor::clean_hook() {
 GraphProcessor::~GraphProcessor() { clean_hook(); }
 
 void GraphProcessor::begin_graph_capture(RunMode mode = RunMode::NORMAL) {
+    ttnn::run_deferred_work();  // accepted before the capture
     tt::tt_metal::GraphTracker::instance().push_processor(std::make_shared<GraphProcessor>(mode));
 }
 
@@ -1382,6 +1384,7 @@ void remove_graph_capture(const std::shared_ptr<GraphProcessor>& capture) {
 }  // namespace
 
 nlohmann::json GraphProcessor::end_graph_capture() {
+    ttnn::run_deferred_work();  // part of the capture
     auto capture = innermost_graph_capture();
     // End the capture even if finalizing it throws; see end_graph_capture_to_file.
     auto remove_capture = ttnn::make_guard([capture]() { remove_graph_capture(capture); });

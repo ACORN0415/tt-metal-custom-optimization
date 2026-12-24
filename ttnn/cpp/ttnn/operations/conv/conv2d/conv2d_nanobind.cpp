@@ -188,6 +188,9 @@ void bind_conv2d(nb::module_& mod) {
         nb::arg("input_channel_offset") = nb::none(),
         nb::arg("residual_channel_offset") = 0);
 
+    mod.def("begin_conv2d_sequence", &ttnn::begin_conv2d_sequence, "See ttnn.conv2d_sequence.");
+    mod.def("end_conv2d_sequence", &ttnn::end_conv2d_sequence, nb::arg("run") = true, "See ttnn.conv2d_sequence.");
+
     mod.def(
         "prepare_conv_weights",
         prepare_conv_weights,

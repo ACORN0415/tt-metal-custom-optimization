@@ -20,41 +20,21 @@
 
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
+#include "ttnn/cpp/ttnn/operations/conv/conv2d/device/kernels/flat_conv_args.hpp"
 
-constexpr uint32_t STRIDE = get_compile_time_arg_val(0);
-constexpr uint32_t Ct = get_compile_time_arg_val(1);  // activation stick width in tiles
-constexpr uint32_t H = get_compile_time_arg_val(2);
-constexpr uint32_t W = get_compile_time_arg_val(3);
-constexpr uint32_t F_BYTES = get_compile_time_arg_val(4);    // stride 2: bytes of F, in front of the images
-constexpr uint32_t IMG_BYTES = get_compile_time_arg_val(5);  // bytes of one image
-constexpr uint32_t KERNEL = get_compile_time_arg_val(6);     // 1 or 3
-constexpr uint32_t COMMON_CT_ARGS = 7;
-
-constexpr uint32_t SB = Ct * 64;  // stick bytes
-constexpr uint32_t TILE_BYTES = 2048;
 constexpr uint32_t FACE_BYTES = 512;
 
-// Runtime args 0..6 of every kernel.
-struct FlatGeometry {
-    int32_t f0;   // first pixel of F (stride 1: may be negative, for zero rows above the image)
-    uint32_t v0;  // input tile rows [v0, v0 + nv) are read
-    uint32_t nv;
-    uint32_t t0;  // output tile rows [t0, t0 + nt)
-    uint32_t nt;
-    int32_t i0;  // stride 2: the images hold output rows [i0, i0 + in)
-    uint32_t in;
-};
-constexpr uint32_t GEOMETRY_RT_ARGS = 7;
+// Program-wide semaphores, after those of the weight slices: a count of finished (core, step) pairs at the first
+// core, and the number of steps every core has finished, which it multicasts.
+constexpr uint32_t SEM_FINISHED = 8;
+constexpr uint32_t SEM_STEP = 9;
 
-FORCE_INLINE FlatGeometry flat_geometry() {
-    return {
-        static_cast<int32_t>(get_arg_val<uint32_t>(0)),
-        get_arg_val<uint32_t>(1),
-        get_arg_val<uint32_t>(2),
-        get_arg_val<uint32_t>(3),
-        get_arg_val<uint32_t>(4),
-        static_cast<int32_t>(get_arg_val<uint32_t>(5)),
-        get_arg_val<uint32_t>(6)};
+// Block until every core has finished the steps before this one: their outputs are in DRAM, so this step may read
+// them, and, because a core's last output tile leaves L1 after everything else is done, its L1 is free on every core.
+FORCE_INLINE void wait_for_step(uint32_t step) {
+    if (step > 0) {
+        noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_STEP)), step);
+    }
 }
 
 FORCE_INLINE uint64_t self(uint32_t l1_addr) { return get_noc_addr(my_x[noc_index], my_y[noc_index], l1_addr); }
@@ -84,8 +64,9 @@ inline void zero_every(uint32_t dst, uint32_t end, uint32_t step, uint32_t n) {
 
 // Stride 1: waits for F, then writes the image of one window column.  LAST_PIXEL: zero the last pixel of every row
 // (column -1), else the first (column +1); the kernel that makes the latter also clears F around the image.
-template <bool LAST_PIXEL>
-inline void make_image_stride1(const FlatGeometry& g, uint32_t f, uint32_t image, uint32_t cb_f) {
+template <typename Cfg, bool LAST_PIXEL>
+inline void make_image_stride1(const FlatGeometry& g, uint32_t f, uint32_t image) {
+    constexpr uint32_t H = Cfg::H, W = Cfg::W, SB = Cfg::SB, IMG_BYTES = Cfg::IMG_BYTES;
     const uint32_t first_px = g.v0 * 32, read_px = g.nv * 32;
     const uint32_t lead = static_cast<uint32_t>(static_cast<int32_t>(first_px) - g.f0) * SB;  // rows above the image
     const uint32_t valid_px = H * W - first_px < read_px ? H * W - first_px : read_px;
@@ -96,7 +77,7 @@ inline void make_image_stride1(const FlatGeometry& g, uint32_t f, uint32_t image
         zero(f, lead);
         zero(f + lead + read, IMG_BYTES - lead - read);
     }
-    cb_wait_front(cb_f, g.nv * Ct);
+    cb_wait_front(CB_F, g.nv * Cfg::Ct);
     if constexpr (!LAST_PIXEL) {
         zero(f + lead + valid, read - valid);  // padding rows of the last input tile row
     }
@@ -110,9 +91,9 @@ inline void make_image_stride1(const FlatGeometry& g, uint32_t f, uint32_t image
 
 // Stride 2 (H and W even): waits for F, then collects source rows 2 * o + ODD into `image`, and the same with the
 // last pixel pair of every row zeroed into `image_prev`.
-template <uint32_t ODD>
-inline void make_images_stride2(
-    const FlatGeometry& g, uint32_t f, uint32_t image, uint32_t image_prev, uint32_t cb_f) {
+template <typename Cfg, uint32_t ODD>
+inline void make_images_stride2(const FlatGeometry& g, uint32_t f, uint32_t image, uint32_t image_prev) {
+    constexpr uint32_t H = Cfg::H, W = Cfg::W, SB = Cfg::SB, IMG_BYTES = Cfg::IMG_BYTES;
     constexpr uint32_t ROW_BYTES = W * SB, OH = H / 2;
     const uint32_t lead = g.i0 < 0 ? static_cast<uint32_t>(-g.i0) * ROW_BYTES : 0;
     const uint32_t r0 = g.i0 < 0 ? 0 : g.i0;
@@ -123,7 +104,7 @@ inline void make_images_stride2(
     zero(image_prev, lead);
     zero(image + lead + body, IMG_BYTES - lead - body);
     zero(image_prev + lead + body, IMG_BYTES - lead - body);
-    cb_wait_front(cb_f, g.nv * Ct);
+    cb_wait_front(CB_F, g.nv * Cfg::Ct);
     uint32_t src = f + ((2 * r0 + ODD) * W - g.v0 * 32) * SB, dst = image + lead;
     for (uint32_t r = r0; r < r1; ++r, src += 2 * ROW_BYTES, dst += ROW_BYTES) {
         noc_async_read(self(src), dst, ROW_BYTES);

@@ -20,43 +20,79 @@ FORCE_INLINE void zero_half_tile(uint32_t dst, uint32_t half) {
     zero(dst + (2 + half) * FACE_BYTES, FACE_BYTES);
 }
 
-void kernel_main() {
-    constexpr uint32_t cb_src = get_compile_time_arg_val(COMMON_CT_ARGS);
-    constexpr uint32_t cb_f = get_compile_time_arg_val(COMMON_CT_ARGS + 1);
-    constexpr uint32_t cb_ready = get_compile_time_arg_val(COMMON_CT_ARGS + 2);
-    constexpr uint32_t cb_residual = get_compile_time_arg_val(COMMON_CT_ARGS + 3);
-    constexpr uint32_t SRC_WT = get_compile_time_arg_val(COMMON_CT_ARGS + 4);  // input width in tiles
-    constexpr uint32_t SRC_C0 = get_compile_time_arg_val(COMMON_CT_ARGS + 5);  // first tile column read
-    // The channel window starts / ends in the middle of a tile: the other half belongs to someone else, read zeros.
-    constexpr bool SKIP_FIRST_HALF = get_compile_time_arg_val(COMMON_CT_ARGS + 6) != 0;
-    constexpr bool SKIP_LAST_HALF = get_compile_time_arg_val(COMMON_CT_ARGS + 7) != 0;
-    constexpr uint32_t RES_WT = get_compile_time_arg_val(COMMON_CT_ARGS + 8);  // residual width in tiles, 0: none
-    constexpr uint32_t RES_HALF0 = get_compile_time_arg_val(COMMON_CT_ARGS + 9);  // first residual channel / 16
-    constexpr uint32_t OUT_HALVES = get_compile_time_arg_val(COMMON_CT_ARGS + 10);  // output channels / 16, rounded up
-    constexpr uint32_t KC = get_compile_time_arg_val(COMMON_CT_ARGS + 11);          // output tile columns per core
-    constexpr uint32_t NT = get_compile_time_arg_val(COMMON_CT_ARGS + 12);          // most output tile rows per core
-    constexpr uint32_t SRC_CB_ROWS = get_compile_time_arg_val(COMMON_CT_ARGS + 13);  // capacity of cb_src
-    constexpr uint32_t READ_ROWS = 4;
-    constexpr auto src_args = TensorAccessorArgs<COMMON_CT_ARGS + 14>();
-    constexpr auto res_args = TensorAccessorArgs<src_args.next_compile_time_args_offset()>();
+struct Reader {
+    const uint32_t region = cb_region_start();
 
-    const FlatGeometry g = flat_geometry();
-    if (g.nt == 0) {
-        return;
+    template <typename Cfg>
+    __attribute__((noinline)) void run(uint32_t step) {
+        constexpr uint32_t Ct = Cfg::Ct, KC = Cfg::KC;
+        const FlatGeometry g = flat_geometry(step);
+        if (g.nt == 0) {
+            return;
+        }
+        wait_for_step(step);
+        set_up_circular_buffers<Cfg>(region);
+        if constexpr (Cfg::KERNEL == 1 && Cfg::RES_WT != 0) {
+            read_residual<Cfg>(step, g);  // first: the compute kernel wants it before it frees any activation
+        }
+
+        // The input, a few rows per DRAM round trip, never across the end of the CB.
+        constexpr uint32_t SRC_CB_ROWS = Cfg::template CB_TILES<CB_SRC> / Ct, READ_ROWS = 4;
+        const auto src = TensorAccessor(accessor_args, step_arg(step, ARG_IN_ADDR), TILE_BYTES);
+        const uint32_t first_page = g.v0 * Cfg::SRC_WT + step_arg(step, ARG_IN_C0);
+        for (uint32_t r = 0, cb_row = 0, batch = 0; r < g.nv; r += batch) {
+            batch = g.nv - r < READ_ROWS ? g.nv - r : READ_ROWS;
+            batch = SRC_CB_ROWS - cb_row < batch ? SRC_CB_ROWS - cb_row : batch;
+            cb_row = cb_row + batch == SRC_CB_ROWS ? 0 : cb_row + batch;
+            cb_reserve_back(CB_SRC, batch * Ct);
+            uint32_t dst = get_write_ptr(CB_SRC);
+            for (uint32_t i = 0; i < batch; ++i) {
+                uint32_t page = first_page + (r + i) * Cfg::SRC_WT;
+                for (uint32_t c = 0; c < Ct; ++c, ++page, dst += TILE_BYTES) {
+                    if (Cfg::SKIP_FIRST_HALF && c == 0) {
+                        zero_half_tile(dst, 0);
+                        read_half_tile(src, page, 1, dst, 1);
+                    } else if (Cfg::SKIP_LAST_HALF && c == Ct - 1) {
+                        read_half_tile(src, page, 0, dst, 0);
+                        zero_half_tile(dst, 1);
+                    } else {
+                        noc_async_read_one_packet(src.get_noc_addr(page), dst, TILE_BYTES);
+                    }
+                }
+            }
+            noc_async_read_barrier();
+            cb_push_back(CB_SRC, batch * Ct);
+        }
+
+        if constexpr (Cfg::KERNEL == 3) {
+            if constexpr (Cfg::RES_WT != 0) {
+                read_residual<Cfg>(step, g);
+            }
+            const uint32_t f = get_read_ptr(CB_F);
+            if constexpr (Cfg::STRIDE == 1) {
+                make_image_stride1<Cfg, false>(g, f, f + Cfg::IMG_BYTES);
+            } else {
+                make_images_stride2<Cfg, 0>(g, f, f + Cfg::F_BYTES, f + Cfg::F_BYTES + Cfg::IMG_BYTES);
+            }
+            cb_reserve_back(CB_READY_READER, 1);
+            cb_push_back(CB_READY_READER, 1);
+        }
     }
-    auto read_residual = [&]() {
-        const uint32_t res_addr = get_arg_val<uint32_t>(GEOMETRY_RT_ARGS + 1);
-        const uint32_t k0 = get_arg_val<uint32_t>(GEOMETRY_RT_ARGS + 2);  // first output tile column of this core
-        const auto res = TensorAccessor(res_args, res_addr, TILE_BYTES);
-        cb_reserve_back(cb_residual, NT * KC);
-        uint32_t dst = get_write_ptr(cb_residual);
+
+    template <typename Cfg>
+    FORCE_INLINE void read_residual(uint32_t step, const FlatGeometry& g) {
+        constexpr uint32_t KC = Cfg::KC, TILES = Cfg::template CB_TILES<CB_RESIDUAL>;
+        const auto res = TensorAccessor(accessor_args, step_arg(step, ARG_RES_ADDR), TILE_BYTES);
+        const uint32_t half0 = step_arg(step, ARG_RES_HALF0), k0 = step_arg(step, ARG_K0);
+        cb_reserve_back(CB_RESIDUAL, TILES);
+        uint32_t dst = get_write_ptr(CB_RESIDUAL);
         for (uint32_t r = 0; r < g.nt; ++r) {
-            const uint32_t row_page = (g.t0 + r) * RES_WT;
+            const uint32_t row_page = (g.t0 + r) * Cfg::RES_WT;
             for (uint32_t c = 0; c < KC; ++c, dst += TILE_BYTES) {
-                const uint32_t out_half = 2 * (k0 + c), res_half = RES_HALF0 + out_half;
-                const bool has_second = out_half + 1 < OUT_HALVES;
-                if (RES_HALF0 % 2 == 0 && has_second) {
-                    noc_async_read_page(row_page + res_half / 2, res, dst);
+                const uint32_t out_half = 2 * (k0 + c), res_half = half0 + out_half;
+                const bool has_second = out_half + 1 < Cfg::OUT_HALVES;
+                if (half0 % 2 == 0 && has_second) {
+                    noc_async_read_one_packet(res.get_noc_addr(row_page + res_half / 2), dst, TILE_BYTES);
                     continue;
                 }
                 read_half_tile(res, row_page + res_half / 2, res_half % 2, dst, 0);
@@ -68,51 +104,13 @@ void kernel_main() {
             }
         }
         noc_async_read_barrier();
-        cb_push_back(cb_residual, NT * KC);
-    
-    };
-    if constexpr (KERNEL == 1 && RES_WT != 0) {
-        read_residual();  // first: the compute kernel wants it before it frees any activation
+        cb_push_back(CB_RESIDUAL, TILES);
     }
 
-    const uint32_t src_addr = get_arg_val<uint32_t>(GEOMETRY_RT_ARGS);
-    const auto src = TensorAccessor(src_args, src_addr, TILE_BYTES);
-    // A few rows per DRAM round trip, never across the end of the CB.
-    for (uint32_t r = 0, cb_row = 0, batch = 0; r < g.nv; r += batch) {
-        batch = g.nv - r < READ_ROWS ? g.nv - r : READ_ROWS;
-        batch = SRC_CB_ROWS - cb_row < batch ? SRC_CB_ROWS - cb_row : batch;
-        cb_row = cb_row + batch == SRC_CB_ROWS ? 0 : cb_row + batch;
-        cb_reserve_back(cb_src, batch * Ct);
-        uint32_t dst = get_write_ptr(cb_src);
-        for (uint32_t i = 0; i < batch; ++i) {
-            uint32_t page = (g.v0 + r + i) * SRC_WT + SRC_C0;
-            for (uint32_t c = 0; c < Ct; ++c, ++page, dst += TILE_BYTES) {
-                if (SKIP_FIRST_HALF && c == 0) {
-                    zero_half_tile(dst, 0);
-                    read_half_tile(src, page, 1, dst, 1);
-                } else if (SKIP_LAST_HALF && c == Ct - 1) {
-                    read_half_tile(src, page, 0, dst, 0);
-                    zero_half_tile(dst, 1);
-                } else {
-                    noc_async_read_page(page, src, dst);
-                }
-            }
-        }
-        noc_async_read_barrier();
-        cb_push_back(cb_src, batch * Ct);
-    }
+    static constexpr auto accessor_args = TensorAccessorArgs<ACCESSOR_CT_BASE>();
+};
 
-    if constexpr (KERNEL == 3) {
-        if constexpr (RES_WT != 0) {
-            read_residual();
-        }
-        const uint32_t f = get_read_ptr(cb_f);
-        if constexpr (STRIDE == 1) {
-            make_image_stride1<false>(g, f, f + IMG_BYTES, cb_f);
-        } else {
-            make_images_stride2<0>(g, f, f + F_BYTES, f + F_BYTES + IMG_BYTES, cb_f);
-        }
-        cb_reserve_back(cb_ready, 1);
-        cb_push_back(cb_ready, 1);
-    }
+void kernel_main() {
+    Reader reader;
+    run_steps(reader);
 }

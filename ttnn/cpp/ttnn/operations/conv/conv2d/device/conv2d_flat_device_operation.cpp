@@ -16,10 +16,11 @@ namespace {
 void validate_flat_conv_tensor(const Tensor& t, uint32_t rows, uint32_t channels_end, std::string_view name) {
     const auto& tile = t.tensor_spec().tile();
     TT_FATAL(
-        t.layout() == Layout::TILE && t.dtype() == DataType::BFLOAT16 && !t.memory_config().is_sharded() &&
+        t.layout() == Layout::TILE && t.dtype() == DataType::BFLOAT16 && t.memory_config().is_dram() &&
+            !t.memory_config().is_sharded() &&
             tile.get_height() == tt::constants::TILE_HEIGHT && tile.get_width() == tt::constants::TILE_WIDTH &&
             !tile.get_transpose_of_faces() && !tile.get_transpose_within_face(),
-        "conv2d_flat: the {} must be an interleaved bf16 tensor of 32x32 tiles",
+        "conv2d_flat: the {} must be a DRAM-interleaved bf16 tensor of 32x32 tiles",
         name);
     TT_FATAL(
         t.logical_shape().rank() == 4 && t.logical_shape()[0] == 1 && t.logical_shape()[1] == 1 &&
@@ -42,8 +43,13 @@ ttnn::Shape conv2d_flat_weights_shape(
                            : ttnn::Shape({positions, 1, width, out_channels});
 }
 
-void Conv2dFlatOperation::validate_on_program_cache_miss(
-    const operation_attributes_t& args, const tensor_args_t& tensors) {
+namespace {
+void validate_flat_conv_step(const Conv2dFlatStep& args, const std::vector<Tensor>& tensors) {
+    auto tensor = [&](uint32_t i) -> const Tensor& {
+        TT_FATAL(i < tensors.size(), "conv2d_flat: tensor {} of {}", i, tensors.size());
+        return tensors[i];
+    };
+    const Tensor &input = tensor(args.input), &weights = tensor(args.weights), &output = tensor(args.output);
     const uint32_t H = args.input_height, W = args.input_width, s = args.stride;
     TT_FATAL(
         (args.kernel == 1 && H > 0 && W > 0 && s == 1 && args.input_channel_offset % tt::constants::TILE_WIDTH == 0) ||
@@ -57,61 +63,71 @@ void Conv2dFlatOperation::validate_on_program_cache_miss(
         "conv2d_flat: input and residual channel windows must be 16-aligned, output windows tile-aligned");
     const uint32_t out_rows = (H / s) * (W / s);
     const uint32_t out_end = args.output_channel_offset + tt::round_up(args.out_channels, tt::constants::TILE_WIDTH);
-    validate_flat_conv_tensor(tensors.input, H * W, args.input_channel_offset + args.in_channels, "input");
+    validate_flat_conv_tensor(input, H * W, args.input_channel_offset + args.in_channels, "input");
     const auto weights_shape =
         conv2d_flat_weights_shape(args.kernel, args.in_channels, args.out_channels, args.input_channel_offset);
     TT_FATAL(
-        tensors.weights.layout() == Layout::TILE && tensors.weights.dtype() == DataType::BFLOAT16 &&
-            !tensors.weights.memory_config().is_sharded() && tensors.weights.logical_shape() == weights_shape,
-        "conv2d_flat: the weights must be interleaved bf16 TILE {}, got {}",
+        weights.layout() == Layout::TILE && weights.dtype() == DataType::BFLOAT16 && weights.memory_config().is_dram() &&
+            !weights.memory_config().is_sharded() && weights.logical_shape() == weights_shape,
+        "conv2d_flat: the weights must be DRAM-interleaved bf16 TILE {}, got {}",
         weights_shape,
-        tensors.weights.logical_shape());
-    if (tensors.bias.has_value()) {
-        validate_flat_conv_tensor(*tensors.bias, tt::constants::TILE_HEIGHT, args.out_channels, "bias");
+        weights.logical_shape());
+    if (args.bias.has_value()) {
+        validate_flat_conv_tensor(tensor(*args.bias), tt::constants::TILE_HEIGHT, args.out_channels, "bias");
     }
-    auto same_buffer = [](const Tensor& a, const Tensor& b) {
-        return a.buffer()->address() == b.buffer()->address() && a.buffer()->buffer_type() == b.buffer()->buffer_type();
-    };
-    if (tensors.output.has_value()) {
-        validate_flat_conv_tensor(*tensors.output, out_rows, out_end, "output");
-        // Every core reads the input rows around its own while the others already write.
-        TT_FATAL(
-            !same_buffer(*tensors.output, tensors.input) ||
-                args.input_channel_offset + args.in_channels <= args.output_channel_offset ||
-                out_end <= args.input_channel_offset,
-            "conv2d_flat: input and output channel windows of the same tensor must not overlap");
-    }
-    if (tensors.residual.has_value()) {
+    auto same_buffer = [](const Tensor& a, const Tensor& b) { return a.buffer()->address() == b.buffer()->address(); };
+    validate_flat_conv_tensor(output, out_rows, out_end, "output");
+    // Every core reads the input rows around its own while the others already write.
+    TT_FATAL(
+        !same_buffer(output, input) ||
+            args.input_channel_offset + args.in_channels <= args.output_channel_offset ||
+            out_end <= args.input_channel_offset,
+        "conv2d_flat: input and output channel windows of the same tensor must not overlap");
+    if (args.residual.has_value()) {
+        const Tensor& residual = tensor(*args.residual);
         const uint32_t first = args.residual_channel_offset, end = first + args.out_channels;
-        validate_flat_conv_tensor(*tensors.residual, out_rows, end, "residual");
+        validate_flat_conv_tensor(residual, out_rows, end, "residual");
         // A core reads its residual tiles before it writes the same tiles, so an exact overlap is fine.
         TT_FATAL(
-            !tensors.output.has_value() || !same_buffer(*tensors.output, *tensors.residual) ||
-                end <= args.output_channel_offset || out_end <= first || first == args.output_channel_offset,
+            !same_buffer(output, residual) || end <= args.output_channel_offset || out_end <= first ||
+                first == args.output_channel_offset,
             "conv2d_flat: residual and output channel windows of the same tensor must not partly overlap");
+    }
+}
+}  // namespace
+
+void Conv2dFlatOperation::validate_on_program_cache_miss(
+    const operation_attributes_t& args, const tensor_args_t& tensors) {
+    TT_FATAL(
+        !args.steps.empty() && args.steps.size() <= CONV2D_FLAT_MAX_STEPS,
+        "conv2d_flat: {} steps, but a program takes 1 to {}",
+        args.steps.size(),
+        CONV2D_FLAT_MAX_STEPS);
+    std::optional<ttnn::operations::unary::UnaryWithParam> activation;
+    for (const auto& step : args.steps) {
+        validate_flat_conv_step(step, tensors.tensors);
+        if (step.activation.has_value()) {
+            TT_FATAL(
+                !activation.has_value() || same_activation(*activation, *step.activation),
+                "conv2d_flat: all steps with an activation must have the same");
+            activation = step.activation;
+        }
     }
 }
 
 Conv2dFlatOperation::spec_return_value_t Conv2dFlatOperation::compute_output_specs(
     const operation_attributes_t& args, const tensor_args_t& tensors) {
-    if (tensors.output.has_value()) {
-        return tensors.output->tensor_spec();
-    }
-    return TensorSpec(
-        ttnn::Shape(
-            {1,
-             1,
-             (args.input_height / args.stride) * (args.input_width / args.stride),
-             args.output_channel_offset + args.out_channels}),
-        TensorLayout(DataType::BFLOAT16, PageConfig(Layout::TILE), args.output_mem_config));
+    return tensors.tensors.at(args.steps.back().output).tensor_spec();
 }
 
 Conv2dFlatOperation::tensor_return_value_t Conv2dFlatOperation::create_output_tensors(
     const operation_attributes_t& args, const tensor_args_t& tensors) {
-    if (tensors.output.has_value()) {
-        return *tensors.output;
-    }
-    return create_device_tensor(compute_output_specs(args, tensors), tensors.input.device());
+    return tensors.tensors.at(args.steps.back().output);
+}
+
+std::vector<TensorTopology> Conv2dFlatOperation::compute_output_topologies(
+    const operation_attributes_t& args, const tensor_args_t& tensors) {
+    return {tensors.tensors.at(args.steps.back().output).tensor_topology()};
 }
 
 ttnn::Tensor conv2d_flat(const Conv2dFlatParams& params, const Conv2dFlatInputs& tensors) {

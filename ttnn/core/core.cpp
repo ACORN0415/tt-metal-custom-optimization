@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include "ttnn/deferred_work.hpp"
 #include "ttnn/core.hpp"
 #include <tt_stl/caseless_comparison.hpp>
 #include <enchantum/enchantum.hpp>
@@ -72,6 +73,7 @@ ScopeGuard with_command_queue_id(QueueId cq_id) {
 
 tt::tt_metal::distributed::MeshCommandQueue& current_mesh_command_queue(
     tt::tt_metal::distributed::MeshDevice& mesh_device, std::optional<QueueId> cq_id) {
+    ttnn::run_deferred_work();  // whatever the caller puts on a queue comes after it
     return mesh_device.mesh_command_queue(cq_id.value_or(get_current_command_queue_id_for_thread()).get());
 }
 

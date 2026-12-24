@@ -5,6 +5,7 @@
 #include "ttnn/operations/conv/conv2d/device/conv2d_flat_device_operation.hpp"
 
 #include <algorithm>
+#include <array>
 #include <map>
 #include <string>
 
@@ -24,6 +25,7 @@ namespace {
 constexpr uint32_t FLAT_TILE_BYTES = 2048;
 constexpr uint32_t FLAT_DST_TILES = 8;
 constexpr uint32_t FLAT_MAX_WEIGHT_SLICES = 8;
+constexpr uint32_t FLAT_STEP_RT_ARGS = 22;  // FlatStepArg in kernels/flat_conv_args.hpp
 
 int32_t floor_div(int32_t a, int32_t b) { return a >= 0 ? a / b : -((-a + b - 1) / b); }
 int32_t ceil_div(int32_t a, int32_t b) { return -floor_div(-a, b); }
@@ -55,7 +57,6 @@ Conv2dFlatLayout conv2d_flat_layout(
     l.group_cores = l.group_grid_rows * grid.x;
     l.cols = kt / l.groups;
     l.rows = tt::div_up(out_tile_rows, l.group_cores);
-    l.all_cores = CoreRangeSet(CoreRange({0, 0}, {grid.x - 1, l.groups * l.group_grid_rows - 1}));
     for (uint32_t w = 1; w <= std::min(l.cols, FLAT_DST_TILES); ++w) {
         if (l.cols % w == 0) {
             l.subblock_w = w;
@@ -113,12 +114,15 @@ Conv2dFlatLayout conv2d_flat_layout(
         l.image_bytes = image_rows * W * stick;
         l.cb_f_tiles = tt::div_up(l.f_bytes + 4 * l.image_bytes, FLAT_TILE_BYTES);
     }
-    l.cb_act_tiles = l.chunk_rows * act_width;
+    (kernel == 1 ? l.cb_src_tiles : l.cb_act_tiles) = l.chunk_rows * act_width;
     l.cb_weights_tiles = kernel * kernel * l.ct * l.cols;
     l.cb_out_tiles = l.chunk_rows * l.cols;
+    l.cb_ready_tiles = kernel == 3 ? 1 : 0;
+    l.cb_bias_tiles = l.cols;
+    l.cb_residual_tiles = has_residual ? l.rows * l.cols : 0;
     l.l1_bytes = static_cast<uint64_t>(FLAT_TILE_BYTES) *
-                 (l.cb_src_tiles + l.cb_f_tiles + 2 + l.cb_act_tiles + l.cb_weights_tiles + l.cols + l.cb_out_tiles +
-                  (has_residual ? l.rows * l.cols : 0));
+                 (l.cb_src_tiles + l.cb_f_tiles + 2 * l.cb_ready_tiles + l.cb_act_tiles + l.cb_weights_tiles +
+                  l.cb_bias_tiles + l.cb_residual_tiles + l.cb_out_tiles);
     return l;
 }
 
@@ -149,194 +153,236 @@ uint64_t conv2d_flat_cycles(const Conv2dFlatLayout& l, uint32_t kernel, tt::ARCH
     return read + multiply;
 }
 
-ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
-    const Conv2dFlatParams& args, const Conv2dFlatInputs& tensors, Tensor& output) {
-    constexpr uint32_t TW = tt::constants::TILE_WIDTH;
-    auto* device = tensors.input.device();
-    const bool has_bias = tensors.bias.has_value(), has_residual = tensors.residual.has_value();
-    const auto l = conv2d_flat_layout(
-        device->compute_with_storage_grid_size(),
-        args.input_height,
-        args.input_width,
-        args.kernel,
-        args.stride,
-        args.in_channels,
-        args.out_channels,
-        args.input_channel_offset,
-        has_residual,
-        args.groups,
-        args.chunk_rows);
-    const uint32_t kt = l.groups * l.cols;
-    const uint32_t slices = std::min({l.group_cores, args.kernel * args.kernel * l.ct, FLAT_MAX_WEIGHT_SLICES});
+namespace {
+constexpr uint32_t NUM_FLAT_CBS = 9;  // FlatCb in kernels/flat_conv_args.hpp
 
-    enum : uint32_t { SRC, F, READY_READER, READY_WRITER, ACT, WEIGHTS, BIAS, RESIDUAL, OUT };
+Conv2dFlatLayout layout_of(const Conv2dFlatStep& step, CoreCoord grid) {
+    return conv2d_flat_layout(
+        grid,
+        step.input_height,
+        step.input_width,
+        step.kernel,
+        step.stride,
+        step.in_channels,
+        step.out_channels,
+        step.input_channel_offset,
+        step.residual.has_value(),
+        step.groups,
+        step.chunk_rows);
+}
+
+uint32_t weight_slices(const Conv2dFlatStep& step, const Conv2dFlatLayout& l) {
+    return std::min({l.group_cores, step.kernel * step.kernel * l.ct, FLAT_MAX_WEIGHT_SLICES});
+}
+
+// The compile-time words of a step: Config in kernels/flat_conv_args.hpp.
+std::vector<uint32_t> config_of(
+    const Conv2dFlatStep& step, const Conv2dFlatLayout& l, const std::vector<Tensor>& tensors) {
+    constexpr uint32_t TW = tt::constants::TILE_WIDTH;
+    auto width = [&](uint32_t tensor) -> uint32_t { return tensors[tensor].padded_shape()[-1] / TW; };
+    const uint32_t first_half = step.input_channel_offset % TW;
+    return {
+        step.kernel,
+        step.stride,
+        l.ct,
+        step.input_height,
+        step.input_width,
+        l.f_bytes,
+        l.image_bytes,
+        width(step.input),
+        first_half != 0,
+        (first_half + step.in_channels) % TW != 0,
+        step.residual.has_value() ? width(*step.residual) : 0,
+        tt::div_up(step.out_channels, 16),
+        l.groups * l.cols,
+        l.cols,
+        width(step.output),
+        l.subblock_w,
+        l.subblock_h,
+        l.chunk_rows,
+        weight_slices(step, l),
+        (step.bias.has_value() ? 1u : 0u) | (step.activation.has_value() ? 2u : 0u),
+        l.cb_src_tiles,
+        l.cb_f_tiles,
+        l.cb_ready_tiles,
+        l.cb_ready_tiles,
+        l.cb_act_tiles,
+        l.cb_weights_tiles,
+        l.cb_bias_tiles,
+        l.cb_residual_tiles,
+        l.cb_out_tiles};
+}
+}  // namespace
+
+namespace {
+uint32_t code_of(const std::vector<std::vector<uint32_t>>& configs) {
+    uint32_t units = 0;
+    for (const auto& config : configs) {
+        units += config[0] == 3 ? 2 : 1;  // the kernel size
+    }
+    return units;
+}
+}  // namespace
+
+uint32_t conv2d_flat_code(const Conv2dFlatParams& params, const Conv2dFlatInputs& tensors) {
+    std::vector<std::vector<uint32_t>> configs;
+    for (const auto& step : params.steps) {
+        const CoreCoord grid = tensors.tensors[step.input].device()->compute_with_storage_grid_size();
+        auto config = config_of(step, layout_of(step, grid), tensors.tensors);
+        if (std::find(configs.begin(), configs.end(), config) == configs.end()) {
+            configs.push_back(std::move(config));
+        }
+    }
+    return code_of(configs);
+}
+
+ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
+    const Conv2dFlatParams& args, const Conv2dFlatInputs& tensor_args, Tensor& /*output*/) {
+    constexpr uint32_t TW = tt::constants::TILE_WIDTH;
+    const auto& tensors = tensor_args.tensors;
+    auto* device = tensors[0].device();
+    const CoreCoord grid = device->compute_with_storage_grid_size();
+
+    std::vector<Conv2dFlatLayout> layouts;
+    std::vector<std::vector<uint32_t>> configs;
+    std::vector<uint32_t> config_index;
+    uint32_t grid_rows = 0;
+    uint64_t l1_bytes = 0;
+    for (const auto& step : args.steps) {
+        const auto& l = layouts.emplace_back(layout_of(step, grid));
+        grid_rows = std::max(grid_rows, l.groups * l.group_grid_rows);
+        l1_bytes = std::max(l1_bytes, l.l1_bytes);
+        auto config = config_of(step, l, tensors);
+        const auto it = std::find(configs.begin(), configs.end(), config);
+        config_index.push_back(it - configs.begin());
+        if (it == configs.end()) {
+            configs.push_back(std::move(config));
+        }
+    }
+    TT_FATAL(
+        code_of(configs) <= CONV2D_FLAT_MAX_CODE,
+        "conv2d_flat: {} different steps take {} units of kernel code, but a program holds {}",
+        configs.size(),
+        code_of(configs),
+        CONV2D_FLAT_MAX_CODE);
+    const uint32_t num_cores = grid.x * grid_rows;
+    const CoreRangeSet all_cores(CoreRange({0, 0}, {grid.x - 1, grid_rows - 1}));
+
     ProgramDescriptor desc;
-    auto add_cb = [&](uint32_t id, uint32_t tiles) {
-        desc.cbs.push_back(CBDescriptor{
-            .total_size = tiles * FLAT_TILE_BYTES,
-            .core_ranges = l.all_cores,
-            .format_descriptors = {{CBFormatDescriptor{
-                .buffer_index = static_cast<uint8_t>(id),
-                .data_format = tt::DataFormat::Float16_b,
-                .page_size = FLAT_TILE_BYTES}}},
-        });
-    };
-    if (args.kernel == 3) {
-        add_cb(SRC, l.cb_src_tiles);
-        add_cb(F, l.cb_f_tiles);
-        add_cb(READY_READER, 1);
-        add_cb(READY_WRITER, 1);
+    // One region for all circular buffers; the kernels divide it for each step.
+    CBDescriptor cbs{.total_size = static_cast<uint32_t>(l1_bytes), .core_ranges = all_cores};
+    for (uint32_t id = 0; id < NUM_FLAT_CBS; ++id) {
+        cbs.format_descriptors.push_back(CBFormatDescriptor{
+            .buffer_index = static_cast<uint8_t>(id),
+            .data_format = tt::DataFormat::Float16_b,
+            .page_size = FLAT_TILE_BYTES});
     }
-    add_cb(ACT, l.cb_act_tiles);
-    add_cb(WEIGHTS, l.cb_weights_tiles);
-    if (has_bias) {
-        add_cb(BIAS, l.cols);
+    desc.cbs.push_back(std::move(cbs));
+    // One per weight slice, then the two of the step barrier (flat_conv_common.hpp).
+    for (uint32_t id = 0; id < FLAT_MAX_WEIGHT_SLICES + 2; ++id) {
+        desc.semaphores.push_back(SemaphoreDescriptor{.id = id, .core_ranges = all_cores, .initial_value = 0});
     }
-    if (has_residual) {
-        add_cb(RESIDUAL, l.rows * l.cols);
-    }
-    add_cb(OUT, l.cb_out_tiles);
-    for (uint32_t s = 0; s < slices; ++s) {
-        desc.semaphores.push_back(SemaphoreDescriptor{.id = s, .core_ranges = l.all_cores, .initial_value = 0});
+
+    std::vector<uint32_t> accessor;
+    TensorAccessorArgs(*tensors[0].buffer()).append_to(accessor);  // the same for every DRAM-interleaved tensor
+    std::vector<uint32_t> compile_time_args = {
+        static_cast<uint32_t>(args.steps.size()),
+        static_cast<uint32_t>(configs.size()),
+        num_cores,
+        static_cast<uint32_t>(accessor.size())};
+    compile_time_args.insert(compile_time_args.end(), accessor.begin(), accessor.end());
+    compile_time_args.insert(compile_time_args.end(), config_index.begin(), config_index.end());
+    for (const auto& config : configs) {
+        compile_time_args.insert(compile_time_args.end(), config.begin(), config.end());
     }
 
     const std::string dir = "ttnn/cpp/ttnn/operations/conv/conv2d/device/kernels/";
-    const std::vector<uint32_t> common = {
-        args.stride, l.ct, args.input_height, args.input_width, l.f_bytes, l.image_bytes, args.kernel};
-    const uint32_t first_half = args.input_channel_offset % TW;
-    const Tensor& residual = has_residual ? *tensors.residual : tensors.input;
-    const Tensor& bias = has_bias ? *tensors.bias : tensors.weights;
-
-    std::vector<uint32_t> reader_ct = common;
-    reader_ct.insert(
-        reader_ct.end(),
-        {args.kernel == 1 ? ACT : SRC,
-         F,
-         READY_READER,
-         RESIDUAL,
-         tensors.input.padded_shape()[-1] / TW,
-         args.input_channel_offset / TW,
-         first_half != 0,
-         (first_half + args.in_channels) % TW != 0,
-         has_residual ? residual.padded_shape()[-1] / TW : 0,
-         args.residual_channel_offset / 16,
-         tt::div_up(args.out_channels, 16),
-         l.cols,
-         l.rows,
-         (args.kernel == 1 ? l.cb_act_tiles : l.cb_src_tiles) / l.ct});
-    TensorAccessorArgs(*tensors.input.buffer()).append_to(reader_ct);
-    TensorAccessorArgs(*residual.buffer()).append_to(reader_ct);
-
-    std::vector<uint32_t> writer_ct = common;
-    writer_ct.insert(
-        writer_ct.end(),
-        {F,
-         READY_WRITER,
-         WEIGHTS,
-         BIAS,
-         OUT,
-         kt,
-         l.cols,
-         output.padded_shape()[-1] / TW,
-         args.output_channel_offset / TW,
-         l.subblock_h,
-         l.subblock_w,
-         l.chunk_rows,
-         slices,
-         has_bias});
-    TensorAccessorArgs(*tensors.weights.buffer()).append_to(writer_ct);
-    TensorAccessorArgs(*bias.buffer()).append_to(writer_ct);
-    TensorAccessorArgs(*output.buffer()).append_to(writer_ct);
-
-    std::vector<uint32_t> compute_ct = common;
-    compute_ct.insert(
-        compute_ct.end(),
-        {SRC,
-         F,
-         READY_READER,
-         READY_WRITER,
-         ACT,
-         WEIGHTS,
-         BIAS,
-         RESIDUAL,
-         OUT,
-         l.cols,
-         l.subblock_h,
-         l.subblock_w,
-         l.chunk_rows,
-         has_bias,
-         has_residual ? l.rows * l.cols : 0});
-
-    KernelDescriptor reader;
-    reader.kernel_source = dir + "flat_conv_reader.cpp";
-    reader.core_ranges = l.all_cores;
-    reader.compile_time_args = reader_ct;
     const NOC writer_noc = tt::tt_metal::detail::preferred_noc_for_dram_write(device->arch());
+    KernelDescriptor reader, writer, compute;
+    reader.kernel_source = dir + "flat_conv_reader.cpp";
     reader.config = DataMovementConfigDescriptor{
         .processor = DataMovementProcessor::RISCV_1,
         .noc = tt::tt_metal::detail::preferred_noc_for_dram_read(device->arch())};
-    KernelDescriptor writer;
     writer.kernel_source = dir + "flat_conv_writer.cpp";
-    writer.core_ranges = l.all_cores;
-    writer.compile_time_args = writer_ct;
     writer.config = DataMovementConfigDescriptor{.processor = DataMovementProcessor::RISCV_0, .noc = writer_noc};
-    KernelDescriptor compute;
     compute.kernel_source = dir + "flat_conv_compute.cpp";
-    compute.core_ranges = l.all_cores;
-    compute.compile_time_args = compute_ct;
-    std::map<std::string, std::string> defines;
-    if (args.activation.has_value()) {
-        defines = ttnn::operations::unary::utils::get_defines(
-            args.activation->op_type, args.activation->params, "ACTIVATION", "i", DataType::BFLOAT16);
-    }
-    ttnn::operations::compute_throttle_utils::throttle_mm_perf(
-        device->arch(),
-        l.all_cores.num_cores(),
-        defines,
-        ttnn::get_throttle_level(args.compute_kernel_config));
-    for (const auto& [name, value] : defines) {
-        compute.defines.emplace_back(name, value);
-    }
     const auto [math_fidelity, math_approx_mode, fp32_dest_acc_en, packer_l1_acc, dst_full_sync_en] =
         get_compute_kernel_config_args(device->arch(), args.compute_kernel_config);
     // Like the sharded conv, math_approx_mode is left at its default.
     compute.config = ComputeConfigDescriptor{.math_fidelity = math_fidelity};
+    std::map<std::string, std::string> defines;
+    for (const auto& step : args.steps) {
+        if (step.activation.has_value()) {
+            defines = ttnn::operations::unary::utils::get_defines(
+                step.activation->op_type, step.activation->params, "ACTIVATION", "i", DataType::BFLOAT16);
+            break;
+        }
+    }
+    ttnn::operations::compute_throttle_utils::throttle_mm_perf(
+        device->arch(), num_cores, defines, ttnn::get_throttle_level(args.compute_kernel_config));
+    for (const auto& [name, value] : defines) {
+        compute.defines.emplace_back(name, value);
+    }
+    for (auto* kernel : {&reader, &writer, &compute}) {
+        kernel->core_ranges = all_cores;
+        kernel->compile_time_args = compile_time_args;
+    }
 
-    for (const auto& c : l.cores) {
-        const std::vector<uint32_t> geometry = {
-            static_cast<uint32_t>(c.f0), c.v0, c.nv, c.t0, c.nt, static_cast<uint32_t>(c.i0), c.in};
-        const uint32_t k0 = c.group * l.cols;
-        const uint32_t y0 = c.group * l.group_grid_rows;
+    // Multicast rectangle of logical rows [y0, y0 + rows) in the direction the writer's NoC runs.
+    auto rectangle = [&](uint32_t y0, uint32_t rows) {
         auto start = device->worker_core_from_logical_core(CoreCoord(0, y0));
-        auto end = device->worker_core_from_logical_core(
-            CoreCoord(device->compute_with_storage_grid_size().x - 1, y0 + l.group_grid_rows - 1));
+        auto end = device->worker_core_from_logical_core(CoreCoord(grid.x - 1, y0 + rows - 1));
         if (writer_noc == NOC::NOC_1) {
-            std::swap(start, end);  // NOC 1 runs from the bottom-right to the top-left core
+            std::swap(start, end);
         }
-        KernelDescriptor::RTArgList r, w;
-        for (uint32_t v : geometry) {
-            r.push_back(v);
-            w.push_back(v);
+        return std::array<uint32_t, 4>{
+            static_cast<uint32_t>(start.x),
+            static_cast<uint32_t>(start.y),
+            static_cast<uint32_t>(end.x),
+            static_cast<uint32_t>(end.y)};
+    };
+    const auto first_core = device->worker_core_from_logical_core(CoreCoord(0, 0));
+    const auto everyone = rectangle(0, grid_rows);
+    for (uint32_t i = 0; i < num_cores; ++i) {
+        const CoreCoord coord(i % grid.x, i / grid.x);
+        // FlatProgramArg, then FlatStepArg for every step (kernels/flat_conv_args.hpp).
+        std::vector<std::variant<uint32_t, Buffer*>> rt = {
+            uint32_t{i == 0}, static_cast<uint32_t>(first_core.x), static_cast<uint32_t>(first_core.y)};
+        rt.insert(rt.end(), everyone.begin(), everyone.end());
+        std::vector<uint32_t> compute_rt(rt.size(), 0);
+        for (size_t s = 0; s < args.steps.size(); ++s) {
+            const auto& step = args.steps[s];
+            const auto& l = layouts[s];
+            // Cores the step has no use for only take part in the barrier.
+            const auto c = i < l.cores.size() ? l.cores[i] : Conv2dFlatLayout::Core{.index = FLAT_MAX_WEIGHT_SLICES};
+            const std::array<uint32_t, 8> work = {
+                static_cast<uint32_t>(c.f0),
+                c.v0,
+                c.nv,
+                c.t0,
+                c.nt,
+                static_cast<uint32_t>(c.i0),
+                c.in,
+                c.group * l.cols};
+            rt.insert(rt.end(), work.begin(), work.end());
+            compute_rt.insert(compute_rt.end(), work.begin(), work.end());
+            compute_rt.resize(rt.size() - work.size() + FLAT_STEP_RT_ARGS, 0);
+            rt.emplace_back(tensors[step.input].buffer());
+            rt.emplace_back(step.input_channel_offset / TW);
+            rt.emplace_back(tensors[step.residual.value_or(step.input)].buffer());
+            rt.emplace_back(step.residual_channel_offset / 16);
+            rt.emplace_back(tensors[step.weights].buffer());
+            rt.emplace_back(tensors[step.bias.value_or(step.weights)].buffer());
+            rt.emplace_back(tensors[step.output].buffer());
+            rt.emplace_back(step.output_channel_offset / TW);
+            rt.emplace_back(c.index);
+            rt.emplace_back(l.group_cores - 1);
+            const auto group = rectangle(c.group * l.group_grid_rows, l.group_grid_rows);
+            rt.insert(rt.end(), group.begin(), group.end());
         }
-        r.push_back(tensors.input.buffer());
-        r.push_back(residual.buffer());
-        r.push_back(k0);
-        w.push_back(tensors.weights.buffer());
-        w.push_back(bias.buffer());
-        w.push_back(output.buffer());
-        for (uint32_t v :
-             {k0,
-              c.index,
-              l.group_cores - 1,
-              static_cast<uint32_t>(start.x),
-              static_cast<uint32_t>(start.y),
-              static_cast<uint32_t>(end.x),
-              static_cast<uint32_t>(end.y)}) {
-            w.push_back(v);
-        }
-        reader.emplace_runtime_args(c.coord, r);
-        writer.emplace_runtime_args(c.coord, w);
-        compute.runtime_args.emplace_back(c.coord, geometry);
+        reader.emplace_runtime_args(coord, rt);
+        writer.emplace_runtime_args(coord, rt);
+        compute.runtime_args.emplace_back(coord, compute_rt);
     }
     desc.kernels.push_back(std::move(reader));
     desc.kernels.push_back(std::move(writer));

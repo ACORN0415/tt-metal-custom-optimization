@@ -425,3 +425,187 @@ def test_misuse_is_rejected(device):
     # Whole tiles are written: channels 48..63 would be lost.
     with pytest.raises(RuntimeError, match="output_tensor"):
         Conv(device, 20, 20, 32, 16)(x, input_channel_offset=0, output_tensor=x, output_channel_offset=32)
+
+
+def _flat_programs(operations):
+    return sum("Conv2dFlat" in o for o in operations)
+
+
+def _c2f(device, c, n):
+    # The convs of a YOLO C2f block, writing into one buffer.
+    h = 20
+    head = Conv(device, h, h, 2 * c, 2 * c, kernel=1)
+    inner = [(Conv(device, h, h, c, c), Conv(device, h, h, c, c)) for _ in range(n)]
+    tail = Conv(device, h, h, (2 + n) * c, 2 * c, kernel=1)
+
+    def run(x):
+        cat = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, 1, h * h, (2 + n) * c]), ttnn.bfloat16, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG
+        )
+        head(x, output_tensor=cat)
+        for i, (first, second) in enumerate(inner):
+            src = (1 + i) * c
+            y = first(cat, input_channel_offset=src)
+            second(y, residual_tensor=cat, residual_channel_offset=src, output_tensor=cat, output_channel_offset=src + c)
+        return tail(cat)
+
+    return run
+
+
+@pytest.mark.parametrize("c, n", [(16, 1), (32, 2), (64, 3), (32, 4)])
+def test_sequence_c2f(device, c, n):
+    torch.manual_seed(0)
+    block = _c2f(device, c, n)
+    keep, entries = [], None
+    for it in range(3):
+        x = _to_device(torch.randn(1, 1, 400, 2 * c), device)
+        alone = ttnn.to_torch(block(x))
+        with ttnn.conv2d_sequence():
+            keep.append(block(x))
+        keep += [x, _to_device(torch.zeros(1, 1, 32, 32 * (it + 1)), device)]
+        assert torch.equal(ttnn.to_torch(keep[-3]), alone)
+        if entries is None:
+            entries = device.num_program_cache_entries()
+        assert device.num_program_cache_entries() == entries
+    with ttnn.conv2d_sequence():
+        _, ops = _operations(lambda: (block(x), ttnn.synchronize_device(device), ttnn.to_torch(x)))
+    assert _flat_programs(ops) == (1 if n < 4 else 2)  # 2 * n + 2 convs, at most 8 to a program
+
+
+def test_sequence_of_different_convs(device):
+    # Strides, sizes, channel splits, with and without bias and activation; more kinds than one program holds.
+    torch.manual_seed(0)
+    convs = [
+        Conv(device, 40, 40, 32, 64, 2),
+        Conv(device, 20, 20, 64, 64),
+        Conv(device, 20, 20, 64, 128, 2),
+        Conv(device, 10, 10, 128, 128, 1, None),
+        Conv(device, 10, 10, 128, 256, kernel=1, bias=True),
+        Conv(device, 10, 10, 256, 80, 1, SILU, False),
+        Conv(device, 10, 10, 80, 32),
+        Conv(device, 10, 10, 32, 300, kernel=1),
+    ]
+
+    def run(x):
+        outputs = []
+        for conv in convs:
+            x = conv(x)
+            outputs.append(x)
+        return outputs
+
+    x = _to_device(torch.randn(1, 1, 1600, 32), device)
+    alone = [ttnn.to_torch(y) for y in run(x)]
+    for _ in range(2):
+        with ttnn.conv2d_sequence():
+            outputs, ops = _operations(lambda: [run(x), ttnn.to_torch(x)][0])
+        assert 1 < _flat_programs(ops) < len(convs)
+        for a, b in zip(alone, outputs):
+            assert torch.equal(a, ttnn.to_torch(b))
+
+
+def test_sequence_order_with_other_operations(device):
+    # Other operations, reads, writes and deallocation inside a sequence see the convs before them, and those after.
+    torch.manual_seed(0)
+    first, second = Conv(device, 20, 20, 32, 32), Conv(device, 20, 20, 32, 32)
+    data = torch.randn(1, 1, 400, 32).bfloat16()
+    expected = second.golden(2 * first.golden(data))
+    with ttnn.conv2d_sequence():
+        x = _to_device(data, device)
+        y = first(x)
+        x.deallocate(True)  # used by a conv that has not run yet
+        y = ttnn.add(y, y)
+        z = second(y)
+        assert _pcc(ttnn.to_torch(z), expected) > 0.999
+        z = second(y)
+        ttnn.copy_host_to_device_tensor(ttnn.from_torch(torch.zeros_like(data), layout=ttnn.TILE_LAYOUT), y)
+        # A conv the flat op does not cover.
+        w = ttnn.conv2d(
+            input_tensor=z,
+            weight_tensor=ttnn.from_torch(torch.ones(32, 1, 3, 3).bfloat16(), ttnn.bfloat16),
+            device=device,
+            in_channels=32,
+            out_channels=32,
+            batch_size=1,
+            input_height=20,
+            input_width=20,
+            kernel_size=(3, 3),
+            padding=(1, 1),
+            groups=32,
+        )
+    assert _pcc(ttnn.to_torch(z), expected) > 0.999
+    box = torch.nn.functional.avg_pool2d(expected.reshape(1, 20, 20, 32).permute(0, 3, 1, 2), 3, 1, 1) * 9
+    assert _pcc(ttnn.to_torch(w).reshape(1, 20, 20, 32), box.permute(0, 2, 3, 1)) > 0.999
+
+
+def test_sequence_is_dropped_on_an_exception(device):
+    conv = Conv(device, 20, 20, 32, 32)
+    x = _to_device(torch.randn(1, 1, 400, 32), device)
+    with pytest.raises(ValueError):
+        with ttnn.conv2d_sequence():
+            conv(x)
+            raise ValueError
+    with ttnn.conv2d_sequence():
+        y = conv(x)
+    assert _pcc(ttnn.to_torch(y), conv.golden(ttnn.to_torch(x))) > 0.999
+    with ttnn.conv2d_sequence(), pytest.raises(RuntimeError, match="is active"):
+        with ttnn.conv2d_sequence():
+            pass
+
+
+def test_sequence_of_large_kernels(device):
+    # Eight 3x3 convs with nothing in common: more code than the kernel config buffer holds.
+    torch.manual_seed(0)
+    convs, tensors = [], []
+    for h in (20, 24, 40, 48):
+        for residual in (False, True):
+            convs.append(Conv(device, h, h, 32, 64))
+            r = _to_device(torch.randn(1, 1, h * h, 64), device) if residual else None
+            tensors.append((_to_device(torch.randn(1, 1, h * h, 32), device), r))
+    run = lambda: [conv(x, residual_tensor=r) for conv, (x, r) in zip(convs, tensors)]
+    alone = [ttnn.to_torch(y) for y in run()]
+    with ttnn.conv2d_sequence():
+        together = run()
+    for a, b in zip(alone, together):
+        assert torch.equal(a, ttnn.to_torch(b))
+
+
+@pytest.mark.parametrize("what", ["synchronize", "allocate_l1", "graph_capture", "command_queue"])
+def test_sequence_is_not_observable(device, what):
+    # Things that are no operation on the convs' tensors, but must not overtake them.
+    torch.manual_seed(0)
+    conv = Conv(device, 40, 40, 64, 64)
+    x = _to_device(torch.randn(1, 1, 1600, 64), device)
+    expected = ttnn.to_torch(conv(conv(x)))
+    grid = device.compute_with_storage_grid_size()
+
+    def interfere():
+        if what == "synchronize":
+            ttnn.synchronize_device(device)
+        elif what == "allocate_l1":
+            # Most of L1, which the convs have been laid out in.
+            width = 600 * 1024
+            l1 = ttnn.create_sharded_memory_config(
+                (1, width),
+                ttnn.CoreGrid(x=grid.x, y=grid.y),
+                ttnn.ShardStrategy.HEIGHT,
+                use_height_and_width_as_shard_shape=True,
+            )
+            shape = ttnn.Shape([1, 1, grid.x * grid.y, width])
+            ttnn.allocate_tensor_on_device(shape, ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, device, l1).deallocate(True)
+        elif what == "graph_capture":
+            # What runs inside is only recorded.
+            ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NO_DISPATCH)
+            conv(x)
+            ttnn.graph.end_graph_capture()
+        else:
+            with ttnn.command_queue(0):
+                ttnn.to_torch(x)
+
+    with ttnn.conv2d_sequence():
+        entries = device.num_program_cache_entries()
+        y = conv(conv(x))
+        assert device.num_program_cache_entries() == entries  # not launched yet
+        interfere()
+        assert device.num_program_cache_entries() > entries  # one program of two convs, a new one
+        z = conv(conv(x))
+    assert torch.equal(ttnn.to_torch(y), expected) and torch.equal(ttnn.to_torch(z), expected)
