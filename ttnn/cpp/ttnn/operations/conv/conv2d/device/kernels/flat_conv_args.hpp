@@ -34,7 +34,7 @@ constexpr uint32_t NUM_WEIGHT_AREAS = NUM_STEPS > 1 ? 2 : 1;
 enum FlatCb : uint32_t {
     CB_SRC,           // input tiles, on their way to the untilizer (3x3) or the activation matrix itself (1x1)
     CB_F,             // the flat images
-    CB_READY_READER,  // tokens: images made
+    CB_READY_READER,  // tokens without data: images made
     CB_READY_WRITER,
     CB_ACT,      // 3x3: activation matrix
     CB_WEIGHTS,
@@ -75,6 +75,17 @@ struct Config {
     static constexpr bool HAS_ACTIVATION = (arg<19> & 2) != 0;
     template <uint32_t CB>
     static constexpr uint32_t CB_TILES = arg<20 + CB>;
+    // Place of a circular buffer, in tiles from the end of the weight areas: in the order of FlatCb, except that
+    // weights and bias are in the areas.
+    template <uint32_t CB>
+    static constexpr uint32_t cb_start() {
+        if constexpr (CB == 0) {
+            return 0;
+        } else {
+            constexpr uint32_t before = CB - 1;
+            return cb_start<before>() + (before == CB_WEIGHTS || before == CB_BIAS ? 0 : CB_TILES<before>);
+        }
+    }
 
     static constexpr uint32_t WEIGHT_ROWS = KERNEL * KERNEL * Ct;
     static constexpr uint32_t SB = Ct * 64;  // stick bytes
@@ -141,14 +152,11 @@ FORCE_INLINE FlatGeometry flat_geometry(uint32_t step) {
         step_arg(step, ARG_IN)};
 }
 
-// This RISC's view of the circular buffers for a step.  The tile counters carry on: at the end of a step everything
-// that was pushed has been popped.  Addresses are bytes on the data-movement RISCs, 16-byte units on the TRISCs.
+// The compute kernel's view of the circular buffers for a step.  (The data-movement kernels only use their counters and
+// take the addresses from FlatRegion.)  The counters carry on: at the end of a step everything that was pushed has
+// been popped.
 #ifdef COMPILE_FOR_TRISC
-constexpr uint32_t CB_ADDR_SHIFT = 4;
-#else
-constexpr uint32_t CB_ADDR_SHIFT = 0;
-#endif
-#if defined(COMPILE_FOR_TRISC) && COMPILE_FOR_TRISC == 1  // the math RISC has no use for them
+#if COMPILE_FOR_TRISC == 1  // the math RISC has no use for them
 FORCE_INLINE uint32_t cb_region_start() { return 0; }
 template <typename Cfg>
 FORCE_INLINE void set_up_circular_buffers(uint32_t, uint32_t) {}
@@ -158,25 +166,41 @@ FORCE_INLINE uint32_t cb_region_start() {
 }
 template <typename Cfg>
 inline void set_up_circular_buffers(uint32_t region, uint32_t step) {
-    [&]<uint32_t... CB>(std::integer_sequence<uint32_t, CB...>) {
-        constexpr uint32_t AREA = WEIGHT_AREA_TILES * (TILE_BYTES >> CB_ADDR_SHIFT);
-        uint32_t next = region + NUM_WEIGHT_AREAS * AREA;
-        uint32_t next_weight = region + step % NUM_WEIGHT_AREAS * AREA;
-        auto set = [&](uint32_t id, uint32_t tiles) {
-            uint32_t& addr = id == CB_WEIGHTS || id == CB_BIAS ? next_weight : next;
-            auto& cb = get_local_cb_interface(id);
-            const uint32_t size = tiles * (TILE_BYTES >> CB_ADDR_SHIFT);
-            cb.fifo_size = size;
-            cb.fifo_num_pages = tiles;
-            cb.fifo_rd_ptr = addr;
-            cb.fifo_wr_ptr = addr;
-            cb.fifo_wr_tile_ptr = 0;
-            addr += size;
-            cb.fifo_limit = addr;
-        };
-        (set(CB, Cfg::template CB_TILES<CB>), ...);
-    }(std::make_integer_sequence<uint32_t, NUM_FLAT_CBS>{});
+    constexpr uint32_t TILE = TILE_BYTES / 16;  // addresses are in 16-byte units here
+    auto set = [](uint32_t id, uint32_t addr, uint32_t tiles) {
+        auto& cb = get_local_cb_interface(id);
+        cb.fifo_size = tiles * TILE;
+        cb.fifo_limit = addr + tiles * TILE;
+#if COMPILE_FOR_TRISC == 0
+        cb.fifo_rd_ptr = addr;
+#else
+        cb.fifo_num_pages = tiles;
+        cb.fifo_wr_ptr = addr;
+        cb.fifo_wr_tile_ptr = 0;
+#endif
+    };
+    const uint32_t others = region + NUM_WEIGHT_AREAS * WEIGHT_AREA_TILES * TILE;
+    if constexpr (Cfg::KERNEL == 3) {
+        set(CB_F, others + Cfg::template cb_start<CB_F>() * TILE, Cfg::template CB_TILES<CB_F>);
+        set(CB_ACT, others + Cfg::template cb_start<CB_ACT>() * TILE, Cfg::template CB_TILES<CB_ACT>);
+    }
+#if COMPILE_FOR_TRISC == 0
+    const uint32_t weights = region + step % NUM_WEIGHT_AREAS * WEIGHT_AREA_TILES * TILE;
+    set(CB_SRC, others, Cfg::template CB_TILES<CB_SRC>);
+    set(CB_WEIGHTS, weights, Cfg::template CB_TILES<CB_WEIGHTS>);
+    if constexpr (Cfg::HAS_BIAS) {
+        set(CB_BIAS, weights + Cfg::template CB_TILES<CB_WEIGHTS> * TILE, Cfg::template CB_TILES<CB_BIAS>);
+    }
+    if constexpr (Cfg::RES_WT != 0) {
+        set(CB_RESIDUAL,
+            others + Cfg::template cb_start<CB_RESIDUAL>() * TILE,
+            Cfg::template CB_TILES<CB_RESIDUAL>);
+    }
+#else
+    set(CB_OUT, others + Cfg::template cb_start<CB_OUT>() * TILE, Cfg::template CB_TILES<CB_OUT>);
+#endif
 }
+#endif
 #endif
 
 template <uint32_t STEP>

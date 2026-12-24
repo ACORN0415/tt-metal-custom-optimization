@@ -180,34 +180,45 @@ private:
                     ACT, CB_WEIGHTS, r * ACT_W + y * WINDOW_ROW_W + k, weight, 0, false, SUBBLOCK_W, h, ACT_W);
             }
         }
-        if constexpr (Cfg::HAS_BIAS) {
+        finish_subblock(
+            Subblock{h, SUBBLOCK_W, KC, c, residual, Cfg::HAS_BIAS, Cfg::HAS_ACTIVATION, Cfg::RES_WT != 0});
+    }
+
+    // Bias, activation and residual of the subblock in DST, then pack it.
+    struct Subblock {
+        uint32_t h, w, kc, column, residual;  // column: its first bias tile; residual: its first residual tile
+        bool has_bias, has_activation, has_residual;
+    };
+    static __attribute__((noinline)) void finish_subblock(const Subblock& s) {
+        const uint32_t tiles = s.h * s.w;
+        if (s.has_bias) {
             add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(CB_BIAS);
-            for (uint32_t i = 0; i < h * SUBBLOCK_W; ++i) {
-                add_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(CB_BIAS, c + i % SUBBLOCK_W, i);
+            for (uint32_t i = 0, j = 0; i < tiles; ++i) {
+                add_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(CB_BIAS, s.column + j, i);
+                j = j + 1 == s.w ? 0 : j + 1;
             }
         }
 #ifdef SFPU_OP_INIT_ACTIVATION
-        if constexpr (Cfg::HAS_ACTIVATION) {
-            for (uint32_t i = 0; i < h * SUBBLOCK_W; ++i) {
+        if (s.has_activation) {
+            for (uint32_t i = 0; i < tiles; ++i) {
                 SFPU_OP_FUNC_ACTIVATION
             }
         }
 #endif
-        if constexpr (Cfg::RES_WT != 0) {
+        if (s.has_residual) {
             add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(CB_RESIDUAL);
-            for (uint32_t i = 0, idst = 0; i < h; ++i) {
-                for (uint32_t j = 0; j < SUBBLOCK_W; ++j, ++idst) {
-                    add_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(
-                        CB_RESIDUAL, residual + i * KC + j, idst);
+            for (uint32_t i = 0, idst = 0, row = s.residual; i < s.h; ++i, row += s.kc) {
+                for (uint32_t j = 0; j < s.w; ++j, ++idst) {
+                    add_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(CB_RESIDUAL, row + j, idst);
                 }
             }
         }
         tile_regs_commit();
-        cb_reserve_back(CB_OUT, h * SUBBLOCK_W);
+        cb_reserve_back(CB_OUT, tiles);
         tile_regs_wait();
-        pack_block(0, CB_OUT, h * SUBBLOCK_W);
+        pack_block(0, CB_OUT, tiles);
         tile_regs_release();
-        cb_push_back(CB_OUT, h * SUBBLOCK_W);
+        cb_push_back(CB_OUT, tiles);
     }
 };
 

@@ -8,12 +8,11 @@
 #include "ttnn/cpp/ttnn/operations/conv/conv2d/device/kernels/flat_conv_common.hpp"
 
 struct Writer {
-    const uint32_t region = cb_region_start();
+    const FlatRegion region;
 
     // Up to where the compute kernel has what it needs.
     template <typename Cfg>
     __attribute__((noinline)) void begin(uint32_t step) {
-        set_up_circular_buffers<Cfg>(region, step);
         const FlatGeometry g = flat_geometry(step);
         wait_for_step(step);
         if (g.nt == 0) {
@@ -25,19 +24,18 @@ struct Writer {
         const uint32_t reader_rows = step_arg(step, ARG_READER_ROWS);
         if (reader_rows < g.nv) {
             read_input_rows<Cfg>(
-                step, reader_rows, g.nv - reader_rows, get_write_ptr(CB_SRC) + reader_rows * Cfg::Ct * TILE_BYTES);
+                step, reader_rows, g.nv - reader_rows, region.at<Cfg, CB_SRC>() + reader_rows * Cfg::Ct * TILE_BYTES);
             noc_async_read_barrier();
             *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_INPUT)) = step + 1;
         }
         if constexpr (Cfg::KERNEL == 3) {
-            const uint32_t f = get_read_ptr(CB_F);
+            const uint32_t f = region.at<Cfg, CB_F>();
             if constexpr (Cfg::STRIDE == 1) {
-                make_image_stride1<Cfg, true>(g, f, f + 2 * Cfg::IMG_BYTES);
+                make_image_stride1<Cfg, true>(g, step, f, f + 2 * Cfg::IMG_BYTES);
             } else {
                 make_images_stride2<Cfg, 1>(
                     g, f, f + Cfg::F_BYTES + 2 * Cfg::IMG_BYTES, f + Cfg::F_BYTES + 3 * Cfg::IMG_BYTES);
             }
-            cb_reserve_back(CB_READY_WRITER, 1);
             cb_push_back(CB_READY_WRITER, 1);
             push_weights<Cfg>(step);
         }
@@ -46,26 +44,32 @@ struct Writer {
     // Weights and bias: this core's slice from DRAM to all cores of its channel group.  Sent during the step before,
     // whose own weights are in the other area; that of `step` was last used two steps ago, which every core has
     // finished.  (Step 0: the program has only just started.)
+    struct WeightShape {
+        uint32_t rows, kt, kc, slices;  // WEIGHT_ROWS, KT, KC, SLICES
+        bool bias;
+    };
     template <typename Cfg>
-    __attribute__((noinline)) void send_weights(uint32_t step) {
-        constexpr uint32_t KC = Cfg::KC, SLICES = Cfg::SLICES;
+    FORCE_INLINE void send_weights(uint32_t step) {
+        send_weights(step, WeightShape{Cfg::WEIGHT_ROWS, Cfg::KT, Cfg::KC, Cfg::SLICES, Cfg::HAS_BIAS});
+    }
+    __attribute__((noinline)) void send_weights(uint32_t step, const WeightShape& shape) {
+        const uint32_t KC = shape.kc, SLICES = shape.slices;
         const uint32_t slice = step_arg(step, ARG_SLICE);
         if (slice >= SLICES) {
             return;
         }
         const uint32_t k0 = step_arg(step, ARG_K0), others = step_arg(step, ARG_OTHERS);
-        const uint32_t weights = region + step % NUM_WEIGHT_AREAS * WEIGHT_AREA_TILES * TILE_BYTES;
-        const uint32_t bias = weights + Cfg::template CB_TILES<CB_WEIGHTS> * TILE_BYTES;
+        const uint32_t weights = region.weights(step), bias = weights + shape.rows * KC * TILE_BYTES;
         const auto w = TensorAccessor(accessor_args, step_arg(step, ARG_WEIGHTS_ADDR), TILE_BYTES);
-        const uint32_t r0 = Cfg::WEIGHT_ROWS * slice / SLICES, r1 = Cfg::WEIGHT_ROWS * (slice + 1) / SLICES;
+        const uint32_t r0 = shape.rows * slice / SLICES, r1 = shape.rows * (slice + 1) / SLICES;
         const uint32_t start = weights + r0 * KC * TILE_BYTES;
         uint32_t dst = start;
         for (uint32_t r = r0; r < r1; ++r) {
             for (uint32_t c = 0; c < KC; ++c, dst += TILE_BYTES) {
-                noc_async_read_one_packet(w.get_noc_addr(r * Cfg::KT + k0 + c), dst, TILE_BYTES);
+                noc_async_read_one_packet(w.get_noc_addr(r * shape.kt + k0 + c), dst, TILE_BYTES);
             }
         }
-        const bool with_bias = Cfg::HAS_BIAS && slice == 0;
+        const bool with_bias = shape.bias && slice == 0;
         if (with_bias) {
             const auto b = TensorAccessor(accessor_args, step_arg(step, ARG_BIAS_ADDR), TILE_BYTES);
             for (uint32_t c = 0; c < KC; ++c) {
@@ -108,10 +112,8 @@ private:
             noc_semaphore_wait_min(
                 reinterpret_cast<volatile tt_l1_ptr uint32_t*>(weight_semaphore(step, s)), step + 1);
         }
-        cb_reserve_back(CB_WEIGHTS, Cfg::WEIGHT_ROWS * Cfg::KC);
         cb_push_back(CB_WEIGHTS, Cfg::WEIGHT_ROWS * Cfg::KC);
         if constexpr (Cfg::HAS_BIAS) {
-            cb_reserve_back(CB_BIAS, Cfg::KC);
             cb_push_back(CB_BIAS, Cfg::KC);
         }
     }
@@ -122,13 +124,15 @@ private:
         constexpr uint32_t KC = Cfg::KC, SUBBLOCK_H = Cfg::SUBBLOCK_H, SUBBLOCK_W = Cfg::SUBBLOCK_W;
         const auto out = TensorAccessor(accessor_args, step_arg(step, ARG_OUT_ADDR), TILE_BYTES);
         const uint32_t first_page = g.t0 * Cfg::DST_WT + step_arg(step, ARG_OUT_C0) + step_arg(step, ARG_K0);
+        const uint32_t cb_start = region.at<Cfg, CB_OUT>();
+        const uint32_t cb_end = cb_start + Cfg::template CB_TILES<CB_OUT> * TILE_BYTES;
+        uint32_t src = cb_start;
         for (uint32_t chunk = 0; chunk < g.nt; chunk += Cfg::CHUNK_ROWS) {
             const uint32_t chunk_end = chunk + Cfg::CHUNK_ROWS < g.nt ? chunk + Cfg::CHUNK_ROWS : g.nt;
             for (uint32_t r = chunk; r < chunk_end; r += SUBBLOCK_H) {
                 const uint32_t h = chunk_end - r < SUBBLOCK_H ? chunk_end - r : SUBBLOCK_H;
                 for (uint32_t c = 0; c < KC; c += SUBBLOCK_W) {
                     cb_wait_front(CB_OUT, h * SUBBLOCK_W);
-                    uint32_t src = get_read_ptr(CB_OUT);
                     for (uint32_t i = 0; i < h; ++i) {
                         uint32_t page = first_page + (r + i) * Cfg::DST_WT + c;
                         for (uint32_t j = 0; j < SUBBLOCK_W; ++j, src += TILE_BYTES) {
@@ -137,6 +141,9 @@ private:
                     }
                     noc_async_writes_flushed();
                     cb_pop_front(CB_OUT, h * SUBBLOCK_W);
+                    if (src == cb_end) {
+                        src = cb_start;
+                    }
                 }
             }
         }

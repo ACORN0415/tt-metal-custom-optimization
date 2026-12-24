@@ -316,8 +316,8 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
             .page_size = FLAT_TILE_BYTES});
     }
     desc.cbs.push_back(std::move(cbs));
-    // Two sets for the weight slices, then SEM_FINISHED, SEM_STEP and SEM_INPUT (kernels/flat_conv_common.hpp).
-    for (uint32_t id = 0; id < 2 * FLAT_MAX_WEIGHT_SLICES + 3; ++id) {
+    // Two sets for the weight slices, then SEM_FINISHED, SEM_STEP, SEM_INPUT and SEM_BORDER (kernels/flat_conv_common.hpp).
+    for (uint32_t id = 0; id < 2 * FLAT_MAX_WEIGHT_SLICES + 4; ++id) {
         desc.semaphores.push_back(SemaphoreDescriptor{.id = id, .core_ranges = all_cores, .initial_value = 0});
     }
 

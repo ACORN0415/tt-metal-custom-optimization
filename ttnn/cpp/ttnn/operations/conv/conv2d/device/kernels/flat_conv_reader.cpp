@@ -8,7 +8,7 @@
 #include "ttnn/cpp/ttnn/operations/conv/conv2d/device/kernels/flat_conv_common.hpp"
 
 struct Reader {
-    const uint32_t region = cb_region_start();
+    const FlatRegion region;
 
     template <typename Cfg>
     __attribute__((noinline)) void run(uint32_t step) {
@@ -17,8 +17,12 @@ struct Reader {
         if (g.nt == 0) {
             return;
         }
-        set_up_circular_buffers<Cfg>(region, step);
+        get_local_cb_interface(CB_SRC).fifo_num_pages = Cfg::template CB_TILES<CB_SRC>;  // what cb_reserve_back goes by
+        const uint32_t src = region.at<Cfg, CB_SRC>();
         wait_for_step(step);
+        if constexpr (Cfg::KERNEL == 3 && Cfg::STRIDE == 1) {
+            clear_border(flat_span<Cfg>(g), region.at<Cfg, CB_F>(), Cfg::SB);  // the barriers below cover it
+        }
         if constexpr (Cfg::KERNEL == 1 && Cfg::RES_WT != 0) {
             read_residual<Cfg>(step, g);  // first: the compute kernel wants it before it frees any activation
         }
@@ -29,16 +33,15 @@ struct Reader {
         for (uint32_t r = 0, cb_row = 0, batch = 0; r < rows; r += batch) {
             batch = rows - r < READ_ROWS ? rows - r : READ_ROWS;
             batch = SRC_CB_ROWS - cb_row < batch ? SRC_CB_ROWS - cb_row : batch;
-            cb_row = cb_row + batch == SRC_CB_ROWS ? 0 : cb_row + batch;
             cb_reserve_back(CB_SRC, batch * Ct);
-            read_input_rows<Cfg>(step, r, batch, get_write_ptr(CB_SRC));
+            read_input_rows<Cfg>(step, r, batch, src + cb_row * Ct * TILE_BYTES);
+            cb_row = cb_row + batch == SRC_CB_ROWS ? 0 : cb_row + batch;
             noc_async_read_barrier();
             cb_push_back(CB_SRC, batch * Ct);
         }
         if (rows < g.nv) {
             // The writer put the other rows right behind (the CB holds all of them then).
             noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_INPUT)), step + 1);
-            cb_reserve_back(CB_SRC, (g.nv - rows) * Ct);
             cb_push_back(CB_SRC, (g.nv - rows) * Ct);
         }
 
@@ -46,13 +49,12 @@ struct Reader {
             if constexpr (Cfg::RES_WT != 0) {
                 read_residual<Cfg>(step, g);
             }
-            const uint32_t f = get_read_ptr(CB_F);
+            const uint32_t f = region.at<Cfg, CB_F>();
             if constexpr (Cfg::STRIDE == 1) {
-                make_image_stride1<Cfg, false>(g, f, f + Cfg::IMG_BYTES);
+                make_image_stride1<Cfg, false>(g, step, f, f + Cfg::IMG_BYTES);
             } else {
                 make_images_stride2<Cfg, 0>(g, f, f + Cfg::F_BYTES, f + Cfg::F_BYTES + Cfg::IMG_BYTES);
             }
-            cb_reserve_back(CB_READY_READER, 1);
             cb_push_back(CB_READY_READER, 1);
         }
     }
@@ -62,8 +64,7 @@ struct Reader {
         constexpr uint32_t KC = Cfg::KC, TILES = Cfg::template CB_TILES<CB_RESIDUAL>;
         const auto res = TensorAccessor(accessor_args, step_arg(step, ARG_RES_ADDR), TILE_BYTES);
         const uint32_t half0 = step_arg(step, ARG_RES_HALF0), k0 = step_arg(step, ARG_K0);
-        cb_reserve_back(CB_RESIDUAL, TILES);
-        uint32_t dst = get_write_ptr(CB_RESIDUAL);
+        uint32_t dst = region.at<Cfg, CB_RESIDUAL>();
         for (uint32_t r = 0; r < g.nt; ++r) {
             const uint32_t row_page = (g.t0 + r) * Cfg::RES_WT;
             for (uint32_t c = 0; c < KC; ++c, dst += TILE_BYTES) {

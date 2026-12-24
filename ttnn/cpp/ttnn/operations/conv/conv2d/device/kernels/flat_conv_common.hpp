@@ -37,6 +37,8 @@ constexpr uint32_t SEM_FINISHED = 2 * MAX_WEIGHT_SLICES;
 constexpr uint32_t SEM_STEP = SEM_FINISHED + 1;
 // Core-local: the number of steps whose share of the input the writer has read.
 constexpr uint32_t SEM_INPUT = SEM_FINISHED + 2;
+// Core-local: the number of steps for which the reader has cleared the pixels of F around the image.
+constexpr uint32_t SEM_BORDER = SEM_FINISHED + 3;
 
 // Block until every core has finished the steps before this one: their outputs are in DRAM, so this step may read
 // them, and, because a core's last output tile leaves L1 after everything else is done, its L1 is free on every core.
@@ -47,6 +49,19 @@ FORCE_INLINE void wait_for_step(uint32_t step) {
 }
 
 FORCE_INLINE uint64_t self(uint32_t l1_addr) { return get_noc_addr(my_x[noc_index], my_y[noc_index], l1_addr); }
+
+// Where the L1 region of the circular buffers starts, and the addresses in it for a step.
+struct FlatRegion {
+    const uint32_t start = get_local_cb_interface(0).fifo_limit - get_local_cb_interface(0).fifo_size;
+
+    uint32_t weights(uint32_t step) const {
+        return start + step % NUM_WEIGHT_AREAS * WEIGHT_AREA_TILES * TILE_BYTES;
+    }
+    template <typename Cfg, uint32_t CB>
+    uint32_t at() const {
+        return start + (NUM_WEIGHT_AREAS * WEIGHT_AREA_TILES + Cfg::template cb_start<CB>()) * TILE_BYTES;
+    }
+};
 
 // Every tensor is a DRAM-interleaved one of bf16 tiles.
 constexpr auto accessor_args = TensorAccessorArgs<ACCESSOR_CT_BASE>();
@@ -109,30 +124,54 @@ inline void zero_every(uint32_t dst, uint32_t end, uint32_t step, uint32_t n) {
     }
 }
 
-// Stride 1: waits for F, then writes the image of one window column.  LAST_PIXEL: zero the last pixel of every row
-// (column -1), else the first (column +1); the kernel that makes the latter also clears F around the image.
+// Stride 1: the pixels of F, counted from its start, that this core's windows touch, [first, end).  Those before
+// `lead` lie above the image and those from `valid` on below it; the untilizer writes [lead, read).
+struct FlatSpan {
+    uint32_t first, lead, valid, read, end;
+    bool has_border() const { return first < lead || valid < end; }
+};
+template <typename Cfg>
+FORCE_INLINE FlatSpan flat_span(const FlatGeometry& g) {
+    constexpr uint32_t W = Cfg::W, HW = Cfg::H * Cfg::W;
+    const uint32_t first_read = g.v0 * 32, lead = static_cast<uint32_t>(static_cast<int32_t>(first_read) - g.f0);
+    const uint32_t output = static_cast<uint32_t>(static_cast<int32_t>(g.t0 * 32) - g.f0);  // first output pixel
+    const uint32_t end = output + g.nt * 32 + W + 1, read = lead + g.nv * 32, below = lead + HW - first_read;
+    return {output - W - 1, lead, below < end ? below : end, read, end};
+}
+// By the reader, in F: the pixels outside the image that the untilizer does not write.
+FORCE_INLINE void clear_border(const FlatSpan& s, uint32_t f, uint32_t stick) {
+    if (s.first < s.lead) {
+        zero(f + s.first * stick, (s.lead - s.first) * stick);
+    }
+    if (s.read < s.end) {
+        zero(f + s.read * stick, (s.end - s.read) * stick);
+    }
+}
+
+// Stride 1: waits for F, then writes the image of one window column: a copy with the last pixel of every row zeroed
+// (LAST_PIXEL, column -1) or the first (column +1).  The reader makes the latter, and clears F around the image first.
 template <typename Cfg, bool LAST_PIXEL>
-inline void make_image_stride1(const FlatGeometry& g, uint32_t f, uint32_t image) {
-    constexpr uint32_t H = Cfg::H, W = Cfg::W, SB = Cfg::SB, IMG_BYTES = Cfg::IMG_BYTES;
-    const uint32_t first_px = g.v0 * 32, read_px = g.nv * 32;
-    const uint32_t lead = static_cast<uint32_t>(static_cast<int32_t>(first_px) - g.f0) * SB;  // rows above the image
-    const uint32_t valid_px = H * W - first_px < read_px ? H * W - first_px : read_px;
-    const uint32_t valid = valid_px * SB, read = read_px * SB;
-    zero(image, lead);
-    zero(image + lead + valid, IMG_BYTES - lead - valid);
-    if constexpr (!LAST_PIXEL) {
-        zero(f, lead);
-        zero(f + lead + read, IMG_BYTES - lead - read);
-    }
+inline void make_image_stride1(const FlatGeometry& g, uint32_t step, uint32_t f, uint32_t image) {
+    constexpr uint32_t W = Cfg::W, SB = Cfg::SB;
+    const FlatSpan s = flat_span<Cfg>(g);
+    volatile tt_l1_ptr uint32_t* border = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_BORDER));
     cb_wait_front(CB_F, g.nv * Cfg::Ct);
-    if constexpr (!LAST_PIXEL) {
-        zero(f + lead + valid, read - valid);  // padding rows of the last input tile row
+    if (s.has_border()) {
+        if constexpr (LAST_PIXEL) {
+            noc_semaphore_wait_min(border, step + 1);
+        } else {
+            if (s.valid < s.read) {
+                zero(f + s.valid * SB, ((s.read < s.end ? s.read : s.end) - s.valid) * SB);  // tile padding
+                noc_async_read_barrier();
+            }
+            *border = step + 1;
+        }
     }
-    noc_async_read(self(f + lead), image + lead, valid);
+    noc_async_read(self(f + s.first * SB), image + s.first * SB, (s.end - s.first) * SB);
     noc_async_read_barrier();
-    const uint32_t x0 = first_px % W;
+    const uint32_t x0 = g.v0 * 32 % W;
     const uint32_t patch = LAST_PIXEL ? W - 1 - x0 : (x0 != 0 ? W - x0 : 0);
-    zero_every(image + lead + patch * SB, image + lead + valid, W * SB, SB);
+    zero_every(image + (s.lead + patch) * SB, image + s.valid * SB, W * SB, SB);
     noc_async_read_barrier();
 }
 
@@ -140,24 +179,27 @@ inline void make_image_stride1(const FlatGeometry& g, uint32_t f, uint32_t image
 // last pixel pair of every row zeroed into `image_prev`.
 template <typename Cfg, uint32_t ODD>
 inline void make_images_stride2(const FlatGeometry& g, uint32_t f, uint32_t image, uint32_t image_prev) {
-    constexpr uint32_t H = Cfg::H, W = Cfg::W, SB = Cfg::SB, IMG_BYTES = Cfg::IMG_BYTES;
-    constexpr uint32_t ROW_BYTES = W * SB, OH = H / 2;
-    const uint32_t lead = g.i0 < 0 ? static_cast<uint32_t>(-g.i0) * ROW_BYTES : 0;
+    constexpr uint32_t H = Cfg::H, W = Cfg::W, SB = Cfg::SB;
+    constexpr uint32_t ROW_BYTES = W * SB, OH = H / 2, OW = W / 2;
+    const uint32_t above = g.i0 < 0 ? static_cast<uint32_t>(-g.i0) : 0;  // rows of zeros
     const uint32_t r0 = g.i0 < 0 ? 0 : g.i0;
-    const uint32_t end = static_cast<uint32_t>(g.i0 + static_cast<int32_t>(g.in));
-    const uint32_t r1 = end < OH ? end : OH;
-    const uint32_t body = (r1 - r0) * ROW_BYTES;
-    zero(image, lead);
-    zero(image_prev, lead);
-    zero(image + lead + body, IMG_BYTES - lead - body);
-    zero(image_prev + lead + body, IMG_BYTES - lead - body);
+    const uint32_t end_row = static_cast<uint32_t>(g.i0 + static_cast<int32_t>(g.in));
+    const uint32_t r1 = end_row < OH ? end_row : OH;
+    const uint32_t lead = above * ROW_BYTES, body = (r1 - r0) * ROW_BYTES, total = g.in * ROW_BYTES;
+    // The first pixel pair any window touches: one output row and one pair before the first output pixel.
+    const uint32_t first =
+        static_cast<uint32_t>(static_cast<int32_t>(g.t0 * 32 - OW - 1) - g.i0 * static_cast<int32_t>(OW)) * 2 * SB;
+    if (first < lead) {
+        zero(image + first, lead - first);
+    }
+    zero(image + lead + body, total - lead - body);
     cb_wait_front(CB_F, g.nv * Cfg::Ct);
     uint32_t src = f + ((2 * r0 + ODD) * W - g.v0 * 32) * SB, dst = image + lead;
     for (uint32_t r = r0; r < r1; ++r, src += 2 * ROW_BYTES, dst += ROW_BYTES) {
         noc_async_read(self(src), dst, ROW_BYTES);
     }
     noc_async_read_barrier();
-    noc_async_read(self(image + lead), image_prev + lead, body);
+    noc_async_read(self(image + first), image_prev + first, total - first);
     noc_async_read_barrier();
     zero_every(image_prev + lead + ROW_BYTES - 2 * SB, image_prev + lead + body, ROW_BYTES, 2 * SB);
     noc_async_read_barrier();
