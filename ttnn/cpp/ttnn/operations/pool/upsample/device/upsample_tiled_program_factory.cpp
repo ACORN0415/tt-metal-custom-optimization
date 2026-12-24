@@ -4,7 +4,7 @@
 
 // Nearest upsample of a TILE [1, 1, N*H*W, C] tensor straight into a TILE [1, 1, N*Ho*Wo, C] tensor (both
 // interleaved), replacing untilize -> upsample -> tilize (YOLOv8 neck, ttsim, 20 cores: 10x10x256 x2 5,632 ->
-// 2,315 clocks, 20x20x128 x2 8,448 -> 3,858; bit-identical).  Each core takes a run of output tile rows:
+// 2,060 clocks, 20x20x128 x2 8,448 -> 2,832; bit-identical).  Each core takes a run of output tile rows:
 //   reader : reads the input tile rows those outputs come from
 //   compute: untilizes them, then tilizes the gathered output rows
 //   writer : gathers each output row (one C-wide stick) from the untilized input, then writes the output tiles
@@ -15,6 +15,7 @@
 #include <vector>
 
 #include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
@@ -79,6 +80,12 @@ tt::tt_metal::ProgramDescriptor UpsampleTiledProgramFactory::create_descriptor(
                 .buffer_index = static_cast<uint8_t>(id), .data_format = df, .page_size = tile_bytes}}},
         });
     };
+    // The allocator does not guard L1_SMALL (persistent config tensors of other programs) against circular buffers.
+    TT_FATAL(
+        uint64_t{max_ni + 6} * Ct * tile_bytes <= device->allocator()->get_bank_size(BufferType::L1),
+        "upsample_tiled: {} input tile rows of {} tiles per core do not fit in L1",
+        max_ni,
+        Ct);
     add_cb(cb_in, 2 * Ct);
     add_cb(cb_rm, max_ni * Ct);
     add_cb(cb_g, 2 * Ct);

@@ -11,6 +11,15 @@ namespace ttnn::prim {
 
 using namespace tt::tt_metal;
 
+namespace {
+// The kernels use the standard 2 KB tile as page size.
+bool upsample_standard_tile(const Tensor& t) {
+    const auto& tile = t.tensor_spec().tile();
+    return tile.get_height() == tt::constants::TILE_HEIGHT && tile.get_width() == tt::constants::TILE_WIDTH &&
+           !tile.get_transpose_of_faces() && !tile.get_transpose_within_face();
+}
+}  // namespace
+
 void UpsampleTiledOperation::validate_on_program_cache_miss(
     const operation_attributes_t& args, const tensor_args_t& tensors) {
     const auto& in = tensors.input;
@@ -23,8 +32,12 @@ void UpsampleTiledOperation::validate_on_program_cache_miss(
             args.input_channel_offset + args.channels <= in.padded_shape()[-1] && args.output_channel_offset % T == 0 &&
             args.scale[0] >= 1 && args.scale[1] >= 1,
         "upsample_tiled: needs an interleaved bf16 TILE [1, 1, N*H*W, C] input and tile-aligned channel windows");
+    TT_FATAL(
+        upsample_standard_tile(in) && args.channels > 0 && args.nhw[0] > 0 && args.nhw[1] > 0 && args.nhw[2] > 0,
+        "upsample_tiled: needs 32x32 tiles and a non-empty image");
     if (tensors.output.has_value()) {
         const auto& o = *tensors.output;
+        TT_FATAL(upsample_standard_tile(o), "upsample_tiled: the output tensor needs 32x32 tiles");
         TT_FATAL(
             o.layout() == Layout::TILE && o.dtype() == DataType::BFLOAT16 && !o.memory_config().is_sharded() &&
                 o.logical_shape()[-2] == args.nhw[0] * args.nhw[1] * args.scale[0] * args.nhw[2] * args.scale[1] &&

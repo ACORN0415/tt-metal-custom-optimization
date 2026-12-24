@@ -12,6 +12,7 @@
 #include <vector>
 
 #include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
@@ -59,6 +60,14 @@ tt::tt_metal::ProgramDescriptor MaxPoolCascadeProgramFactory::create_descriptor(
                 .buffer_index = static_cast<uint8_t>(id), .data_format = df, .page_size = page_bytes}}},
         });
     };
+    // The allocator does not guard L1_SMALL (persistent config tensors of other programs) against circular buffers.
+    TT_FATAL(
+        uint64_t{P} * tile_bytes + (2 * uint64_t{S} + R * Wp + R + 4) * SB <=
+            device->allocator()->get_bank_size(BufferType::L1),
+        "max_pool2d_cascade: a {}x{}x{} image does not fit in L1",
+        N,
+        H,
+        W);
     add_cb(cb_src, P, tile_bytes);
     add_cb(cb_buf, 2 * S, SB);
     add_cb(cb_ninf, R * Wp + R, SB);
@@ -79,7 +88,7 @@ tt::tt_metal::ProgramDescriptor MaxPoolCascadeProgramFactory::create_descriptor(
     KernelDescriptor compute;
     compute.kernel_source = dir + "compute/max_pool_cascade.cpp";
     compute.core_ranges = all_cores;
-    compute.compile_time_args = {cb_buf, cb_go, cb_done, T, K, R, Wp, S};
+    compute.compile_time_args = {cb_buf, cb_go, cb_done, T, 2 * args.num_pools, R, Wp, S};
     compute.config = ComputeConfigDescriptor{};
 
     for (uint32_t k = 0; k < ncores; ++k) {
