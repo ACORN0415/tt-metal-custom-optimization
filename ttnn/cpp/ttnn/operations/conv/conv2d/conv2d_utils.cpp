@@ -1637,6 +1637,7 @@ Tensor fold_input_tensor_if_required(
     if (!conv_config.enable_kernel_stride_folding.has_value() && !ttnn::is_device_tensor(input_tensor) &&
         input_tensor.layout() == Layout::ROW_MAJOR && (stride[0] > 1 || stride[1] > 1) &&
         (kernel_size[0] > stride[0] || kernel_size[1] > stride[1]) && dilation[0] == 1 && dilation[1] == 1 &&
+        conv_config.padding_mode == ttnn::operations::sliding_window::PaddingMode::Zeros &&  // folding pads with zeros
         in_channels <= 64 && (input_height + padding_n4[0] + padding_n4[1]) % stride[0] == 0 &&
         (input_width + padding_n4[2] + padding_n4[3]) % stride[1] == 0) {
         const char* env = std::getenv("TT_CONV_HOST_STEM_FOLD");

@@ -1295,6 +1295,8 @@ Conv2dResultWithOptions conv2d_with_residual(
             (input_tensor.dtype() == DataType::BFLOAT16 || input_tensor.dtype() == DataType::FLOAT32) &&
             input_tensor.logical_shape().volume() == (uint64_t)batch_size * input_height * input_width * in_channels &&
             groups == 1 && dilation[0] == 1 && dilation[1] == 1 && in_channels <= 4 && k_padded <= 64 &&
+            conv_config_.value_or(Conv2dConfig()).padding_mode ==
+                operations::sliding_window::PaddingMode::Zeros &&
             (kernel_size[0] > 1 || kernel_size[1] > 1) && !residual_tensor.has_value() &&
             !output_tensor.has_value() && memory_config.has_value() && memory_config->is_dram() &&
             !memory_config->is_sharded() && (host_weights || device_weights) &&
