@@ -111,7 +111,10 @@ Conv2dFlatLayout conv2d_flat_layout(
                     image_rows = std::max(image_rows, c.in);
                 }
                 if (kernel != 1) {
-                    l.cb_src_tiles = std::max(l.cb_src_tiles, std::min(c.nv, 8u) * l.ct);
+                    // The writer reads ahead only into a CB that holds all the rows.  When L1 is short (see
+                    // chunk_rows), a few rows have to do.
+                    const uint32_t most = l.chunk_rows == l.rows ? 16 : 8;
+                    l.cb_src_tiles = std::max(l.cb_src_tiles, std::min(c.nv, most) * l.ct);
                 }
             }
             l.cores.push_back(c);
@@ -444,7 +447,8 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
                 static_cast<uint32_t>(c.i0),
                 c.in,
                 c.group * l.cols,
-                reader_rows(step, l, c)};
+                // The weights of the first step are not sent ahead: the writer is busy with them, if it sends any.
+                s == 0 && c.index < weight_slices(step, l) ? c.nv : reader_rows(step, l, c)};
             rt.insert(rt.end(), work.begin(), work.end());
             compute_rt.insert(compute_rt.end(), work.begin(), work.end());
             compute_rt.resize(rt.size() - work.size() + FLAT_STEP_RT_ARGS, 0);

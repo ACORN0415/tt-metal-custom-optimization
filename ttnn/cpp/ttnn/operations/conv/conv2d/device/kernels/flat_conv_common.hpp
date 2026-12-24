@@ -164,8 +164,10 @@ inline void zero(uint32_t dst, uint32_t bytes) {
 template <typename Accessor>
 FORCE_INLINE void read_half_tile(
     const Accessor& src, uint32_t page, uint32_t src_half, uint32_t dst, uint32_t dst_half) {
-    noc_async_read(src.get_noc_addr(page, src_half * FACE_BYTES), dst + dst_half * FACE_BYTES, FACE_BYTES);
-    noc_async_read(src.get_noc_addr(page, (2 + src_half) * FACE_BYTES), dst + (2 + dst_half) * FACE_BYTES, FACE_BYTES);
+    const uint64_t from = src.get_noc_addr(page, src_half * FACE_BYTES);
+    dst += dst_half * FACE_BYTES;
+    noc_async_read_one_packet(from, dst, FACE_BYTES);
+    noc_async_read_one_packet(from + 2 * FACE_BYTES, dst + 2 * FACE_BYTES, FACE_BYTES);
 }
 FORCE_INLINE void zero_half_tile(uint32_t dst, uint32_t half) {
     zero(dst + half * FACE_BYTES, FACE_BYTES);
@@ -175,34 +177,29 @@ FORCE_INLINE void zero_half_tile(uint32_t dst, uint32_t half) {
 // Issue the reads of n input tile rows from row r (counted from v0) on.
 template <typename Cfg>
 inline void read_input_rows(uint32_t step, uint32_t r, uint32_t n, uint32_t dst) {
-    constexpr uint32_t Ct = Cfg::Ct;
-    constexpr uint32_t FIRST = Cfg::SKIP_FIRST_HALF ? 1 : 0, LAST = Cfg::SKIP_LAST_HALF && Ct > FIRST ? Ct - 1 : Ct;
-    const uint32_t address = step_arg(step, ARG_IN_ADDR);
-    const uint32_t first_page = (step_arg(step, ARG_V0) + r) * Cfg::SRC_WT + step_arg(step, ARG_IN_C0);
-    if constexpr (LAST - FIRST == Ct) {
-        begin_read_tiles();
-        read_tiles(address, first_page, Cfg::SRC_WT, n, Ct, dst);
-    } else if constexpr (FIRST < LAST) {
-        begin_read_tiles();
-        for (uint32_t i = 0; i < n; ++i) {
-            read_tiles(
-                address, first_page + i * Cfg::SRC_WT + FIRST, 0, 1, LAST - FIRST, dst + (i * Ct + FIRST) * TILE_BYTES);
-        }
+    constexpr uint32_t Ct = Cfg::Ct, ROW_BYTES = Ct * TILE_BYTES;
+    begin_read_tiles();
+    read_tiles(
+        step_arg(step, ARG_IN_ADDR),
+        (step_arg(step, ARG_V0) + r) * Cfg::SRC_WT + step_arg(step, ARG_IN_C0),
+        Cfg::SRC_WT,
+        n,
+        Ct,
+        dst);
+    // Faces 0 and 2 hold the first half of the channels of a tile, 1 and 3 the second one.
+    auto zero_half = [&](uint32_t tile, uint32_t half) {
+        const uint32_t first = dst + tile * TILE_BYTES + half * FACE_BYTES, end = dst + n * ROW_BYTES;
+        zero_chunks(first, end, ROW_BYTES, FACE_BYTES);
+        zero_chunks(first + 2 * FACE_BYTES, end, ROW_BYTES, FACE_BYTES);
+    };
+    if constexpr (Cfg::SKIP_FIRST_HALF || Cfg::SKIP_LAST_HALF) {
+        noc_async_read_barrier();
     }
-    if constexpr (LAST - FIRST < Ct) {
-        const auto src = TensorAccessor(accessor_args, address, TILE_BYTES);
-        uint32_t page = first_page;
-        for (uint32_t i = 0; i < n; ++i, page += Cfg::SRC_WT, dst += Ct * TILE_BYTES) {
-            if constexpr (FIRST > 0) {
-                zero_half_tile(dst, 0);
-                read_half_tile(src, page, 1, dst, 1);
-            }
-            if constexpr (LAST < Ct) {
-                const uint32_t tile = dst + LAST * TILE_BYTES;
-                read_half_tile(src, page + LAST, 0, tile, 0);
-                zero_half_tile(tile, 1);
-            }
-        }
+    if constexpr (Cfg::SKIP_FIRST_HALF) {
+        zero_half(0, 0);
+    }
+    if constexpr (Cfg::SKIP_LAST_HALF) {
+        zero_half(Ct - 1, 1);
     }
 }
 
