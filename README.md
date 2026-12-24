@@ -140,14 +140,15 @@
 
 - conv 20개 레이어 수치는 1~6번 기준입니다(7~16번 이후 다시 재지 않았습니다).
 
-## 5. 회귀 테스트 (ttsim, 전체 그리드, 33번까지 적용)
+## 5. 회귀 테스트 (ttsim, 전체 그리드)
 
-| 묶음 | 결과 | 실패 설명 |
+| 묶음 (괄호는 적용한 패치) | 결과 | 설명 |
 |---|---|---|
-| conv 전체 (`test_conv3d`, 2904채널 `test_conv_dram` 2개 제외) | 611 통과 / 0 실패 | 2904채널 2개는 시뮬레이터 속도 때문에 300초 제한을 넘김(원본 경로도 같음). `test_conv1d` 는 4·25번이 `padding_mode=Replicate` 까지 0 패딩으로 접던 버그를 찾아 `d742800a` 에서 고침 |
-| 기본 기능 (`base_functionality`) | 6,224 통과 / 0 실패 | 수집 오류 1개 파일은 컨테이너에 uid 사용자가 없어서 |
-| concat, slice, `test_linear` | 1,688 통과 / 1 실패 | 호스트 시간 비율을 재는 `..._cache_hit_is_o1`. 이전 버전에서도 같은 실패(시뮬레이터의 slow dispatch) |
-| pool 전체 | 1,265 통과 / 1 실패 | `test_rotate`: 컨테이너에 uid 사용자가 없어서. 코드와 무관 |
+| conv2d_flat·sequence, pool cascade, stem, upsample (패치마다, 52번까지) | 134 통과 / 0 실패 | 20코어 격자에서도 134 통과 |
+| conv 전체 (`test_conv3d`, 2904채널 `test_conv_dram` 2개 제외, 52번까지) | 616 통과 / 0 실패 | 2904채널 2개는 시뮬레이터 속도 때문에 300초 제한을 넘김(원본 경로도 같음). `test_conv1d` 는 4·25번이 `padding_mode=Replicate` 까지 0 패딩으로 접던 버그를 찾아 `d742800a` 에서 고침 |
+| 기본 기능 (`base_functionality`, 33번까지) | 6,224 통과 / 0 실패 | 수집 오류 1개 파일은 컨테이너에 uid 사용자가 없어서 |
+| concat, slice, `test_linear` (33번까지) | 1,688 통과 / 1 실패 | 호스트 시간 비율을 재는 `..._cache_hit_is_o1`. 이전 버전에서도 같은 실패(시뮬레이터의 slow dispatch) |
+| pool 전체 (52번까지) | 1,272 통과 / 0 실패 | `test_rotate` 는 컨테이너에 uid 사용자가 없으면 `getpwuid` 오류가 나서, 사용자 이름을 환경변수로 넣고 통과를 확인 |
 | matmul 6개 파일 (19번 후) | 1,658 통과 / 0 실패 | — |
 | slice·concat·slice_write (15번 후) | 1,667 통과 / 1 실패 | `test_slice_write_nd` TILE rank 8 의 300초 시간 초과. 시간 제한을 늘리면 켬·끔 모두 통과 |
 
@@ -170,5 +171,21 @@ TT_CONV_HALO_FUSED_INPUT=0 python3 my_model.py
 2. avg pool 은 일부 구성(290채널, 3x3/s2, count_include_pad=False)에서 아직 출력 버퍼를 넘쳐 써서 Move 를 유지합니다.
 3. 13·14번은 HEIGHT 샤딩 conv 에만 적용됩니다. BLOCK·WIDTH 샤딩과 activation reuse 경로는 원래대로 복사 연산을 씁니다.
 4. K 나머지가 16 보다 큰 matmul(K=56: 3,509, K=64 는 1,466)은 아직 CPU 로 0 을 채웁니다. 블록 끝으로 모으기와 NoC 복사 두 방법을 시도했으나 효과가 없거나 더 느렸습니다.
+
+5. conv2d_sequence 의 다음 후보(아직 안 함, 괄호는 YOLO @320 에서 예상한 몫): Blackhole 용 tilize 반복문을 직접 작성(블록마다 packer 의 MOP 과 목적지를 다시 설정함), `fast_untilize_init` 의 형식 재설정 생략(약 1.6%), upsample 의 픽셀 복사 반복문(약 0.9%).
+
+### 재 보고 버린 방법 (conv2d_sequence, YOLO @320, 20코어)
+
+아래 값은 시도할 당시의 코드 기준입니다.
+
+| 방법 | 결과 |
+|---|---|
+| compute 커널을 `-O2` 로 컴파일 | 단계마다 54 클럭 느려짐. `-Os` 는 실행되지 않음 |
+| GCC 옵션 `-fno-ipa-cp-clone`, `-fno-unswitch-loops` | 각각 약 2,000, 550 클럭 느려짐 |
+| 출력 쓰기 함수를 단계들이 공유(noinline) | 약 2,400 클럭 느려짐 |
+| 리더가 출력의 절반을 씀 | 47,095 → 48,539 로 느려짐 |
+| 첫 코어가 다음 단계를 준비한 뒤 배리어를 품 | 더 느려짐(46,292) |
+| 입력 읽기 몫을 비용 모델로 나눔 | 0.5%(버퍼 200 KB 면 1.6%)뿐이라 코드가 늘어나는 만큼의 값이 없음 |
+| 프로그램에 들어갈 코드 크기를 바이트로 추정 | 같은 종류의 단계도 10 KB 까지 차이 나서 맞지 않음 |
 
 그래프는 `python3 docs/tt-opt/make_charts.py` 로 다시 만들 수 있습니다.
