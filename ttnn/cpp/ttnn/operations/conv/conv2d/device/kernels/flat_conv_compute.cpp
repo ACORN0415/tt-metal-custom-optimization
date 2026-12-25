@@ -313,7 +313,7 @@ private:
         uint32_t width = tilize_width(block_w);  // set up by init_tilize
         for (uint32_t t = 0; t < rows; ++t, base += w.next_row) {
             for (uint32_t i = 0; i < blocks; ++i) {
-                uint32_t address = base + w.start[i];
+                [[maybe_unused]] uint32_t address = base + w.start[i];
                 if (block_w == 1) {
                     UNPACK((get_local_cb_interface(CB_F).fifo_rd_ptr = address));
                     tilize_block(CB_F, 1, CB_ACT, 0, i);

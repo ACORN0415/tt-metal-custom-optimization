@@ -1454,7 +1454,9 @@ bool try_upsample_flat(
         input_channel_offset,
         /*has_residual=*/false,
         /*groups=*/1,
-        /*chunk_rows=*/0);
+        /*chunk_rows=*/0,
+        /*fidelity_phases=*/0,
+        /*packer_activation=*/false);
     if (layout.l1_bytes > std::min<uint64_t>(
                               device->allocator()->get_bank_size(tt::tt_metal::BufferType::L1) * 3 / 4,
                               ttnn::operations::core::available_program_l1_capacity(device))) {
@@ -1621,6 +1623,10 @@ std::optional<FlatConvResult> try_conv2d_flat(
     const uint64_t l1_free = ttnn::operations::core::available_program_l1_capacity(device);
     const uint64_t l1_size = device->allocator()->get_bank_size(tt::tt_metal::BufferType::L1);
     const CoreCoord grid = device->compute_with_storage_grid_size();
+    const uint32_t phases = math_fidelity == tt::tt_metal::MathFidelity::LoFi    ? 1
+                            : math_fidelity == tt::tt_metal::MathFidelity::HiFi2 ? 2
+                            : math_fidelity == tt::tt_metal::MathFidelity::HiFi3 ? 3
+                                                                                 : 4;
     auto fitting_layout = [&](uint32_t channel_groups, uint64_t budget) {
         auto layout = [&](uint32_t chunk_rows) {
             return ttnn::prim::conv2d_flat_layout(
@@ -1635,18 +1641,16 @@ std::optional<FlatConvResult> try_conv2d_flat(
                 input_channel_offset,
                 residual.has_value(),
                 channel_groups,
-                chunk_rows);
+                chunk_rows,
+                phases,
+                ttnn::prim::conv2d_flat_packer_activation(device->arch(), config.activation, residual.has_value()));
         };
         auto l = layout(0);
-        while (l.l1_bytes > budget && l.chunk_rows > l.subblock_h) {
-            l = layout(tt::round_up(tt::div_up(l.chunk_rows, 2), l.subblock_h));
+        while (l.l1_bytes > budget && l.chunk_rows > 1) {
+            l = layout(tt::div_up(l.chunk_rows, 2));
         }
         return l.l1_bytes <= budget ? std::optional(l) : std::nullopt;
     };
-    const uint32_t phases = math_fidelity == tt::tt_metal::MathFidelity::LoFi    ? 1
-                            : math_fidelity == tt::tt_metal::MathFidelity::HiFi2 ? 2
-                            : math_fidelity == tt::tt_metal::MathFidelity::HiFi3 ? 3
-                                                                                 : 4;
     std::optional<ttnn::prim::Conv2dFlatLayout> best;
     uint64_t best_cycles = 0;
     for (const uint64_t budget : {l1_size * 3 / 4, l1_size}) {
@@ -1656,7 +1660,7 @@ std::optional<FlatConvResult> try_conv2d_flat(
         for (const uint32_t channel_groups : ttnn::prim::conv2d_flat_group_counts(grid, out_channels)) {
             auto l = fitting_layout(channel_groups, budget);
             if (l.has_value()) {
-                const uint64_t cycles = ttnn::prim::conv2d_flat_cycles(*l, k, device->arch(), phases);
+                const uint64_t cycles = ttnn::prim::conv2d_flat_cycles(*l, device->arch());
                 if (!best.has_value() || cycles < best_cycles) {
                     best = std::move(l);
                     best_cycles = cycles;
@@ -1715,6 +1719,7 @@ std::optional<FlatConvResult> try_conv2d_flat(
             .output_channel_offset = output.has_value() ? output_channel_offset : 0,
             .groups = best->groups,
             .chunk_rows = best->chunk_rows,
+            .fidelity_phases = phases,
             .activation = config.activation},
         FlatStepTensors{
             .input = input,

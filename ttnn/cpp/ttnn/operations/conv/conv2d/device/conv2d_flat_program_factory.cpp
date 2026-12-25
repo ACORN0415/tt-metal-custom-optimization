@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdlib>
+#include <limits>
 #include <map>
 #include <string>
 
@@ -36,6 +37,31 @@ bool own_silu(tt::ARCH arch) {
     return arch == tt::ARCH::BLACKHOLE && (env == nullptr || std::string(env) != "0");
 }
 
+// Clocks of a core on silicon to multiply, activate and pack rows x cols output tiles of `products` tile products each,
+// h x w at a time (h less at the end of a chunk).  DST is double-buffered: while the math engine multiplies a subblock,
+// the pack thread works on the one before it.  So small subblocks keep both of them busy sooner, but the unpackers have
+// more to do: a tile of one operand for every product, and one of the other for every max(h, w).  They read 64 bytes of
+// L1 per clock together.
+uint64_t multiply_clks(
+    uint32_t rows,
+    uint32_t chunk_rows,
+    uint32_t cols,
+    uint32_t h,
+    uint32_t w,
+    uint32_t products,
+    uint32_t fidelity_phases,
+    bool packer_activation) {
+    constexpr uint64_t UNPACK_CLKS = FLAT_TILE_BYTES / 64, PHASE_CLKS = 16, PACK_CLKS = 60, SILU_CLKS = 540;
+    constexpr uint64_t SUBBLOCK_CLKS = 150;  // the bias, and setting up the math engine for it and back
+    const uint64_t tiles = uint64_t{rows} * cols;
+    const uint64_t subblocks =
+        uint64_t{rows / chunk_rows * tt::div_up(chunk_rows, h) + tt::div_up(rows % chunk_rows, h)} * (cols / w);
+    const uint64_t math = products * std::max(PHASE_CLKS * fidelity_phases, UNPACK_CLKS + UNPACK_CLKS / std::max(h, w));
+    const uint64_t pack = PACK_CLKS + (packer_activation ? SILU_CLKS : 0);
+    return std::max(
+        tiles * math + subblocks * SUBBLOCK_CLKS + h * w * pack, h * w * math + SUBBLOCK_CLKS + tiles * pack);
+}
+
 int32_t floor_div(int32_t a, int32_t b) { return a >= 0 ? a / b : -((-a + b - 1) / b); }
 int32_t ceil_div(int32_t a, int32_t b) { return -floor_div(-a, b); }
 }  // namespace
@@ -52,7 +78,9 @@ Conv2dFlatLayout conv2d_flat_layout(
     uint32_t input_channel_offset,
     bool has_residual,
     uint32_t groups,
-    uint32_t chunk_rows) {
+    uint32_t chunk_rows,
+    uint32_t fidelity_phases,
+    bool packer_activation) {
     constexpr int32_t T = tt::constants::TILE_HEIGHT;
     const bool upsample = kernel == CONV2D_FLAT_UPSAMPLE;
     const int32_t H = input_height, W = input_width;
@@ -69,15 +97,22 @@ Conv2dFlatLayout conv2d_flat_layout(
     l.group_cores = l.group_grid_rows * grid.x;
     l.cols = kt / l.groups;
     l.rows = tt::div_up(out_tile_rows, l.group_cores);
-    for (uint32_t w = 1; w <= std::min(l.cols, FLAT_DST_TILES); ++w) {
-        if (l.cols % w == 0) {
-            l.subblock_w = w;
-        }
-    }
+    l.chunk_rows = chunk_rows == 0 ? l.rows : std::min(chunk_rows, l.rows);
     // A 1x1 conv multiplies the rows as they arrive: a few subblocks per core, so that reading, multiplying and writing
     // overlap.
-    l.subblock_h = std::min(FLAT_DST_TILES / l.subblock_w, kernel == 1 ? tt::div_up(l.rows, 4) : l.rows);
-    l.chunk_rows = chunk_rows == 0 ? l.rows : std::min(chunk_rows, l.rows);
+    const uint32_t most_h = std::min(l.chunk_rows, kernel == 1 ? tt::div_up(l.rows, 4) : l.rows);
+    l.multiply_clks = std::numeric_limits<uint64_t>::max();
+    for (uint32_t w = 1; w <= std::min(l.cols, FLAT_DST_TILES); ++w) {
+        for (uint32_t h = 1; l.cols % w == 0 && h <= std::min(FLAT_DST_TILES / w, most_h); ++h) {
+            const uint64_t clks = multiply_clks(
+                l.rows, l.chunk_rows, l.cols, h, w, kernel * kernel * l.ct, fidelity_phases, packer_activation);
+            if (clks < l.multiply_clks) {
+                l.multiply_clks = clks;
+                l.subblock_h = h;
+                l.subblock_w = w;
+            }
+        }
+    }
 
     uint32_t f_rows = 0, image_rows = 0;  // pixels of F; output rows of an image (stride 2)
     for (uint32_t g = 0; g < l.groups; ++g) {
@@ -170,7 +205,13 @@ std::vector<uint32_t> conv2d_flat_group_counts(CoreCoord grid, uint32_t out_chan
     return counts;
 }
 
-uint64_t conv2d_flat_cycles(const Conv2dFlatLayout& l, uint32_t kernel, tt::ARCH arch, uint32_t fidelity_phases) {
+bool conv2d_flat_packer_activation(
+    tt::ARCH arch, const std::optional<ttnn::operations::unary::UnaryWithParam>& activation, bool has_residual) {
+    return activation.has_value() && activation->op_type == ttnn::operations::unary::UnaryOpType::SILU &&
+           own_silu(arch) && !has_residual;
+}
+
+uint64_t conv2d_flat_cycles(const Conv2dFlatLayout& l, tt::ARCH arch) {
     // Peak DRAM bytes per clock of the chip, one tile through a core's NoC port, one DRAM round trip.
     const uint64_t dram_bytes_per_clk = arch == tt::ARCH::BLACKHOLE ? 380 : 288;
     constexpr uint64_t TILE_CLKS = 32, ROUND_TRIP_CLKS = 700, READ_ROWS = 4;
@@ -182,16 +223,16 @@ uint64_t conv2d_flat_cycles(const Conv2dFlatLayout& l, uint32_t kernel, tt::ARCH
     const uint64_t read = std::max(
         rows_read * l.ct * FLAT_TILE_BYTES / dram_bytes_per_clk,
         tt::div_up(most_rows_read, READ_ROWS) * ROUND_TRIP_CLKS + most_rows_read * l.ct * TILE_CLKS);
-    const uint64_t multiply = uint64_t{kernel} * kernel * l.ct * l.rows * l.cols * 16 * fidelity_phases;
-    return read + multiply;
+    return read + l.multiply_clks;
 }
 
 namespace {
 constexpr uint32_t NUM_FLAT_CBS = 9;  // FlatCb in kernels/flat_conv_args.hpp
 
-Conv2dFlatLayout layout_of(const Conv2dFlatStep& step, CoreCoord grid) {
+Conv2dFlatLayout layout_of(const Conv2dFlatStep& step, const Tensor& input) {
+    const auto* device = input.device();
     return conv2d_flat_layout(
-        grid,
+        device->compute_with_storage_grid_size(),
         step.input_height,
         step.input_width,
         step.kernel,
@@ -202,7 +243,9 @@ Conv2dFlatLayout layout_of(const Conv2dFlatStep& step, CoreCoord grid) {
         step.input_channel_offset,
         step.residual.has_value(),
         step.groups,
-        step.chunk_rows);
+        step.chunk_rows,
+        step.fidelity_phases,
+        conv2d_flat_packer_activation(device->arch(), step.activation, step.residual.has_value()));
 }
 
 // How many of a core's input tile rows the reader reads; the writer reads the others at the same time.  Only if the CB
@@ -305,7 +348,7 @@ FlatRegionSize region_size(const std::vector<Conv2dFlatStep>& steps, const std::
 uint64_t conv2d_flat_l1_bytes(const Conv2dFlatParams& params, const Conv2dFlatInputs& tensors) {
     std::vector<Conv2dFlatLayout> layouts;
     for (const auto& step : params.steps) {
-        layouts.push_back(layout_of(step, tensors.tensors[step.input].device()->compute_with_storage_grid_size()));
+        layouts.push_back(layout_of(step, tensors.tensors[step.input]));
     }
     return region_size(params.steps, layouts).bytes;
 }
@@ -330,8 +373,7 @@ uint32_t conv2d_flat_max_code(tt::tt_metal::distributed::MeshDevice* device) {
 uint32_t conv2d_flat_code(const Conv2dFlatParams& params, const Conv2dFlatInputs& tensors) {
     std::vector<std::vector<uint32_t>> configs;
     for (const auto& step : params.steps) {
-        const CoreCoord grid = tensors.tensors[step.input].device()->compute_with_storage_grid_size();
-        auto config = config_of(step, layout_of(step, grid));
+        auto config = config_of(step, layout_of(step, tensors.tensors[step.input]));
         if (std::find(configs.begin(), configs.end(), config) == configs.end()) {
             configs.push_back(std::move(config));
         }
@@ -351,7 +393,7 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
     std::vector<uint32_t> config_index;
     uint32_t grid_rows = 0;
     for (const auto& step : args.steps) {
-        const auto& l = layouts.emplace_back(layout_of(step, grid));
+        const auto& l = layouts.emplace_back(layout_of(step, tensors[step.input]));
         grid_rows = std::max(grid_rows, l.groups * l.group_grid_rows);
         auto config = config_of(step, l);
         const auto it = std::find(configs.begin(), configs.end(), config);
