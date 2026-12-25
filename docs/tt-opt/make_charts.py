@@ -17,7 +17,7 @@ def bar(x, y, w, h, color, r=4):
     return (f"<path d='M{x},{y} H{x+w-r} Q{x+w},{y} {x+w},{y+r} V{y+h-r} Q{x+w},{y+h} {x+w-r},{y+h} H{x} Z' fill='{color}'/>")
 
 def speedup():
-    rows = [("YOLOv8n 전체 @320", 5.51), ("YOLOv8n conv 20개 @320", 3.32), ("C2f 블록 @80", 2.71), ("SPPF 블록 @10", 1.96)]
+    rows = [("YOLOv8n 전체 @320", 6.84), ("YOLOv8n conv 20개 @320", 3.32), ("C2f 블록 @80", 2.71), ("SPPF 블록 @10", 1.96)]
     L, W, top, rh = 250, 420, 56, 26
     mx = 4.5; sx = lambda v: W * v / mx
     b = f"<text x='16' y='44' font-size='12' fill='{INK2}'>패치를 끈 빌드 대비 몇 배 빠른가 (20코어, 계산 명령까지 세는 고친 ttsim 클럭)</text>"
