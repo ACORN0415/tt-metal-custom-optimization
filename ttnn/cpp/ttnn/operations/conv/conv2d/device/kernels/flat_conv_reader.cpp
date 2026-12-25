@@ -4,7 +4,8 @@
 
 // Conv2dFlatProgramFactory reader: the residual tiles, the input tile rows this core's windows touch (1x1 conv:
 // straight into the activation CB), and the images of flat_conv_common.hpp that belong to this kernel (stride 1: F and
-// column +1; stride 2: the even rows).  An upsample step: the input, and the first half of the output image.
+// column +1; stride 2: the even rows).  Config::IN_PLANES: a share of the faces of the input, straight into F.  An
+// upsample step: the input, and the first half of the output image.
 #include "ttnn/cpp/ttnn/operations/conv/conv2d/device/kernels/flat_conv_common.hpp"
 
 struct Reader {
@@ -24,6 +25,10 @@ private:
         constexpr uint32_t Ct = Cfg::Ct;
         const FlatGeometry g = flat_geometry(step);
         if (g.nt == 0) {
+            return;
+        }
+        if constexpr (Cfg::IN_PLANES) {
+            run_planes<Cfg>(step, src_wt, res_wt, g);
             return;
         }
         if constexpr (!Cfg::HOLDS_INPUT) {
@@ -98,19 +103,7 @@ private:
             upsample_pixels<Cfg>(g, 0, g.nt * 16, region.at<Cfg, CB_F>(), region.at<Cfg, CB_ACT>());
             push_tiles(CB_READY_READER, 1);
         }
-        if constexpr (Cfg::IN_PLANES) {
-            if (!span.has_padding()) {
-                push_tiles(CB_READY_READER, 1);
-            }
-            if constexpr (Cfg::HAS_RESIDUAL) {
-                read_residual<Cfg>(step, res_wt, g, 0);
-            }
-            if (span.has_padding()) {
-                cb_wait_front(CB_F, g.nv * Ct);
-                clear_padding<Cfg>(span, region.at<Cfg, CB_F>());
-                push_tiles(CB_READY_READER, 1);
-            }
-        } else if constexpr (Cfg::KERNEL == 3) {
+        if constexpr (Cfg::KERNEL == 3) {
             if constexpr (Cfg::HAS_RESIDUAL) {
                 read_residual<Cfg>(step, res_wt, g, 0);
             }
@@ -121,13 +114,39 @@ private:
                 make_images_stride2<Cfg, 0>(g, f, f + Cfg::F_BYTES, f + Cfg::F_BYTES + Cfg::IMG_BYTES);
             }
             push_tiles(CB_READY_READER, 1);
+            read_other_residual_chunks<Cfg>(step, res_wt, g);
         }
-        if constexpr (Cfg::KERNEL == 3) {
-            if constexpr (RESIDUAL_CHUNKS<Cfg>) {
-                for (uint32_t r = Cfg::CHUNK_ROWS; r < g.nt; r += Cfg::CHUNK_ROWS) {
-                    read_residual<Cfg>(step, res_wt, g, r);
-                }
-            }
+    }
+
+    // A 3x3 step whose activations are multiplied from planes of F.
+    template <typename Cfg>
+    FORCE_INLINE void run_planes(uint32_t step, uint32_t src_wt, uint32_t res_wt, const FlatGeometry& g) {
+        const FlatSpan span = flat_span<Cfg>(g);
+        const uint32_t f = region.at<Cfg, CB_F>();
+        const FacesToRead faces = faces_to_read<Cfg>(step, src_wt, g, f, 0, step_arg(step, ARG_READER_ROWS));
+        wait_for_step(step);
+        if constexpr (Cfg::RESIDUAL_IN_OUTPUT && !Cfg::HOLDS_OUTPUT) {
+            output_written = *get_cb_tiles_acked_ptr(CB_OUT);
+        }
+        read_planes<Cfg>(faces);
+        zero_chunks(f + Cfg::ZERO_PIXEL, f + Cfg::IMG_BYTES, 2 * Cfg::PLANE_BYTES, Cfg::PIXEL_BYTES);
+        clear_border<Cfg>(span, f);
+        const auto clear_plane = [&](uint32_t plane) {
+            zero(
+                f + plane * Cfg::PLANE_BYTES + span.first * Cfg::PIXEL_BYTES,
+                (span.end - span.first) * Cfg::PIXEL_BYTES);
+        };
+        if constexpr (Cfg::SKIP_FIRST_HALF) {
+            clear_plane(0);
+        }
+        if constexpr (Cfg::SKIP_LAST_HALF) {
+            clear_plane(Cfg::PLANES - 1);
+        }
+        noc_async_read_barrier();
+        push_tiles(CB_READY_READER, 1);
+        if constexpr (Cfg::HAS_RESIDUAL) {
+            read_residual<Cfg>(step, res_wt, g, 0);
+            read_other_residual_chunks<Cfg>(step, res_wt, g);
         }
     }
 
@@ -135,6 +154,15 @@ private:
     template <typename Cfg>
     static constexpr bool RESIDUAL_CHUNKS = Cfg::RESIDUAL_IN_OUTPUT && !Cfg::HOLDS_OUTPUT;
     uint16_t output_written = 0;  // tiles the writer has taken out of CB_OUT, before the chunk
+
+    template <typename Cfg>
+    FORCE_INLINE void read_other_residual_chunks(uint32_t step, uint32_t res_wt, const FlatGeometry& g) {
+        if constexpr (RESIDUAL_CHUNKS<Cfg>) {
+            for (uint32_t r = Cfg::CHUNK_ROWS; r < g.nt; r += Cfg::CHUNK_ROWS) {
+                read_residual<Cfg>(step, res_wt, g, r);
+            }
+        }
+    }
 
     // The tiles from output row r0 on: all of them, or those of the chunk, as soon as the last chunk has left CB_OUT.
     template <typename Cfg>

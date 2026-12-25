@@ -202,6 +202,18 @@ Conv2dFlatLayout conv2d_flat_layout(
         // A face more per plane, or the image and two copies.
         l.image_bytes = (f_rows + (l.in_planes ? tt::constants::FACE_HEIGHT : 0)) * stick;
         l.cb_f_tiles = tt::div_up((l.in_planes ? 1 : 3) * l.image_bytes, FLAT_TILE_BYTES);
+        if (l.in_planes) {
+            // Read as faces, only those the windows touch, straight into F.
+            constexpr int32_t F = tt::constants::FACE_HEIGHT;
+            for (auto& c : l.cores) {
+                if (c.nt > 0) {
+                    const int32_t p0 = c.t0 * T, p1 = (c.t0 + c.nt) * T;
+                    c.v0 = std::max(p0 - W - 1, 0) / F;
+                    c.nv = tt::div_up(std::min(p1 + W + 1, H * W), F) - c.v0;
+                }
+            }
+            l.cb_src_tiles = 0;
+        }
     } else {
         l.f_bytes = f_rows * stick;
         l.image_bytes = image_rows * W * stick;
@@ -251,8 +263,9 @@ uint64_t conv2d_flat_cycles(const Conv2dFlatLayout& l, tt::ARCH arch) {
     constexpr uint64_t TILE_CLKS = 32, ROUND_TRIP_CLKS = 700, READ_ROWS = 4;
     uint64_t rows_read = 0, most_rows_read = 0;
     for (const auto& c : l.cores) {
-        rows_read += c.nv;
-        most_rows_read = std::max<uint64_t>(most_rows_read, c.nv);
+        const uint32_t tile_rows = l.in_planes ? tt::div_up(c.nv, 2) : c.nv;
+        rows_read += tile_rows;
+        most_rows_read = std::max<uint64_t>(most_rows_read, tile_rows);
     }
     const uint64_t read = std::max(
         rows_read * l.ct * FLAT_TILE_BYTES / dram_bytes_per_clk,
@@ -282,10 +295,36 @@ Conv2dFlatLayout layout_of(const Conv2dFlatStep& step, const Tensor& input) {
         conv2d_flat_features(device->arch(), step.activation));
 }
 
+// The same for a step whose activations are multiplied from planes: of its rows of faces those of whole tiles, so that
+// both kernels are done at the same time.  The reader also clears the pixels around the image and the zero pixels.
+uint32_t planes_reader_rows(const Conv2dFlatStep& step, const Conv2dFlatLayout& l, const Conv2dFlatLayout::Core& c) {
+    constexpr uint32_t T = tt::constants::TILE_HEIGHT, F = tt::constants::FACE_HEIGHT;
+    // Clocks of the RISC, measured: a row of tiles, one of its tiles, one of their faces; a loop over the planes, and
+    // one of them.
+    constexpr uint32_t ROW = 20, TILE = 12, FACE = 9, CLEAR = 40, PLANE = 9;
+    const auto read = [&](uint32_t rows) { return tt::div_up(rows, 2) * (ROW + l.ct * TILE) + rows * 2 * l.ct * FACE; };
+    const uint32_t clear = CLEAR + 2 * l.ct * PLANE, pixels = step.input_height * step.input_width;
+    const bool top = c.t0 * T<step.input_width + 1, bottom = (c.t0 + c.nt) * T + step.input_width + 1> pixels;
+    const uint32_t others = clear + (top ? clear : 0) + (bottom ? clear : 0);
+    uint32_t best = 0, least = std::numeric_limits<uint32_t>::max();
+    for (uint32_t end = c.v0; end <= c.v0 + c.nv; end = std::max(end + 1, tt::div_up(end + 1, 2) * 2)) {
+        const uint32_t rows = end - c.v0, clks = std::max(read(rows) + others, read(c.nv - rows));
+        if (clks < least) {
+            least = clks;
+            best = rows;
+        }
+    }
+    static_assert(T == 2 * F);
+    return best;
+}
+
 // How many of a core's input tile rows the reader reads; the writer reads the others at the same time.  Only if the CB
 // holds them all.  A 3x3 conv cannot start before the last row is there.  A 1x1 conv multiplies them as they come,
 // and the writer has the output to write, too: it takes fewer.
 uint32_t reader_rows(const Conv2dFlatStep& step, const Conv2dFlatLayout& l, const Conv2dFlatLayout::Core& c) {
+    if (l.in_planes) {
+        return planes_reader_rows(step, l, c);
+    }
     if (c.nv * l.ct > l.cb_src_tiles) {
         return c.nv;
     }

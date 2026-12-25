@@ -122,14 +122,14 @@ enum FlatProgramArg : uint32_t {
 // Words of a step.  The compute kernel reads the first eight.
 enum FlatStepArg : uint32_t {
     ARG_F0,  // first pixel of F (stride 1: may be negative, for zero rows above the image)
-    ARG_V0,  // input tile rows [v0, v0 + nv) are read
+    ARG_V0,  // input tile rows [v0, v0 + nv) are read; IN_PLANES: rows of faces, 16 pixels
     ARG_NV,
     ARG_T0,  // output tile rows [t0, t0 + nt)
     ARG_NT,
     ARG_I0,  // stride 2: the images hold output rows [i0, i0 + in)
     ARG_IN,
     ARG_K0,           // first output tile column of this core
-    ARG_READER_ROWS,  // of the nv input tile rows, how many the reader reads; the writer reads the rest
+    ARG_READER_ROWS,  // of the nv rows, how many the reader reads; the writer reads the rest
     ARG_IN_ADDR,
     ARG_IN_C0,  // first input tile column read
     ARG_RES_ADDR,

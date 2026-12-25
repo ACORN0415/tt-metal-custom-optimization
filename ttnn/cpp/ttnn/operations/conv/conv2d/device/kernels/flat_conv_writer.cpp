@@ -3,8 +3,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Conv2dFlatProgramFactory writer: weights and bias (read by a few cores of the group, a slice each, and multicast; a
-// step ahead), a share of the input tile rows, the images of flat_conv_common.hpp that belong to this kernel (stride 1:
-// column -1; stride 2: the odd rows), and the output tiles as the compute kernel produces them.
+// step ahead), a share of the input tile rows (Config::IN_PLANES: of their faces), the images of flat_conv_common.hpp
+// that belong to this kernel (stride 1: column -1; stride 2: the odd rows), and the output tiles as the compute kernel
+// produces them.
 #include "ttnn/cpp/ttnn/operations/conv/conv2d/device/kernels/flat_conv_common.hpp"
 
 struct Writer {
@@ -15,6 +16,17 @@ struct Writer {
     __attribute__((noinline)) void begin(uint32_t step, uint32_t src_wt) {
         const FlatGeometry g = flat_geometry(step);
         const uint32_t reader_rows = step_arg(step, ARG_READER_ROWS);
+        if constexpr (Cfg::IN_PLANES) {
+            const uint32_t f = region.at<Cfg, CB_F>();
+            const FacesToRead faces = faces_to_read<Cfg>(step, src_wt, g, f, reader_rows, g.nv - reader_rows);
+            wait_for_step(step);
+            if (g.nt > 0) {
+                read_planes<Cfg>(faces);
+                noc_async_read_barrier();
+                push_weights<Cfg>(step);  // the compute kernel waits for them
+            }
+            return;
+        }
         // All that can be done before the step may start.
         const InputRows in = input_rows(step, src_wt, reader_rows);
         begin_read_tiles();
@@ -34,12 +46,7 @@ struct Writer {
             upsample_pixels<Cfg>(g, g.nt * 16, g.nt * 32, region.at<Cfg, CB_F>(), region.at<Cfg, CB_ACT>());
             push_tiles(CB_READY_WRITER, 1);
         }
-        if constexpr (Cfg::IN_PLANES) {
-            const uint32_t f = region.at<Cfg, CB_F>();
-            zero_chunks(f + Cfg::ZERO_PIXEL, f + Cfg::IMG_BYTES, 2 * Cfg::PLANE_BYTES, Cfg::PIXEL_BYTES);
-            noc_async_read_barrier();
-            push_weights<Cfg>(step);  // the compute kernel waits for them
-        } else if constexpr (Cfg::KERNEL == 3) {
+        if constexpr (Cfg::KERNEL == 3) {
             const uint32_t f = region.at<Cfg, CB_F>();
             if constexpr (Cfg::STRIDE == 1) {
                 make_image_stride1<Cfg, true>(g, step, f, f + 2 * Cfg::IMG_BYTES);

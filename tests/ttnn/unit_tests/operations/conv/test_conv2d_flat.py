@@ -312,8 +312,13 @@ def test_flat_residual_is_the_output(device):
 
 
 @pytest.mark.parametrize("residual", [False, True])
-def test_flat_in_chunks(device, residual):
-    # Little free L1: the activations of a core are tilized and multiplied a few tile rows at a time.
+@pytest.mark.parametrize("planes", [False, True])
+def test_flat_in_chunks(device, monkeypatch, planes, residual):
+    # Little free L1: the activations of a core are tilized and multiplied a few tile rows at a time.  From planes, which
+    # take less L1, they are multiplied so only when the output does not fit.
+    if planes and ttnn.device.is_wormhole_b0(device):
+        pytest.skip("always tilized")
+    monkeypatch.setenv("TT_CONV_FLAT_PLANES", str(int(planes)))
     torch.manual_seed(0)
     grid = device.compute_with_storage_grid_size()
     h = 80 if grid.x * grid.y <= 32 else 160
@@ -325,7 +330,7 @@ def test_flat_in_chunks(device, residual):
     assert conv.ran_flat()
     assert _pcc(whole, conv.golden(x) + (r.float() if residual else 0)) > 0.999
     smaller_chunks = False
-    for kb in range(500, 1300, 50):
+    for kb in range(1150, 1400, 10) if planes else range(500, 1300, 50):
         width = kb * 1024 // 2
         hog = ttnn.allocate_tensor_on_device(
             ttnn.Shape([1, 1, grid.x * grid.y, width]),
