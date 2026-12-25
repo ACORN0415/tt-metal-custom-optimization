@@ -183,6 +183,37 @@ FORCE_INLINE void unpack(uint32_t act, uint32_t weights, uint32_t h, uint32_t w,
     t6_semaphore_get(semaphore::UNPACK_SYNC);
     switch_config_context(unp_cfg_context);
 }
+
+// For flat_math::add_bias: the bias tile of every tile of a subblock of h x w, or of a column if w < h, from `bias` on
+// in SrcA, and an SrcB to use.  The unpackers stay set up for the products.
+__attribute__((noinline)) void unpack_bias(uint32_t bias, uint32_t h, uint32_t w) {
+    using namespace ckernel;
+    using namespace ckernel::unpacker;
+    volatile uint32_t tt_reg_ptr* cfg = get_cfg_pointer();
+    wait_for_next_context(2);
+    _llk_unpack_configure_addresses_(bias - 1, bias - 1, cfg);
+    semaphore_post(semaphore::UNPACK_SYNC);
+    TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::TRISC_CFG);
+    TTI_UNPACR_NOP(
+        p_srcs::SrcB,
+        0,
+        0,
+        p_unpacr_nop::SET_DVALID,
+        0,
+        p_unpacr_nop::WAIT_LIKE_UNPACR,
+        0,
+        0,
+        p_unpacr_nop::UNP_ZEROSRC);
+    for (uint32_t r = 0; r < (w >= h ? h : 1); ++r) {
+        for (uint32_t c = 0; c < w; ++c) {
+            TTI_UNPACR(p_srcs::SrcA, NEXT_TILE, 0, 0, 0, 1, 1, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+        }
+        TTI_SETADCXY(p_setadc::UNP_A, 0, 0, 0, 0, 0b0010);
+        TTI_SETADCZW(p_setadc::UNP_A, 0, 0, 0, 0, 0b0001);
+    }
+    t6_semaphore_get(semaphore::UNPACK_SYNC);
+    switch_config_context(unp_cfg_context);
+}
 #endif
 
 }  // namespace flat_planes

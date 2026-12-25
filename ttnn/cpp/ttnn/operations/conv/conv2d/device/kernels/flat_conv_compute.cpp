@@ -39,6 +39,11 @@ struct Compute {
     }
 
 private:
+#ifdef FLAT_SILU
+    static constexpr bool OWN_ACTIVATION = true;
+#else
+    static constexpr bool OWN_ACTIVATION = false;
+#endif
     // On the math engine, not by the packer.
     template <typename Cfg>
     static constexpr bool ADDS_RESIDUAL = Cfg::HAS_RESIDUAL && !Cfg::RESIDUAL_IN_OUTPUT;
@@ -114,7 +119,7 @@ private:
             for (uint32_t r = 0; r < rows; r += SUBBLOCK_H) {
                 const uint32_t h = rows - r < SUBBLOCK_H ? rows - r : SUBBLOCK_H;
                 for (uint32_t c = 0; c < KC; c += SUBBLOCK_W) {
-                    if (r + c > 0) {
+                    if (r + c > 0 && (!KEEPS_SET_UP<Cfg> || (c == 0 && h != SUBBLOCK_H))) {
                         init_multiply<Cfg>(h);
                     }
                     const bool first = r + c == 0;
@@ -429,6 +434,14 @@ private:
 #endif
     }
 
+    // Whether nothing between the products of two subblocks undoes init_multiply().
+#ifdef ARCH_BLACKHOLE
+    template <typename Cfg>
+    static constexpr bool KEEPS_SET_UP = !ADDS_RESIDUAL<Cfg> && (!Cfg::HAS_ACTIVATION || OWN_ACTIVATION);
+#else
+    template <typename Cfg>
+    static constexpr bool KEEPS_SET_UP = false;
+#endif
     template <typename Cfg>
     static FORCE_INLINE void init_multiply(uint32_t h) {
         constexpr uint32_t ACT = Cfg::KERNEL == 1 ? CB_SRC : CB_ACT;
@@ -450,6 +463,18 @@ private:
         if constexpr (Cfg::RESIDUAL_IN_OUTPUT) {
             cb_wait_front(CB_RESIDUAL, 1);
         }
+    }
+    // Bias of the subblock in DST; elsewhere finish_subblock() adds it.
+    template <typename Cfg>
+    FORCE_INLINE void add_bias([[maybe_unused]] uint32_t c, [[maybe_unused]] uint32_t h) {
+#ifdef ARCH_BLACKHOLE
+        if constexpr (Cfg::HAS_BIAS) {
+            UNPACK((flat_planes::unpack_bias(
+                get_local_cb_interface(CB_BIAS).fifo_rd_ptr + c * (TILE_BYTES / 16), h, Cfg::SUBBLOCK_W)));
+            MATH((flat_math::add_bias<Cfg::SUBBLOCK_W, Cfg::OUT_HALVES % 2 == 1>(
+                h, static_cast<int32_t>(2 * (c + Cfg::SUBBLOCK_W)) > out_halves)));
+        }
+#endif
     }
 #ifdef ARCH_BLACKHOLE
     // On the math thread: the product of h activation tiles by SUBBLOCK_W weight tiles, for the output columns from c
@@ -492,6 +517,7 @@ private:
 #endif
             }
         }
+        add_bias<Cfg>(c, h);
         finish_subblock(Subblock{h, SUBBLOCK_W, KC, c, row, Cfg::HAS_BIAS, Cfg::HAS_ACTIVATION, ADDS_RESIDUAL<Cfg>});
     }
 
@@ -544,6 +570,7 @@ private:
             multiply_block.template operator()<1>(w.start[i + 1]);
             multiply_block.template operator()<2>(w.start[i + 2]);
         }
+        add_bias<Cfg>(c, h);
         finish_subblock(Subblock{h, SUBBLOCK_W, KC, c, row, Cfg::HAS_BIAS, Cfg::HAS_ACTIVATION, ADDS_RESIDUAL<Cfg>});
 #endif
     }
@@ -576,6 +603,7 @@ private:
     // engine multiplies the next subblock, unless a residual has to be added to its result here.
     __attribute__((noinline)) void finish_subblock(const Subblock& s) {
         const uint32_t tiles = s.h * s.w;
+#ifndef ARCH_BLACKHOLE
         if (s.has_bias) {
             add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(CB_BIAS);
             for (uint32_t i = 0, j = 0; i < tiles; ++i) {
@@ -583,6 +611,7 @@ private:
                 j = j + 1 == s.w ? 0 : j + 1;
             }
         }
+#endif
 #ifdef FLAT_SILU
         if (s.has_activation && s.adds_residual) {
             MATH((TTI_STALLWAIT(p_stall::STALL_SFPU, p_stall::MATH)));
@@ -629,6 +658,9 @@ private:
 void kernel_main() {
     init_circular_buffers();
     compute_kernel_hw_startup(CB_SRC, CB_F);  // every CB holds bf16 tiles: once is enough
+#ifdef ARCH_BLACKHOLE
+    MATH((flat_math::init_once()));
+#endif
 #ifdef FLAT_SILU
     MATH((flat_silu::load_constants()));
     MATH((flat_silu::init_addr_mods()));
