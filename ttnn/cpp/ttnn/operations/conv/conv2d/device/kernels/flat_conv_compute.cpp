@@ -11,6 +11,7 @@
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/eltwise_binary.h"
 #include "api/compute/matmul.h"
+#include "api/compute/tile_move_copy.h"
 #include "api/compute/tilize.h"
 #include "ttnn/cpp/ttnn/kernel_lib/untilize_helpers.hpp"
 #include "ttnn/cpp/ttnn/operations/conv/conv2d/device/kernels/flat_conv_args.hpp"
@@ -137,12 +138,80 @@ private:
         fast_tilize_init(images, block_w, tiles);
     }
 
+    // Untilize a single column of tiles.  Its rows of pixels follow each other in L1, so the packer writes a tile as
+    // one run of 32 PACRs of a row each; pack_untilize sets the address again for every row (5 instructions).
+    static __attribute__((noinline)) void untilize_column(uint32_t tiles) {
+        pack_untilize_init<1, 1>(CB_SRC, CB_F);
+#ifdef TRISC_PACK
+        // The three address modes: next row; next pair of faces; back to the first one.
+        addr_mod_pack_t{.y_src = {.incr = 1}}.set(ADDR_MOD_0);
+        addr_mod_pack_t{.y_src = {.clr = 1}, .z_src = {.incr = 1}}.set(ADDR_MOD_1);
+        addr_mod_pack_t{.y_src = {.clr = 1}, .z_src = {.clr = 1}}.set(ADDR_MOD_2);
+        constexpr auto pacr = [](uint32_t addr_mod, uint32_t last) {
+            return TT_OP_PACR(
+                p_pacr::CFG_CTXT_0,
+                p_pacr::NO_ROW_PAD_ZERO,
+                p_pacr::DST_ACCESS_STRIDED_MODE,
+                addr_mod,
+                p_pacr::ADDR_CNT_CTXT_0,
+                0,
+                p_pacr::TWO_INTFS_ACTIVE,
+                0,
+                0,
+                p_pacr::NO_CTXT_CTRL,
+                0,
+                last);
+        };
+        ckernel_template mop(2, FACE_R_DIM, pacr(ADDR_MOD_0, 0));
+        mop.set_last_inner_loop_instr(pacr(ADDR_MOD_1, 0));
+        mop.set_last_outer_loop_instr(pacr(ADDR_MOD_2, 1));
+        mop.program();
+        // What CFGSHIFTMASK adds to the address.
+        TTI_SETDMAREG(0, TILE_BYTES / 16, 0, LO_16(p_gpr_pack::OUTPUT_ADDR_OFFSET));
+        TTI_SETDMAREG(0, 0, 0, HI_16(p_gpr_pack::OUTPUT_ADDR_OFFSET));
+        TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::THCON);
+        TTI_WRCFG(p_gpr_pack::OUTPUT_ADDR_OFFSET, 0, SCRATCH_SEC2_val_ADDR32);
+        TTI_SETADCXY(p_setadc::PAC, 0, 0, 0, 0, 0b0011);
+        program_packer_destination(get_local_cb_interface(CB_F).fifo_wr_ptr - 1);
+#endif
+        constexpr uint32_t DST_TILES = 8;
+        cb_reserve_back(CB_F, tiles);
+        for (uint32_t left = tiles, n; left > 0; left -= n) {
+            n = left < DST_TILES ? left : DST_TILES;
+            tile_regs_acquire();
+            for (uint32_t i = 0; i < n; ++i) {
+                cb_wait_front(CB_SRC, i + 1);
+                copy_tile(CB_SRC, i, i);
+            }
+            cb_pop_front(CB_SRC, n);
+            tile_regs_commit();
+            tile_regs_wait();
+#ifdef TRISC_PACK
+            TTI_SETADCZW(p_setadc::PAC, 0, 0, 0, 0, 0b0011);
+            for (uint32_t i = 0; i < n; ++i) {
+                ckernel_template::run();
+                TTI_INCADCZW(p_setadc::PAC, 0, 0, 1, 0);
+                TTI_CFGSHIFTMASK(1, 0b011, 32 - 1, 0, 0b11, THCON_SEC0_REG1_L1_Dest_addr_ADDR32);
+                TTI_NOP;
+            }
+            TTI_SETADCZW(p_setadc::PAC, 0, 0, 0, 0, 0b0011);
+#endif
+            tile_regs_release();
+        }
+        cb_push_back(CB_F, tiles);
+        pack_untilize_uninit(CB_F);
+    }
+
     // Untilize the input tile rows into CB_F and wait until the data-movement kernels have made their images of it.
     // Meanwhile get ready to tilize blocks of `block_w` tiles from `images` into `tiles`.
     template <uint32_t Ct>
     static FORCE_INLINE void untilize_to_images(uint32_t rows, uint32_t images, uint32_t block_w, uint32_t tiles) {
         finish_operation();
-        compute_kernel_lib::untilize<Ct, CB_SRC, CB_F>(rows);
+        if constexpr (Ct == 1) {
+            untilize_column(rows);
+        } else {
+            compute_kernel_lib::untilize<Ct, CB_SRC, CB_F>(rows);
+        }
         init_tilize(images, block_w, tiles);
         cb_wait_front(CB_READY_READER, 1);
         cb_wait_front(CB_READY_WRITER, 1);

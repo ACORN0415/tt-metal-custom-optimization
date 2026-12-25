@@ -94,7 +94,8 @@ struct Config {
 
     static constexpr uint32_t WEIGHT_ROWS = KERNEL * KERNEL * Ct;
     static constexpr uint32_t SB = Ct * 64;  // stick bytes
-    static constexpr uint32_t OUT_PIXELS = ((H + STRIDE - 1) / STRIDE) * ((W + STRIDE - 1) / STRIDE);  // of a conv
+    // Of a conv.
+    static constexpr uint32_t OUT_PIXELS = ((H + STRIDE - 1) / STRIDE) * ((W + STRIDE - 1) / STRIDE);
 };
 
 constexpr uint32_t TILE_BYTES = 2048;

@@ -22,7 +22,7 @@
 namespace flat_silu {
 
 constexpr uint32_t ROW_LENGTH = 15;  // in the SFPU's half of the replay buffer
-constexpr uint32_t FP16B = 2;  // SFPLOAD / SFPSTORE format
+constexpr uint32_t FP16B = 2;        // SFPLOAD / SFPSTORE format
 
 template <uint32_t LREG>
 inline void load_constant(float value) {
