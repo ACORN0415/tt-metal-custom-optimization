@@ -22,7 +22,6 @@
 namespace flat_silu {
 
 constexpr uint32_t ROW_LENGTH = 15;  // in the SFPU's half of the replay buffer
-constexpr uint32_t ROWS_PER_TILE = 32;
 constexpr uint32_t FP16B = 2;  // SFPLOAD / SFPSTORE format
 
 template <uint32_t LREG>
@@ -72,13 +71,23 @@ inline void record() {
     });
 }
 
-// `tiles` DST tiles from the thread's DST base on.
-inline void run(uint32_t tiles) {
+// h x w DST tiles from the thread's DST base on.  Only `halves` tile halves (16 channels) of a row of tiles and `rows`
+// rows of a column are in use: faces with nothing in them are left alone.
+inline void run(uint32_t h, uint32_t w, int32_t halves, uint32_t rows) {
     TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
-    for (uint32_t row = tiles * (ROWS_PER_TILE / 8); row > 0; --row) {
+    for (uint32_t row = 0; row < h * 32; row += 32) {
+        for (uint32_t column = 0; column < w * 2; column += 2) {
+            for (uint32_t face = 0; face < 4; ++face) {
+                if (static_cast<int32_t>(column + (face & 1)) < halves && row + (face & 2) * 8 < rows) {
 #pragma GCC unroll 8
-        for (uint32_t i = 0; i < 8; ++i) {
-            TTI_REPLAY(0, ROW_LENGTH, 0, 0);
+                    for (uint32_t i = 0; i < 8; ++i) {
+                        TTI_REPLAY(0, ROW_LENGTH, 0, 0);
+                    }
+                } else {
+                    TTI_INCRWC(0, 8, 0, 0);
+                    TTI_INCRWC(0, 8, 0, 0);
+                }
+            }
         }
     }
 }

@@ -94,6 +94,7 @@ struct Config {
 
     static constexpr uint32_t WEIGHT_ROWS = KERNEL * KERNEL * Ct;
     static constexpr uint32_t SB = Ct * 64;  // stick bytes
+    static constexpr uint32_t OUT_PIXELS = ((H + STRIDE - 1) / STRIDE) * ((W + STRIDE - 1) / STRIDE);  // of a conv
 };
 
 constexpr uint32_t TILE_BYTES = 2048;
@@ -108,7 +109,7 @@ enum FlatProgramArg : uint32_t {
     ARG_ALL_Y1,
     PROGRAM_RT_ARGS
 };
-// Words of a step.  The compute kernel reads the first seven.
+// Words of a step.  The compute kernel reads the first eight.
 enum FlatStepArg : uint32_t {
     ARG_F0,  // first pixel of F (stride 1: may be negative, for zero rows above the image)
     ARG_V0,  // input tile rows [v0, v0 + nv) are read
