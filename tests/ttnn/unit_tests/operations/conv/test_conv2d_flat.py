@@ -114,6 +114,7 @@ def test_flat_matches_golden(device, h, w, c, k, stride):
 @pytest.mark.parametrize("residual", [False, True])
 def test_flat_is_bit_identical_to_the_sharded_conv(device, monkeypatch, h, c, k, stride, residual):
     monkeypatch.setenv("TT_CONV_FLAT_SILU", "0")  # the sharded conv has the LLK's SiLU
+    monkeypatch.setenv("TT_CONV_FLAT_FIDELITY", "4")  # and HiFi4
     torch.manual_seed(0)
     conv = Conv(device, h, h, c, k, stride)
     x = _to_device(torch.randn(1, 1, h * h, c), device)
@@ -139,9 +140,43 @@ def test_flat_activation_and_bias(device, activation, bias):
     assert _pcc(y, golden if activation is None or activation is SILU else torch.relu(golden)) > 0.999
 
 
+@pytest.mark.parametrize("positive", [False, True])
+@pytest.mark.parametrize("c, k, kernel", [(16, 32, 3), (64, 64, 3), (256, 64, 3), (512, 256, 1), (32, 32, 1)])
+def test_flat_default_fidelity(device, monkeypatch, c, k, kernel, positive):
+    # HiFi2 unless the caller asks for another one, and as exact as HiFi4 but for narrow 1x1 convs.
+    torch.manual_seed(0)
+    h = 10
+    conv = Conv(device, h, h, c, k, activation=None, bias=False, kernel=kernel)
+    x = torch.randn(1, 1, h * h, c)
+    x = (torch.nn.functional.silu(x) if positive else x).bfloat16()
+    golden = torch.nn.functional.conv2d(
+        x.double().reshape(1, h, h, c).permute(0, 3, 1, 2), conv.weight.double(), padding=kernel // 2
+    )
+    golden = golden.permute(0, 2, 3, 1).reshape(1, 1, -1, k)
+
+    def run(fidelity=None):
+        config = (
+            {"compute_config": ttnn.init_device_compute_kernel_config(device.arch(), math_fidelity=fidelity)}
+            if fidelity is not None
+            else {}
+        )
+        return ttnn.to_torch(conv(_to_device(x, device), **config))
+
+    def error(y):
+        return float((y.double() - golden).pow(2).mean().sqrt() / golden.pow(2).mean().sqrt())
+
+    default, hifi4 = run(), run(ttnn.MathFidelity.HiFi4)
+    assert conv.kernel == 1 or conv.ran_flat()
+    assert torch.equal(default, run(ttnn.MathFidelity.HiFi4 if ttnn.device.is_wormhole_b0(device) else ttnn.MathFidelity.HiFi2))
+    assert error(default) <= (1.05 * error(hifi4) if c * kernel**2 > 128 else 0.006)
+    monkeypatch.setenv("TT_CONV_FLAT_FIDELITY", "4")
+    assert torch.equal(run(), hifi4)
+
+
 # With a residual SiLU runs on the math thread, without one on the pack thread.
 @pytest.mark.parametrize("residual", [False, True])
-def test_flat_silu_of_every_bfloat16(device, residual):
+def test_flat_silu_of_every_bfloat16(device, monkeypatch, residual):
+    monkeypatch.setenv("TT_CONV_FLAT_FIDELITY", "4")  # HiFi2 leaves out the lowest bit of the activations
     x = torch.arange(65536, dtype=torch.int32).to(torch.uint16).view(torch.bfloat16).double()
     x = torch.where((x.abs() <= 80) & (x.abs() >= 2.0**-120), x, 0.0)  # results are not denormal
     conv = Conv(device, 32, 64, 32, 32, kernel=1)

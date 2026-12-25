@@ -1336,6 +1336,24 @@ struct FlatStepTensors {
     ttnn::Tensor output;
 };
 
+// The compute config of flat convs whose caller gives none: HiFi2 on Blackhole, where the other convs have HiFi4.  The
+// two fidelity phases left out only add the lowest mantissa bit of the bf16 activations.  But every phase also rounds
+// the sum in the 16-bit DST once more, so a conv that sums up many products gets no more exact with four phases, and
+// takes twice as long.  TT_CONV_FLAT_FIDELITY=4: HiFi4.
+DeviceComputeKernelConfig flat_default_compute_config(MeshDevice* device) {
+    const char* env = std::getenv("TT_CONV_FLAT_FIDELITY");
+    if (device->arch() != tt::ARCH::BLACKHOLE || (env != nullptr && std::string_view(env) == "4")) {
+        return get_conv_default_compute_kernel_config(device, DataType::BFLOAT16, DataType::BFLOAT16);
+    }
+    return init_device_compute_kernel_config(
+        device->arch(),
+        std::nullopt,
+        tt::tt_metal::MathFidelity::HiFi2,
+        /*default_approx_mode=*/true,
+        /*default_fp32_acc=*/false,
+        /*default_l1_acc=*/false);
+}
+
 // Runs the step, or in a sequence adds it to the program being collected; that one is launched first if the step
 // does not fit in.
 // No compute_config: an upsample, which goes with any.
@@ -1350,9 +1368,7 @@ void run_flat_step(
                !ttnn::prim::same_activation(*s.activation, *step.activation);
     };
     const DeviceComputeKernelConfig compute_config = requested_compute_config.value_or(
-        !steps.empty() ? sequence.params.compute_kernel_config
-                       : get_conv_default_compute_kernel_config(
-                             t.input.device(), DataType::BFLOAT16, DataType::BFLOAT16));
+        !steps.empty() ? sequence.params.compute_kernel_config : flat_default_compute_config(t.input.device()));
     const QueueId queue = ttnn::core::get_current_command_queue_id_for_thread();
     // A program runs on the mesh coordinates of its first tensor.
     auto coordinates = [](const ttnn::Tensor& tensor) { return tensor.device_storage().get_coords(); };
@@ -1593,8 +1609,7 @@ std::optional<FlatConvResult> try_conv2d_flat(
         (bias.has_value() && (!host_values(*bias) || bias->logical_shape().volume() != out_channels))) {
         return std::nullopt;
     }
-    const DeviceComputeKernelConfig compute_config = compute_config_.value_or(
-        get_conv_default_compute_kernel_config(device, DataType::BFLOAT16, DataType::BFLOAT16));
+    const DeviceComputeKernelConfig compute_config = compute_config_.value_or(flat_default_compute_config(device));
     const auto [math_fidelity, math_approx_mode, fp32_dest_acc_en, packer_l1_acc, dst_full_sync_en] =
         get_compute_kernel_config_args(device->arch(), compute_config);
     if (fp32_dest_acc_en || dst_full_sync_en) {
