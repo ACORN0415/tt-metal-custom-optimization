@@ -26,6 +26,7 @@ struct Compute {
     // Of the step, from the core's first output tile on: tile halves with channels, and pixels.
     int32_t out_halves = 0;
     uint32_t out_rows = 0;
+    uint32_t pack_run = 0;  // tiles per run of the packer's MOP; 0: not known
 
     template <typename Step>
     FORCE_INLINE void run(uint32_t step) {
@@ -79,6 +80,7 @@ private:
             // Before waiting for anything.
             finish_operation();
             init_multiply<Cfg>(rows < SUBBLOCK_H ? rows : SUBBLOCK_H);
+            pack_run = 0;
             if constexpr (Cfg::HAS_ACTIVATION) {
                 init_activation<ADDS_RESIDUAL<Cfg>>();
             }
@@ -321,11 +323,11 @@ private:
     // one instruction, and the packer takes the rows of the left faces and of the right ones apart, two at a time.
     // tilize_block hands DST over and sets the address for every tile (16 instructions besides the 32 PACRs); this
     // fills DST's half and packs it as one run of PACRs.
-    static __attribute__((noinline)) void tilize_columns(const Windows& w, uint32_t base, uint32_t rows) {
+    __attribute__((noinline)) void tilize_columns(const Windows& w, uint32_t base, uint32_t rows) {
         constexpr uint32_t DST_TILES = 8;
         const uint32_t tiles = rows * w.blocks;
         cb_reserve_back(CB_ACT, tiles);
-        [[maybe_unused]] uint32_t run = 0;
+        pack_run = 0;
         for (uint32_t left = tiles, block = 0, n; left > 0; left -= n) {
             n = left < DST_TILES ? left : DST_TILES;
             tile_regs_acquire();
@@ -344,15 +346,7 @@ private:
             }
             tile_regs_commit();
             tile_regs_wait();
-#ifdef TRISC_PACK
-            if (n != run) {
-                // The outer loop of tilize_init's MOP goes over pairs of faces; its last PACR closes the run.
-                run = n;
-                mop_sync();
-                reinterpret_cast<volatile uint32_t*>(TENSIX_MOP_CFG_BASE)[0] = 2 * n;
-            }
-            llk_pack<DST_ACCUM_MODE, true, PackMode::Default>(0, CB_ACT, 0);
-#endif
+            pack_tiles<2>(CB_ACT, n);  // tilize_init's MOP goes over pairs of faces
             tile_regs_release();
             cb_push_back(CB_ACT, n);
         }
@@ -388,6 +382,21 @@ private:
             cb_push_back(CB_ACT, blocks * block_w);
         }
         fast_tilize_uninit(CB_F, CB_ACT, block_w);
+    }
+
+    // The first `tiles` tiles of DST to the free space of `cb` as one run of PACRs: pack_block sets the address for
+    // every tile (12 instructions).  LOOPS: outer iterations per tile of the MOP that the packer was set up with.  Its
+    // last PACR closes the run.
+    template <uint32_t LOOPS>
+    FORCE_INLINE void pack_tiles(uint32_t cb, uint32_t tiles) {
+#ifdef TRISC_PACK
+        if (tiles != pack_run) {
+            pack_run = tiles;
+            mop_sync();
+            reinterpret_cast<volatile uint32_t*>(TENSIX_MOP_CFG_BASE)[0] = LOOPS * tiles;
+        }
+        llk_pack<DST_ACCUM_MODE, true, PackMode::Default>(0, cb, 0);
+#endif
     }
 
     template <typename Cfg>
@@ -484,7 +493,7 @@ private:
             PACK((TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU)));
         }
 #endif
-        pack_block(0, CB_OUT, tiles);
+        pack_tiles<4>(CB_OUT, tiles);
         tile_regs_release();
         cb_push_back(CB_OUT, tiles);
     }

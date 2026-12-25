@@ -47,7 +47,7 @@ bool accumulate_residual(tt::ARCH arch) {
 // h x w at a time (h less at the end of a chunk).  DST is double-buffered: while the math engine multiplies a subblock,
 // the pack thread works on the one before it.  So small subblocks keep both of them busy sooner, but the unpackers have
 // more to do: a tile of one operand for every product, and one of the other for every max(h, w).  They read 64 bytes of
-// L1 per clock together.
+// L1 per clock together.  activation_halves: tile halves (16 channels) per output row that the pack thread activates.
 uint64_t multiply_clks(
     uint32_t rows,
     uint32_t chunk_rows,
@@ -56,16 +56,19 @@ uint64_t multiply_clks(
     uint32_t w,
     uint32_t products,
     uint32_t fidelity_phases,
-    bool packer_activation) {
-    constexpr uint64_t UNPACK_CLKS = FLAT_TILE_BYTES / 64, PHASE_CLKS = 16, PACK_CLKS = 60, SILU_CLKS = 540;
-    constexpr uint64_t SUBBLOCK_CLKS = 150;  // the bias, and setting up the math engine for it and back
+    uint32_t activation_halves) {
+    constexpr uint64_t UNPACK_CLKS = FLAT_TILE_BYTES / 64, PHASE_CLKS = 16, PACK_CLKS = 32, SILU_HALF_CLKS = 270;
+    // Per subblock: on the math thread, the bias, and setting up the math engine for it and back; on the pack thread,
+    // taking DST over and the output address.
+    constexpr uint64_t SUBBLOCK_CLKS = 150, SUBBLOCK_PACK_CLKS = 40;
     const uint64_t tiles = uint64_t{rows} * cols;
     const uint64_t subblocks =
         uint64_t{rows / chunk_rows * tt::div_up(chunk_rows, h) + tt::div_up(rows % chunk_rows, h)} * (cols / w);
     const uint64_t math = products * std::max(PHASE_CLKS * fidelity_phases, UNPACK_CLKS + UNPACK_CLKS / std::max(h, w));
-    const uint64_t pack = PACK_CLKS + (packer_activation ? SILU_CLKS : 0);
+    const uint64_t pack = tiles * PACK_CLKS + uint64_t{rows} * activation_halves * SILU_HALF_CLKS;
     return std::max(
-        tiles * math + subblocks * SUBBLOCK_CLKS + h * w * pack, h * w * math + SUBBLOCK_CLKS + tiles * pack);
+        tiles * math + subblocks * SUBBLOCK_CLKS + pack / subblocks + SUBBLOCK_PACK_CLKS,
+        h * w * math + SUBBLOCK_CLKS + pack + subblocks * SUBBLOCK_PACK_CLKS);
 }
 
 int32_t floor_div(int32_t a, int32_t b) { return a >= 0 ? a / b : -((-a + b - 1) / b); }
@@ -117,7 +120,14 @@ Conv2dFlatLayout conv2d_flat_layout(
                 continue;  // the output tiles are not in the order of the residual tiles
             }
             const uint64_t clks = multiply_clks(
-                l.rows, l.chunk_rows, l.cols, h, w, kernel * kernel * l.ct, fidelity_phases, packer_activation);
+                l.rows,
+                l.chunk_rows,
+                l.cols,
+                h,
+                w,
+                kernel * kernel * l.ct,
+                fidelity_phases,
+                packer_activation ? tt::div_up(tt::div_up(out_channels, tt::constants::FACE_WIDTH), l.groups) : 0);
             if (clks < l.multiply_clks) {
                 l.multiply_clks = clks;
                 l.subblock_h = h;
