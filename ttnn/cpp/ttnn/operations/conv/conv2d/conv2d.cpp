@@ -1456,7 +1456,7 @@ bool try_upsample_flat(
         /*groups=*/1,
         /*chunk_rows=*/0,
         /*fidelity_phases=*/0,
-        /*packer=*/{});
+        /*features=*/{});
     if (layout.l1_bytes > std::min<uint64_t>(
                               device->allocator()->get_bank_size(tt::tt_metal::BufferType::L1) * 3 / 4,
                               ttnn::operations::core::available_program_l1_capacity(device))) {
@@ -1643,7 +1643,7 @@ std::optional<FlatConvResult> try_conv2d_flat(
                 channel_groups,
                 chunk_rows,
                 phases,
-                ttnn::prim::conv2d_flat_packer(device->arch(), config.activation));
+                ttnn::prim::conv2d_flat_features(device->arch(), config.activation));
         };
         auto l = layout(0);
         while (l.l1_bytes > budget && l.chunk_rows > 1) {

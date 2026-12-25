@@ -37,6 +37,12 @@ bool own_silu(tt::ARCH arch) {
     return arch == tt::ARCH::BLACKHOLE && (env == nullptr || std::string(env) != "0");
 }
 
+// 3x3 convs of stride 1 without an activation matrix.  TT_CONV_FLAT_PLANES=0 turns it off.
+bool multiply_planes(tt::ARCH arch) {
+    const char* env = std::getenv("TT_CONV_FLAT_PLANES");
+    return arch == tt::ARCH::BLACKHOLE && (env == nullptr || std::string(env) != "0");
+}
+
 // Residuals through the packer's L1 accumulation instead of the math engine.  TT_CONV_FLAT_L1_ACC=0 turns it off.
 bool accumulate_residual(tt::ARCH arch) {
     const char* env = std::getenv("TT_CONV_FLAT_L1_ACC");
@@ -89,7 +95,7 @@ Conv2dFlatLayout conv2d_flat_layout(
     uint32_t groups,
     uint32_t chunk_rows,
     uint32_t fidelity_phases,
-    Conv2dFlatPacker packer) {
+    Conv2dFlatFeatures features) {
     constexpr int32_t T = tt::constants::TILE_HEIGHT;
     const bool upsample = kernel == CONV2D_FLAT_UPSAMPLE;
     const int32_t H = input_height, W = input_width;
@@ -108,8 +114,8 @@ Conv2dFlatLayout conv2d_flat_layout(
     l.rows = tt::div_up(out_tile_rows, l.group_cores);
     l.chunk_rows = chunk_rows == 0 ? l.rows : std::min(chunk_rows, l.rows);
     // The residual tiles of a chunk are read, row by row, to where the packer will write.
-    l.residual_in_output = has_residual && packer.residual;
-    const bool packer_activation = packer.activation && (!has_residual || l.residual_in_output);
+    l.residual_in_output = has_residual && features.packer_residual;
+    const bool packer_activation = features.packer_activation && (!has_residual || l.residual_in_output);
     // A 1x1 conv multiplies the rows as they arrive: a few subblocks per core, so that reading, multiplying and writing
     // overlap.
     const uint32_t most_h = std::min(l.chunk_rows, kernel == 1 ? tt::div_up(l.rows, 4) : l.rows);
@@ -192,6 +198,8 @@ Conv2dFlatLayout conv2d_flat_layout(
         l.cb_f_tiles = f_rows * stick / FLAT_TILE_BYTES;
     } else if (stride == 1) {
         l.image_bytes = f_rows * stick;
+        // The unpacker counts the distance between two planes in faces, up to 255.
+        l.in_planes = features.planes && 2 * f_rows / T <= 255;
         l.cb_f_tiles = 3 * l.image_bytes / FLAT_TILE_BYTES;
     } else {
         l.f_bytes = f_rows * stick;
@@ -203,7 +211,7 @@ Conv2dFlatLayout conv2d_flat_layout(
         l.subblock_w = l.cols;
         l.cb_act_tiles = l.rows * l.ct;
     } else {
-        (kernel == 1 ? l.cb_src_tiles : l.cb_act_tiles) = l.chunk_rows * act_width;
+        (kernel == 1 ? l.cb_src_tiles : l.cb_act_tiles) = l.in_planes ? 0 : l.chunk_rows * act_width;
         l.cb_weights_tiles = kernel * kernel * l.ct * l.cols;
     }
     l.cb_out_tiles = l.chunk_rows * l.cols;
@@ -227,12 +235,13 @@ std::vector<uint32_t> conv2d_flat_group_counts(CoreCoord grid, uint32_t out_chan
     return counts;
 }
 
-Conv2dFlatPacker conv2d_flat_packer(
+Conv2dFlatFeatures conv2d_flat_features(
     tt::ARCH arch, const std::optional<ttnn::operations::unary::UnaryWithParam>& activation) {
     return {
-        .activation = activation.has_value() && activation->op_type == ttnn::operations::unary::UnaryOpType::SILU &&
-                      own_silu(arch),
-        .residual = accumulate_residual(arch)};
+        .packer_activation = activation.has_value() &&
+                             activation->op_type == ttnn::operations::unary::UnaryOpType::SILU && own_silu(arch),
+        .packer_residual = accumulate_residual(arch),
+        .planes = multiply_planes(arch)};
 }
 
 uint64_t conv2d_flat_cycles(const Conv2dFlatLayout& l, tt::ARCH arch) {
@@ -269,7 +278,7 @@ Conv2dFlatLayout layout_of(const Conv2dFlatStep& step, const Tensor& input) {
         step.groups,
         step.chunk_rows,
         step.fidelity_phases,
-        conv2d_flat_packer(device->arch(), step.activation));
+        conv2d_flat_features(device->arch(), step.activation));
 }
 
 // How many of a core's input tile rows the reader reads; the writer reads the others at the same time.  Only if the CB
@@ -316,7 +325,7 @@ std::vector<uint32_t> config_of(const Conv2dFlatStep& step, const Conv2dFlatLayo
         l.chunk_rows,
         weight_slices(step, l),
         (step.bias.has_value() ? 1u : 0u) | (step.activation.has_value() ? 2u : 0u) | (holds_input ? 4u : 0u) |
-            (l.chunk_rows == l.rows ? 8u : 0u),
+            (l.chunk_rows == l.rows ? 8u : 0u) | (l.in_planes ? 16u : 0u),
         step.scale_w,
         !step.residual.has_value() ? 0u
         : l.residual_in_output     ? 2u

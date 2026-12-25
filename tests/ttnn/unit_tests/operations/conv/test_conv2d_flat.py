@@ -153,6 +153,33 @@ def test_flat_residual_is_added_with_one_rounding(device, h, c, k, kernel, activ
     assert torch.equal(added, (y.float() + r.float()).bfloat16())
 
 
+@pytest.mark.parametrize(
+    "h, w, c, k",
+    [
+        (80, 80, 16, 16),
+        (40, 40, 80, 80),
+        (10, 10, 256, 64),
+        (8, 8, 512, 32),
+        (7, 5, 48, 32),
+        (3, 100, 32, 64),
+        (100, 3, 32, 64),
+        (1, 64, 32, 32),
+        (45, 33, 32, 256),
+    ],
+)
+def test_flat_planes_match_the_tilized_activations(device, monkeypatch, h, w, c, k):
+    if ttnn.device.is_wormhole_b0(device):
+        pytest.skip("always tilized")
+    torch.manual_seed(0)
+    conv = Conv(device, h, w, c, k)
+    x = _to_device(torch.randn(1, 1, h * w, c), device)
+    y = ttnn.to_torch(conv(x))
+    assert conv.ran_flat()
+    monkeypatch.setenv("TT_CONV_FLAT_PLANES", "0")
+    device.clear_program_cache()
+    assert torch.equal(ttnn.to_torch(conv(x)), y)
+
+
 @pytest.mark.parametrize("activation", [None, SILU, ttnn.UnaryWithParam(ttnn.UnaryOpType.RELU)])
 @pytest.mark.parametrize("bias", [False, True])
 def test_flat_activation_and_bias(device, activation, bias):

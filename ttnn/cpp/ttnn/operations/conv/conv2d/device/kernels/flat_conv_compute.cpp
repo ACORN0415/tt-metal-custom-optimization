@@ -3,9 +3,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Conv2dFlatProgramFactory compute: untilize the input tile rows into F; tilize the activation matrix straight out
-// of the images of flat_conv_common.hpp by moving the read pointer of cb_f; multiply by the weights; bias (a full
-// tile per column, every row the same), activation and residual are applied in DST.  A 1x1 conv only has the second
-// half: its activation matrix is the input, pushed tile row by tile row by the reader.
+// of the images of flat_conv_common.hpp by moving the read pointer of cb_f (or neither, see flat_conv_planes.hpp);
+// multiply by the weights; bias (a full tile per column, every row the same), activation and residual are applied in
+// DST.  A 1x1 conv only has the second half: its activation matrix is the input, pushed tile row by tile row by the
+// reader.
 #include <cstdint>
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/compute_kernel_hw_startup.h"
@@ -15,6 +16,9 @@
 #include "api/compute/tilize.h"
 #include "ttnn/cpp/ttnn/kernel_lib/untilize_helpers.hpp"
 #include "ttnn/cpp/ttnn/operations/conv/conv2d/device/kernels/flat_conv_args.hpp"
+#ifdef ARCH_BLACKHOLE
+#include "ttnn/cpp/ttnn/operations/conv/conv2d/device/kernels/flat_conv_planes.hpp"
+#endif
 #ifdef FLAT_SILU
 #include "ttnn/cpp/ttnn/operations/conv/conv2d/device/kernels/flat_conv_silu.hpp"
 #elif defined(SFPU_OP_INIT_ACTIVATION)
@@ -60,13 +64,15 @@ private:
             return;
         }
         uint32_t base = 0;
-        if constexpr (KERNEL == 3) {
+        if constexpr (Cfg::IN_PLANES) {
+            base = make_planes<Cfg>(g);
+        } else if constexpr (KERNEL == 3) {
             base = untilize_input<Cfg>(g);
         }
 
         for (uint32_t chunk = 0; chunk < g.nt; chunk += CHUNK_ROWS) {
             const uint32_t rows = g.nt - chunk < CHUNK_ROWS ? g.nt - chunk : CHUNK_ROWS;
-            if constexpr (KERNEL == 3) {
+            if constexpr (KERNEL == 3 && !Cfg::IN_PLANES) {
                 if (chunk > 0) {
                     init_tilize(CB_F, windows<Cfg>().block_w, CB_ACT);
                 }
@@ -85,6 +91,10 @@ private:
                 init_activation<ADDS_RESIDUAL<Cfg>>();
             }
             if (chunk == 0) {
+                if constexpr (Cfg::IN_PLANES) {
+                    wait_for_images();
+                    pop_images(g.nv * Cfg::Ct);  // now, for the reason given above; they stay where they are
+                }
                 cb_wait_front(CB_WEIGHTS, Cfg::WEIGHT_ROWS * KC);
                 if constexpr (Cfg::HAS_BIAS) {
                     cb_wait_front(CB_BIAS, KC);
@@ -103,11 +113,17 @@ private:
                     if (r + c > 0) {
                         init_multiply<Cfg>(h);
                     }
-                    cb_wait_front(ACT, (r + h) * ACT_W);
-                    multiply<Cfg>(r, chunk + r, c, h);
+                    if constexpr (Cfg::IN_PLANES) {
+                        multiply_planes<Cfg>(base, chunk + r, c, h);
+                    } else {
+                        cb_wait_front(ACT, (r + h) * ACT_W);
+                        multiply<Cfg>(r, chunk + r, c, h);
+                    }
                 }
             }
-            cb_pop_front(ACT, rows * ACT_W);
+            if constexpr (!Cfg::IN_PLANES) {
+                cb_pop_front(ACT, rows * ACT_W);
+            }
             if constexpr (Cfg::RESIDUAL_IN_OUTPUT) {
                 pack_reconfig_l1_acc(0);
                 cb_pop_front(CB_RESIDUAL, 1);
@@ -227,6 +243,9 @@ private:
             compute_kernel_lib::untilize<Ct, CB_SRC, CB_F>(rows);
         }
         init_tilize(images, block_w, tiles);
+        wait_for_images();
+    }
+    static FORCE_INLINE void wait_for_images() {
         cb_wait_front(CB_READY_READER, 1);
         cb_wait_front(CB_READY_WRITER, 1);
         cb_pop_front(CB_READY_READER, 1);
@@ -271,6 +290,53 @@ private:
         return base;
     }
 
+    // The input tile rows into the planes of F.  Returns what untilize_input does.
+    template <typename Cfg>
+    FORCE_INLINE uint32_t make_planes(const FlatGeometry& g) {
+        constexpr uint32_t PIXEL = Cfg::PIXEL_BYTES / 16;
+        finish_operation();
+        uint32_t address = 0;
+        PACK((address = cb_start(CB_F) + static_cast<uint32_t>(static_cast<int32_t>(g.v0 * 32) - g.f0) * PIXEL));
+        make_planes(Cfg::Ct, g.nv, address, Cfg::PLANE_BYTES);
+        uint32_t base = 0;
+        UNPACK((base = cb_start(CB_F) + static_cast<uint32_t>(static_cast<int32_t>(g.t0 * 32) - g.f0) * PIXEL));
+        return base;
+    }
+    static __attribute__((noinline)) void make_planes(uint32_t ct, uint32_t rows, uint32_t address, uint32_t plane) {
+#ifdef ARCH_BLACKHOLE
+        constexpr uint32_t ROWS = 4;  // that wait for each other: as many as the reader reads at a time
+        copy_init(CB_SRC);
+        PACK((flat_planes::init_pack(plane)));
+        cb_reserve_back(CB_F, rows * ct);
+        [[maybe_unused]] uint32_t run = 0;
+        for (uint32_t left = rows, n; left > 0; left -= n) {
+            n = left < ROWS ? left : ROWS;
+            cb_wait_front(CB_SRC, n * ct);
+#ifdef TRISC_PACK
+            if (n != run) {
+                run = n;
+                set_mop_outer_loop(2 * n);
+            }
+            program_packer_destination(address - 1);
+            address += n * (flat_planes::PLANE_TILE_BYTES / 16);
+#endif
+            for (uint32_t c = 0; c < ct; ++c) {
+                tile_regs_acquire();
+                for (uint32_t i = 0; i < n; ++i) {
+                    copy_tile(CB_SRC, i * ct + c, i);
+                }
+                tile_regs_commit();
+                tile_regs_wait();
+                PACK((flat_planes::pack_column()));
+                tile_regs_release();
+            }
+            cb_pop_front(CB_SRC, n * ct);
+        }
+        cb_push_back(CB_F, rows * ct);
+        PACK((llk_pack_init<PackMode::Default>(CB_F)));
+#endif
+    }
+
     // Where the blocks of an activation tile row start, in 16-byte units from the stick of its first output pixel: 3
     // window rows of 3 blocks of Ct tiles (stride 1), or of 2 blocks of 2 * Ct (stride 2: pixel pairs; the first Ct
     // tiles of a window row are window column -2 and are never multiplied).
@@ -281,7 +347,7 @@ private:
     };
     template <typename Cfg>
     static constexpr Windows windows() {
-        constexpr uint32_t PIXEL = 4 * Cfg::Ct, ROW = Cfg::W * PIXEL, IMG = Cfg::IMG_BYTES / 16;
+        constexpr uint32_t PIXEL = Cfg::PIXEL_BYTES / 16, ROW = Cfg::W * PIXEL, IMG = Cfg::IMG_BYTES / 16;
         Windows w{};
         if (Cfg::STRIDE == 1) {
             for (uint32_t y = 0; y < 3; ++y) {
@@ -384,6 +450,12 @@ private:
         fast_tilize_uninit(CB_F, CB_ACT, block_w);
     }
 
+#ifdef TRISC_PACK
+    static FORCE_INLINE void set_mop_outer_loop(uint32_t n) {
+        mop_sync();
+        reinterpret_cast<volatile uint32_t*>(TENSIX_MOP_CFG_BASE)[0] = n;
+    }
+#endif
     // The first `tiles` tiles of DST to the free space of `cb` as one run of PACRs: pack_block sets the address for
     // every tile (12 instructions).  LOOPS: outer iterations per tile of the MOP that the packer was set up with.  Its
     // last PACR closes the run.
@@ -392,8 +464,7 @@ private:
 #ifdef TRISC_PACK
         if (tiles != pack_run) {
             pack_run = tiles;
-            mop_sync();
-            reinterpret_cast<volatile uint32_t*>(TENSIX_MOP_CFG_BASE)[0] = LOOPS * tiles;
+            set_mop_outer_loop(LOOPS * tiles);
         }
         llk_pack<DST_ACCUM_MODE, true, PackMode::Default>(0, cb, 0);
 #endif
@@ -401,6 +472,13 @@ private:
 
     template <typename Cfg>
     static FORCE_INLINE void init_multiply(uint32_t h) {
+        if constexpr (Cfg::IN_PLANES) {
+#ifdef ARCH_BLACKHOLE
+            MATH((matmul_block_init(CB_ACT, CB_WEIGHTS, false, Cfg::SUBBLOCK_W, h, act_width<Cfg>())));
+            UNPACK((flat_planes::init_unpack(h, Cfg::SUBBLOCK_W, Cfg::PLANE_BYTES)));
+#endif
+            return;
+        }
         matmul_block_init(Cfg::KERNEL == 1 ? CB_SRC : CB_ACT, CB_WEIGHTS, false, Cfg::SUBBLOCK_W, h, act_width<Cfg>());
     }
     // One output subblock: h rows from activation row r (row `row` of the core's output) on, columns
@@ -419,6 +497,27 @@ private:
             }
         }
         finish_subblock(Subblock{h, SUBBLOCK_W, KC, c, row, Cfg::HAS_BIAS, Cfg::HAS_ACTIVATION, ADDS_RESIDUAL<Cfg>});
+    }
+
+    // As multiply(), from the images: `base` is where the first output pixel is in F.
+    template <typename Cfg>
+    FORCE_INLINE void multiply_planes(uint32_t base, uint32_t row, uint32_t c, uint32_t h) {
+#ifdef ARCH_BLACKHOLE
+        constexpr uint32_t KC = Cfg::KC, SUBBLOCK_W = Cfg::SUBBLOCK_W;
+        static constexpr Windows w = windows<Cfg>();
+        [[maybe_unused]] const uint32_t rows_down = base + row * (flat_planes::PLANE_TILE_BYTES / 16);
+        [[maybe_unused]] uint32_t weights = 0;
+        UNPACK((weights = get_local_cb_interface(CB_WEIGHTS).fifo_rd_ptr + c * (TILE_BYTES / 16)));
+        tile_regs_acquire();
+        for (uint32_t i = 0; i < w.blocks; ++i) {
+            for (uint32_t k = 0; k < Cfg::Ct; ++k, weights += KC * (TILE_BYTES / 16)) {
+                UNPACK((flat_planes::unpack(
+                    rows_down + w.start[i] + k * (2 * Cfg::PLANE_BYTES / 16), weights, h, SUBBLOCK_W)));
+                MATH((matmul_block(CB_ACT, CB_WEIGHTS, 0, 0, 0, false, SUBBLOCK_W, h, act_width<Cfg>())));
+            }
+        }
+        finish_subblock(Subblock{h, SUBBLOCK_W, KC, c, row, Cfg::HAS_BIAS, Cfg::HAS_ACTIVATION, ADDS_RESIDUAL<Cfg>});
+#endif
     }
 
     // After the tilizer, which uses the same part of the replay buffer.

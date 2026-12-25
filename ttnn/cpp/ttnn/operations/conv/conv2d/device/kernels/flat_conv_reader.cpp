@@ -45,7 +45,7 @@ private:
             output_written = *get_cb_tiles_acked_ptr(CB_OUT);
         }
         if (has_border) {
-            clear_border(span, region.at<Cfg, CB_F>(), Cfg::SB);  // the barriers below cover it
+            clear_border<Cfg>(span, region.at<Cfg, CB_F>());  // the barriers below cover it
             begin_read_tiles();
         }
         if constexpr (Cfg::KERNEL == 1 && Cfg::HAS_RESIDUAL) {

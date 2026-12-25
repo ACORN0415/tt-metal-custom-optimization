@@ -16,6 +16,8 @@
 //             ones; window columns 0, +1 are the pair itself and -1 the second pixel of the pair before it, read
 //             from a copy with the last pair of every row zeroed (four images: even, even-, odd, odd-).
 // F is the core's own span of the input tile rows, read from DRAM and untilized here: no halo exchange.
+// With Config::IN_PLANES (stride 1, Blackhole) nothing is tilized either: F and its images consist of planes of 16
+// channels, from which the activations are multiplied as they are (flat_conv_planes.hpp).
 #pragma once
 
 #include <stdint.h>
@@ -268,12 +270,16 @@ FORCE_INLINE FlatSpan flat_span(const FlatGeometry& g) {
     return {output - W - 1, lead, below < end ? below : end, read, end};
 }
 // By the reader, in F: the pixels outside the image that the untilizer does not write.
-FORCE_INLINE void clear_border(const FlatSpan& s, uint32_t f, uint32_t stick) {
-    if (s.first < s.lead) {
-        zero(f + s.first * stick, (s.lead - s.first) * stick);
-    }
-    if (s.read < s.end) {
-        zero(f + s.read * stick, (s.end - s.read) * stick);
+template <typename Cfg>
+FORCE_INLINE void clear_border(const FlatSpan& s, uint32_t f) {
+    constexpr uint32_t PIXEL = Cfg::PIXEL_BYTES;
+    for (uint32_t p = 0; p < Cfg::PLANES; ++p, f += Cfg::PLANE_BYTES) {
+        if (s.first < s.lead) {
+            zero(f + s.first * PIXEL, (s.lead - s.first) * PIXEL);
+        }
+        if (s.read < s.end) {
+            zero(f + s.read * PIXEL, (s.end - s.read) * PIXEL);
+        }
     }
 }
 
@@ -281,7 +287,7 @@ FORCE_INLINE void clear_border(const FlatSpan& s, uint32_t f, uint32_t stick) {
 // (LAST_PIXEL, column -1) or the first (column +1).  The reader makes the latter, and clears F around the image first.
 template <typename Cfg, bool LAST_PIXEL>
 inline void make_image_stride1(const FlatGeometry& g, uint32_t step, uint32_t f, uint32_t image) {
-    constexpr uint32_t W = Cfg::W, SB = Cfg::SB;
+    constexpr uint32_t W = Cfg::W, PIXEL = Cfg::PIXEL_BYTES, PLANE = Cfg::PLANE_BYTES, PLANES = Cfg::PLANES;
     const FlatSpan s = flat_span<Cfg>(g);
     volatile tt_l1_ptr uint32_t* border = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_BORDER));
     cb_wait_front(CB_F, g.nv * Cfg::Ct);
@@ -290,17 +296,23 @@ inline void make_image_stride1(const FlatGeometry& g, uint32_t step, uint32_t f,
             noc_semaphore_wait_min(border, step + 1);
         } else {
             if (s.valid < s.read) {
-                zero(f + s.valid * SB, ((s.read < s.end ? s.read : s.end) - s.valid) * SB);  // tile padding
+                const uint32_t bytes = ((s.read < s.end ? s.read : s.end) - s.valid) * PIXEL;  // tile padding
+                for (uint32_t p = 0; p < PLANES; ++p) {
+                    zero(f + p * PLANE + s.valid * PIXEL, bytes);
+                }
                 noc_async_read_barrier();
             }
             *border = step + 1;
         }
     }
-    noc_async_read(self(f + s.first * SB), image + s.first * SB, (s.end - s.first) * SB);
+    noc_async_read(
+        self(f + s.first * PIXEL), image + s.first * PIXEL, (PLANES - 1) * PLANE + (s.end - s.first) * PIXEL);
     noc_async_read_barrier();
     const uint32_t x0 = g.v0 * 32 % W;
     const uint32_t patch = LAST_PIXEL ? W - 1 - x0 : (x0 != 0 ? W - x0 : 0);
-    zero_every(image + (s.lead + patch) * SB, image + s.valid * SB, W * SB, SB);
+    for (uint32_t p = 0; p < PLANES; ++p, image += PLANE) {
+        zero_every(image + (s.lead + patch) * PIXEL, image + s.valid * PIXEL, W * PIXEL, PIXEL);
+    }
     noc_async_read_barrier();
 }
 

@@ -78,12 +78,15 @@ uint32_t conv2d_flat_code(const Conv2dFlatParams& params, const Conv2dFlatInputs
 // L1 of the program: with several steps, two sets of weights.
 uint64_t conv2d_flat_l1_bytes(const Conv2dFlatParams& params, const Conv2dFlatInputs& tensors);
 
-// What the pack thread can do while the math engine goes on multiplying.
-struct Conv2dFlatPacker {
-    bool activation = false;  // kernels/flat_conv_silu.hpp; not if the math engine adds a residual after it
-    bool residual = false;    // the packer adds the output to the residual in L1
+// What the kernels can do on a chip.
+struct Conv2dFlatFeatures {
+    // While the math engine goes on multiplying, on the pack thread:
+    bool packer_activation = false;  // kernels/flat_conv_silu.hpp; not if the math engine adds a residual after it
+    bool packer_residual = false;    // the packer adds the output to the residual in L1
+    // Stride 1: multiply the activations as planes of 16 channels, kernels/flat_conv_planes.hpp, without tilizing them.
+    bool planes = false;
 };
-Conv2dFlatPacker conv2d_flat_packer(
+Conv2dFlatFeatures conv2d_flat_features(
     tt::ARCH arch, const std::optional<ttnn::operations::unary::UnaryWithParam>& activation);
 
 // How the work is split, and the L1 it takes.
@@ -106,6 +109,7 @@ struct Conv2dFlatLayout {
     uint32_t subblock_h = 1, subblock_w = 1;  // output tiles that are multiplied, then packed, together
     bool residual_in_output = false;          // the residual is read into CB_OUT, and the packer adds the output to it
     uint64_t multiply_clks = 0;  // estimate for the busiest core on silicon, activation and packing included
+    bool in_planes = false;      // Conv2dFlatFeatures::planes
     uint32_t f_bytes = 0, image_bytes = 0;
     // In the order of FlatCb in kernels/flat_conv_args.hpp.
     uint32_t cb_src_tiles = 0, cb_f_tiles = 0, cb_ready_tiles = 0, cb_act_tiles = 0, cb_weights_tiles = 0;
@@ -126,7 +130,7 @@ Conv2dFlatLayout conv2d_flat_layout(
     uint32_t groups,
     uint32_t chunk_rows,  // 0: all rows of a core
     uint32_t fidelity_phases,
-    Conv2dFlatPacker packer);
+    Conv2dFlatFeatures features);
 // The numbers of channel groups the grid and the output allow (always 1).
 std::vector<uint32_t> conv2d_flat_group_counts(CoreCoord grid, uint32_t out_channels);
 // A rough cycle count on silicon, for choosing between layouts: every group reads the whole input, but more groups
