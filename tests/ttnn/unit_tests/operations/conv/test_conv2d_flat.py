@@ -115,6 +115,7 @@ def test_flat_matches_golden(device, h, w, c, k, stride):
 def test_flat_is_bit_identical_to_the_sharded_conv(device, monkeypatch, h, c, k, stride, residual):
     monkeypatch.setenv("TT_CONV_FLAT_SILU", "0")  # the sharded conv has the LLK's SiLU
     monkeypatch.setenv("TT_CONV_FLAT_FIDELITY", "4")  # and HiFi4
+    monkeypatch.setenv("TT_CONV_FLAT_L1_ACC", "0")  # and adds the residual on the math engine
     torch.manual_seed(0)
     conv = Conv(device, h, h, c, k, stride)
     x = _to_device(torch.randn(1, 1, h * h, c), device)
@@ -126,6 +127,30 @@ def test_flat_is_bit_identical_to_the_sharded_conv(device, monkeypatch, h, c, k,
     sharded = ttnn.to_torch(conv(x, **kwargs))
     assert not conv.ran_flat()
     assert torch.equal(flat, sharded)
+
+
+@pytest.mark.parametrize(
+    "h, c, k, kernel",
+    [
+        (40, 64, 64, 3),
+        (20, 32, 80, 3),
+        (80, 16, 16, 3),
+        (10, 128, 128, 1),
+        (112, 1024, 32, 1),  # on 20 cores the activations of a core are read in chunks
+    ],
+)
+@pytest.mark.parametrize("activation", [None, SILU, ttnn.UnaryWithParam(ttnn.UnaryOpType.RELU)])
+def test_flat_residual_is_added_with_one_rounding(device, h, c, k, kernel, activation):
+    # The packer adds the output to the residual in L1: the exact sum, rounded to nearest, ties to even.
+    if ttnn.device.is_wormhole_b0(device):
+        pytest.skip("the math engine adds it")
+    torch.manual_seed(0)
+    conv = Conv(device, h, h, c, k, activation=activation, kernel=kernel)
+    x, r = _to_device(torch.randn(1, 1, h * h, c), device), torch.randn(1, 1, h * h, k).bfloat16()
+    y = ttnn.to_torch(conv(x))
+    added = ttnn.to_torch(conv(x, residual_tensor=_to_device(r, device)))
+    assert conv.kernel == 1 or conv.ran_flat()
+    assert torch.equal(added, (y.float() + r.float()).bfloat16())
 
 
 @pytest.mark.parametrize("activation", [None, SILU, ttnn.UnaryWithParam(ttnn.UnaryOpType.RELU)])

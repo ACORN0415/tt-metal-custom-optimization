@@ -33,6 +33,10 @@ struct Compute {
     }
 
 private:
+    // On the math engine, not by the packer.
+    template <typename Cfg>
+    static constexpr bool ADDS_RESIDUAL = Cfg::HAS_RESIDUAL && !Cfg::RESIDUAL_IN_OUTPUT;
+
     template <typename Cfg>
     __attribute__((noinline)) void run_step(uint32_t step) {
         constexpr uint32_t KERNEL = Cfg::KERNEL, KC = Cfg::KC, CHUNK_ROWS = Cfg::CHUNK_ROWS;
@@ -76,16 +80,20 @@ private:
             finish_operation();
             init_multiply<Cfg>(rows < SUBBLOCK_H ? rows : SUBBLOCK_H);
             if constexpr (Cfg::HAS_ACTIVATION) {
-                init_activation<Cfg::HAS_RESIDUAL>();
+                init_activation<ADDS_RESIDUAL<Cfg>>();
             }
             if (chunk == 0) {
                 cb_wait_front(CB_WEIGHTS, Cfg::WEIGHT_ROWS * KC);
                 if constexpr (Cfg::HAS_BIAS) {
                     cb_wait_front(CB_BIAS, KC);
                 }
-                if constexpr (RESIDUAL_TILES != 0) {
+                if constexpr (ADDS_RESIDUAL<Cfg>) {
                     cb_wait_front(CB_RESIDUAL, RESIDUAL_TILES);
                 }
+            }
+            if constexpr (Cfg::RESIDUAL_IN_OUTPUT) {
+                cb_wait_front(CB_RESIDUAL, 1);
+                pack_reconfig_l1_acc(1);
             }
             for (uint32_t r = 0; r < rows; r += SUBBLOCK_H) {
                 const uint32_t h = rows - r < SUBBLOCK_H ? rows - r : SUBBLOCK_H;
@@ -98,13 +106,17 @@ private:
                 }
             }
             cb_pop_front(ACT, rows * ACT_W);
+            if constexpr (Cfg::RESIDUAL_IN_OUTPUT) {
+                pack_reconfig_l1_acc(0);
+                cb_pop_front(CB_RESIDUAL, 1);
+            }
         }
 
         cb_pop_front(CB_WEIGHTS, Cfg::WEIGHT_ROWS * KC);
         if constexpr (Cfg::HAS_BIAS) {
             cb_pop_front(CB_BIAS, KC);
         }
-        if constexpr (RESIDUAL_TILES != 0) {
+        if constexpr (ADDS_RESIDUAL<Cfg>) {
             cb_pop_front(CB_RESIDUAL, RESIDUAL_TILES);
         }
     }
@@ -359,14 +371,14 @@ private:
                 matmul_block(ACT, CB_WEIGHTS, r * ACT_W + y * WINDOW_ROW_W + k, weight, 0, false, SUBBLOCK_W, h, ACT_W);
             }
         }
-        finish_subblock(Subblock{h, SUBBLOCK_W, KC, c, row, Cfg::HAS_BIAS, Cfg::HAS_ACTIVATION, Cfg::HAS_RESIDUAL});
+        finish_subblock(Subblock{h, SUBBLOCK_W, KC, c, row, Cfg::HAS_BIAS, Cfg::HAS_ACTIVATION, ADDS_RESIDUAL<Cfg>});
     }
 
     // After the tilizer, which uses the same part of the replay buffer.
-    template <bool HAS_RESIDUAL>
+    template <bool MATH_ADDS_RESIDUAL>
     static FORCE_INLINE void init_activation() {
 #ifdef FLAT_SILU
-        if constexpr (HAS_RESIDUAL) {
+        if constexpr (MATH_ADDS_RESIDUAL) {
             // The math thread takes the SFPU over from the pack thread, which may still be busy with the last step.
             MATH((flat_silu::record()));
             MATH((tensix_sync()));
@@ -379,7 +391,7 @@ private:
 
     struct Subblock {
         uint32_t h, w, kc, column, row;  // column, row: of its first tile, in the core's output
-        bool has_bias, has_activation, has_residual;
+        bool has_bias, has_activation, adds_residual;
     };
 #if defined(FLAT_SILU) && !defined(TRISC_UNPACK)
     FORCE_INLINE void run_silu(const Subblock& s) {
@@ -387,7 +399,7 @@ private:
     }
 #endif
     // Bias, activation and residual of the subblock in DST, then pack it.  SiLU runs on the pack thread while the math
-    // engine multiplies the next subblock, unless a residual has to be added to its result.
+    // engine multiplies the next subblock, unless a residual has to be added to its result here.
     __attribute__((noinline)) void finish_subblock(const Subblock& s) {
         const uint32_t tiles = s.h * s.w;
         if (s.has_bias) {
@@ -398,7 +410,7 @@ private:
             }
         }
 #ifdef FLAT_SILU
-        if (s.has_activation && s.has_residual) {
+        if (s.has_activation && s.adds_residual) {
             MATH((TTI_STALLWAIT(p_stall::STALL_SFPU, p_stall::MATH)));
             MATH((TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, get_dest_buffer_base())));
             MATH((run_silu(s)));
@@ -412,7 +424,7 @@ private:
             }
         }
 #endif
-        if (s.has_residual) {
+        if (s.adds_residual) {
             add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(CB_RESIDUAL);
             for (uint32_t i = 0, idst = 0, row = s.row * s.kc + s.column; i < s.h; ++i, row += s.kc) {
                 for (uint32_t j = 0; j < s.w; ++j, ++idst) {
@@ -424,7 +436,7 @@ private:
         cb_reserve_back(CB_OUT, tiles);
         tile_regs_wait();
 #ifdef FLAT_SILU
-        if (s.has_activation && !s.has_residual) {
+        if (s.has_activation && !s.adds_residual) {
             PACK((TTI_SEMWAIT(
                 p_stall::STALL_SFPU | p_stall::STALL_CFG,
                 semaphore::t6_sem(semaphore::MATH_PACK),

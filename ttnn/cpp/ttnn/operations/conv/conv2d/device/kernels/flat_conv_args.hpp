@@ -78,6 +78,8 @@ struct Config {
     static constexpr bool HOLDS_OUTPUT = (arg<15> & 8) != 0;
     static constexpr uint32_t SCALE_W = arg<16>;  // FLAT_UPSAMPLE: pixels written per pixel read
     static constexpr bool HAS_RESIDUAL = arg<17> != 0;
+    // The reader puts it into CB_OUT, where the packer adds the output to it.  CB_RESIDUAL carries a token per chunk.
+    static constexpr bool RESIDUAL_IN_OUTPUT = arg<17> == 2;
     template <uint32_t CB>
     static constexpr uint32_t CB_TILES = arg<18 + CB>;
     // Place of a circular buffer, in tiles from the end of the weight areas: in the order of FlatCb, except that

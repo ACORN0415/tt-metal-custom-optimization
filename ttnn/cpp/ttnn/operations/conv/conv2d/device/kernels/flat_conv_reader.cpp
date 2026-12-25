@@ -41,12 +41,16 @@ private:
         InputRows in = input_rows(step, src_wt, 0);
         begin_read_tiles();
         wait_for_step(step);
+        if constexpr (Cfg::RESIDUAL_IN_OUTPUT && !Cfg::HOLDS_OUTPUT) {
+            output_written = *get_cb_tiles_acked_ptr(CB_OUT);
+        }
         if (has_border) {
             clear_border(span, region.at<Cfg, CB_F>(), Cfg::SB);  // the barriers below cover it
             begin_read_tiles();
         }
         if constexpr (Cfg::KERNEL == 1 && Cfg::HAS_RESIDUAL) {
-            read_residual<Cfg>(step, res_wt, g);  // first: the compute kernel wants it before it frees any activation
+            // First: the compute kernel wants it before it frees any activation.
+            read_residual<Cfg>(step, res_wt, g, 0);
             begin_read_tiles();
         }
 
@@ -62,6 +66,13 @@ private:
             for (uint32_t r = 0, cb_row = 0, batch = 0; r < rows; r += batch) {
                 batch = rows - r < READ_ROWS ? rows - r : READ_ROWS;
                 if (r > 0) {
+                    if constexpr (Cfg::KERNEL == 1 && RESIDUAL_CHUNKS<Cfg>) {
+                        // CB_SRC holds a chunk.
+                        if (cb_row == 0) {
+                            read_residual<Cfg>(step, res_wt, g, r);
+                            begin_read_tiles();
+                        }
+                    }
                     in = input_rows(step, src_wt, r);
                     if constexpr (Cfg::SKIP_FIRST_HALF || Cfg::SKIP_LAST_HALF) {
                         begin_read_tiles();
@@ -89,7 +100,7 @@ private:
         }
         if constexpr (Cfg::KERNEL == 3) {
             if constexpr (Cfg::HAS_RESIDUAL) {
-                read_residual<Cfg>(step, res_wt, g);
+                read_residual<Cfg>(step, res_wt, g, 0);
             }
             const uint32_t f = region.at<Cfg, CB_F>();
             if constexpr (Cfg::STRIDE == 1) {
@@ -98,25 +109,48 @@ private:
                 make_images_stride2<Cfg, 0>(g, f, f + Cfg::F_BYTES, f + Cfg::F_BYTES + Cfg::IMG_BYTES);
             }
             push_tiles(CB_READY_READER, 1);
+            if constexpr (RESIDUAL_CHUNKS<Cfg>) {
+                for (uint32_t r = Cfg::CHUNK_ROWS; r < g.nt; r += Cfg::CHUNK_ROWS) {
+                    read_residual<Cfg>(step, res_wt, g, r);
+                }
+            }
         }
     }
 
+    // The residual comes in chunks, as the output leaves.
     template <typename Cfg>
-    FORCE_INLINE void read_residual(uint32_t step, uint32_t res_wt, const FlatGeometry& g) {
+    static constexpr bool RESIDUAL_CHUNKS = Cfg::RESIDUAL_IN_OUTPUT && !Cfg::HOLDS_OUTPUT;
+    uint16_t output_written = 0;  // tiles the writer has taken out of CB_OUT, before the chunk
+
+    // The tiles from output row r0 on: all of them, or those of the chunk, as soon as the last chunk has left CB_OUT.
+    template <typename Cfg>
+    FORCE_INLINE void read_residual(uint32_t step, uint32_t res_wt, const FlatGeometry& g, uint32_t r0) {
         constexpr uint32_t KC = Cfg::KC, TILES = Cfg::template CB_TILES<CB_RESIDUAL>;
+        uint32_t nt = g.nt - r0;
+        if constexpr (RESIDUAL_CHUNKS<Cfg>) {
+            if (nt > Cfg::CHUNK_ROWS) {
+                nt = Cfg::CHUNK_ROWS;
+            }
+            if (r0 > 0) {
+                output_written += Cfg::CHUNK_ROWS * KC;
+                volatile tt_reg_ptr uint32_t* const acked = get_cb_tiles_acked_ptr(CB_OUT);
+                while (static_cast<uint16_t>(*acked) != output_written) {
+                }
+            }
+        }
         const uint32_t address = step_arg(step, ARG_RES_ADDR);
         const uint32_t half0 = step_arg(step, ARG_RES_HALF0), k0 = step_arg(step, ARG_K0);
-        uint32_t dst = region.at<Cfg, CB_RESIDUAL>();
+        uint32_t dst = region.at<Cfg, Cfg::RESIDUAL_IN_OUTPUT ? CB_OUT : CB_RESIDUAL>();
         if (half0 % 2 == 0 && 2 * (k0 + KC) <= Cfg::OUT_HALVES) {  // whole tiles
             begin_read_tiles();
-            read_tiles(address, g.t0 * res_wt + half0 / 2 + k0, res_wt, g.nt, KC, dst);
+            read_tiles(address, (g.t0 + r0) * res_wt + half0 / 2 + k0, res_wt, nt, KC, dst);
             noc_async_read_barrier();
             push_tiles(CB_RESIDUAL, TILES);
             return;
         }
         const auto res = TensorAccessor(accessor_args, address, TILE_BYTES);
-        for (uint32_t r = 0; r < g.nt; ++r) {
-            const uint32_t row_page = (g.t0 + r) * res_wt;
+        for (uint32_t r = 0; r < nt; ++r) {
+            const uint32_t row_page = (g.t0 + r0 + r) * res_wt;
             for (uint32_t c = 0; c < KC; ++c, dst += TILE_BYTES) {
                 const uint32_t out_half = 2 * (k0 + c), res_half = half0 + out_half;
                 const bool has_second = out_half + 1 < Cfg::OUT_HALVES;
