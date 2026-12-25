@@ -1,0 +1,37 @@
+diff --git a/src/libttsim.cpp b/src/libttsim.cpp
+index ce47163..b4b3b6e 100644
+--- a/src/libttsim.cpp
++++ b/src/libttsim.cpp
+@@ -5,6 +5,7 @@
+ // symbols form a stable, binary-compatible API intended for long-term use; changes should
+ // be rare and should always correspond to physical ports/connectivity on the device.
+ // The API/ABI contract and compatibility policy are documented in docs/libttsim_api.md.
++#include <cstdlib>
+ #include "sim.h"
+ #include "pcie.h"
+ 
+@@ -227,7 +228,14 @@ static bool t_tile_active(const TensixTile *p_tile) {
+     return active;
+ }
+ 
+-#define PAUSE_CLOCKS 256 // a core that executes PAUSE sits out the clocks up to the next multiple of this
++// Measurement mode (TTSIM_ROUNDS=1): one round, i.e. at most one instruction per RISC and per Tensix pipe, per clock.
++static uint32_t env_u32(const char *name, uint32_t fallback) {
++    const char *value = getenv(name);
++    return value ? uint32_t(atoi(value)) : fallback;
++}
++static const bool s_one_round = env_u32("TTSIM_ROUNDS", 0) != 0;
++static const uint32_t s_pause_clocks = env_u32("TTSIM_PAUSE_CLOCKS", 256);
++#define PAUSE_CLOCKS s_pause_clocks // a core that executes PAUSE sits out the clocks up to the next multiple of this
+ 
+ static void resume_paused_cores() {
+     for (uint32_t tile_id = 0; tile_id < NUM_T_TILES; tile_id++) {
+@@ -278,7 +286,7 @@ static void clock_current_chip() {
+                     }
+                 }
+             }
+-            if (!any_tensix) {
++            if (!any_tensix || s_one_round) {
+                 break; // no Tensix instructions executed, bail out
+             }
+         }

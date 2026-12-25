@@ -17,15 +17,11 @@ def bar(x, y, w, h, color, r=4):
     return (f"<path d='M{x},{y} H{x+w-r} Q{x+w},{y} {x+w},{y+r} V{y+h-r} Q{x+w},{y+h} {x+w-r},{y+h} H{x} Z' fill='{color}'/>")
 
 def speedup():
-    rows = [("YOLOv8n 전체 @320 *", 37.4), ("slice 16채널 분할 @80", 31.2), ("concat 80x80 [16,16,16]", 10.1), ("stem conv 3→16 @320", 3.57),
-            ("matmul K=48", 3.2), ("tilize 400행 패딩", 3.87), ("upsample 20x20x128", 2.19), ("SPPF maxpool @640", 3.1), ("C2f 블록 @80 전체", 4.63),
-            ("YOLOv8n conv 20개 (120코어)", 2.75), ("YOLOv8n conv 20개 (20코어)", 2.60), ("matmul K=40", 2.5),
-            ("3x3 conv DRAM 입력 @80", 2.86), ("1x1 conv 6개 + SiLU (120코어)", 1.92), ("1x1 conv 6개 + SiLU (20코어)", 1.56),
-            ("SPPF 블록 @10", 1.24)]
+    rows = [("YOLOv8n 전체 @320", 4.03), ("YOLOv8n conv 20개 @320", 3.32), ("C2f 블록 @80", 2.71), ("SPPF 블록 @10", 1.96)]
     L, W, top, rh = 250, 420, 56, 26
-    mx = 32.0; sx = lambda v: W * v / mx
-    b = f"<text x='16' y='44' font-size='12' fill='{INK2}'>원본 대비 몇 배 빠른가 (ttsim 시뮬레이터 클럭, 클수록 좋음)</text>"
-    for t in (1, 10, 20, 30):
+    mx = 4.5; sx = lambda v: W * v / mx
+    b = f"<text x='16' y='44' font-size='12' fill='{INK2}'>패치를 끈 빌드 대비 몇 배 빠른가 (20코어, 계산 명령까지 세는 고친 ttsim 클럭)</text>"
+    for t in (1, 2, 3, 4):
         X = L + sx(t)
         b += f"<line x1='{X}' y1='{top-4}' x2='{X}' y2='{top+rh*len(rows)}' stroke='{GRID}'/>"
         b += f"<text x='{X}' y='{top+rh*len(rows)+16}' font-size='11' fill='{INK2}' text-anchor='middle'>{t}×</text>"
@@ -41,7 +37,7 @@ def c2f_progress():
     rows = [("원본", 136105), ("1~8번", 44032), ("9~11번", 38912), ("12번", 38147), ("13번", 35838), ("14번", 34302), ("15번", 31234), ("16번", 29366)]
     L, H, top, bw, gap = 70, 240, 60, 70, 34
     mx = 140000; sy = lambda v: H * v / mx
-    b = f"<text x='16' y='44' font-size='12' fill='{INK2}'>YOLOv8n C2f 블록 @80, 20코어 — 패치를 쌓을 때마다의 전체 클럭 (작을수록 좋음)</text>"
+    b = f"<text x='16' y='44' font-size='12' fill='{INK2}'>YOLOv8n C2f 블록 @80, 20코어 — 패치를 쌓을 때마다의 ttsim 기본 클럭 (계산 시간은 빠져 있음)</text>"
     base = top + H
     for t in (0, 40000, 80000, 120000):
         Y = base - sy(t)
