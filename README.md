@@ -1,7 +1,7 @@
 # tt-opt — Blackhole(TensixNeo)용 tt-metal 최적화 브랜치
 
 [tenstorrent/tt-metal](https://github.com/tenstorrent/tt-metal) 위에 YOLO 계열 비전 모델이 많이 쓰는 연산
-(conv2d, concat, slice, max_pool2d, matmul)을 빠르게 만드는 패치 61개(+ 정확성 보완 1개)를 얹은 브랜치입니다.
+(conv2d, concat, slice, max_pool2d, matmul)을 빠르게 만드는 패치 62개(+ 정확성 보완 1개)를 얹은 브랜치입니다.
 원본 README 는 [README.upstream.md](README.upstream.md) 에 있습니다.
 
 - 기준 커밋: `4c605266` (upstream main)
@@ -18,7 +18,7 @@
 
 | 대상 (20코어) | 패치 끔* | tt-opt | 배수 (고친 클럭) | 참고: 기본 클럭 |
 |---|---:|---:|---:|---:|
-| **YOLOv8n 전체 forward @320 (호스트 입력)** | 2,284,456 | 298,755 | **7.65×** | 1,632,000 → 46,091 (35.4×) |
+| **YOLOv8n 전체 forward @320 (호스트 입력)** | 2,284,456 | 297,649 | **7.67×** | 1,632,000 → 45,584 (35.8×) |
 | YOLOv8n conv 20개 레이어 @320 | 930,326 | 280,394 | 3.32× | - |
 | YOLOv8n C2f 블록 @80 전체 | 242,377 | 89,439 | 2.71× | 173,993 → 28,939 (6.0×) |
 | YOLOv8n SPPF 블록 @10 | 123,011 | 62,816 | 1.96× | 40,703 → 31,231 (1.3×) |
@@ -109,6 +109,7 @@
 | 59 | `b09efeae` | conv2d_flat 의 SiLU(54번) | 32개 값마다 SFPU 명령 15개. 지수를 만들 때 2^f 를 구한 뒤 지수부를 다시 끼우고 1 을 더함 | 2^f 대신 2^f/m (m = 1+f) 의 이차식을 구해, 이미 있는 2^k·m 에 곱하고 1 을 더하는 일을 명령 하나로. 14개로 줄어듦. 최대 오차 1.64 → 1.95 ulp(허용 2) | **고친 클럭** YOLO 313,211 → 306,822 (배정밀도 대비 오차 0.705% → 0.711%) | `TT_CONV_FLAT_SILU=0` (LLK 의 silu_tile) |
 | 60 | `9993c679` | conv2d_flat 의 residual 덧셈 | 활성화 뒤에 행렬 엔진이 더하므로 SiLU 도 math 스레드에서 돌고, 그동안 행렬곱이 쉼 | residual 타일을 출력 버퍼 자리에 먼저 읽어 두고 packer 가 그 위에 더함(L1 누적). SiLU 는 pack 스레드에서 다음 행렬곱과 겹쳐 돎. 합은 정확히 구해 한 번만 반올림 | **고친 클럭** YOLO 306,822 → 302,711 (배정밀도 대비 오차 0.711% 그대로) | `TT_CONV_FLAT_L1_ACC=0` |
 | 61 | `e507de74` | conv2d_flat 의 폭 1 타일 tilize | 입력이 32채널 이하인 3×3 은 활성화 블록이 1타일 폭이라 tilize_block 이 타일마다 DST 를 넘기고 packer 주소를 다시 씀. PACR 32개에 명령 16개가 더 붙음 | DST 절반(8타일)을 채운 뒤 한 줄의 PACR 로 이어서 pack | **고친 클럭** YOLO 302,711 → 298,755 (출력 비트 동일) | 없음 |
+| 62 | `d1c9ab57` | conv2d_flat 의 출력 pack | 출력 타일마다 packer 주소를 다시 써서(명령 12개) SiLU 를 계산하는 pack 스레드의 시간을 뺏음. subblock 을 고르는 모델은 subblock 하나마다 드는 pack 쪽 비용을 모름 | subblock 의 타일은 출력 CB 에서 이어지므로 한 줄의 PACR 로 pack. 모델에 subblock 당 pack 비용과, 마지막 타일의 절반만 쓸 때의 SiLU 시간을 넣음 | **고친 클럭** YOLO 298,755 → 297,649 (출력 비트 동일) | 없음 |
 
 - 34번은 `976a9bec` 이후 버전을 쓰세요. 그 전에는 바로 앞 conv 의 출력을 가중치로 쓰는 conv(동적 가중치)를 `conv2d_sequence` 안에서 부르면 갱신 전 값으로 계산했습니다. 가중치가 고정된 모델은 영향이 없습니다.
 
