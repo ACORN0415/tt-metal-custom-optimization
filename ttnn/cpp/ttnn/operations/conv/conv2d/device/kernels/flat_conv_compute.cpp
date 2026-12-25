@@ -310,27 +310,65 @@ private:
     template <typename Cfg>
     FORCE_INLINE uint32_t tilize_windows(uint32_t base, uint32_t rows) {
         static constexpr Windows w = windows<Cfg>();
-        tilize(w, base, rows);
+        if constexpr (w.block_w == 1) {
+            tilize_columns(w, base, rows);
+        } else {
+            tilize(w, base, rows);
+        }
         return base + rows * w.next_row;
+    }
+    // tilize() for blocks a tile wide.  Their rows of pixels follow each other in L1, so the unpacker reads a tile with
+    // one instruction, and the packer takes the rows of the left faces and of the right ones apart, two at a time.
+    // tilize_block hands DST over and sets the address for every tile (16 instructions besides the 32 PACRs); this
+    // fills DST's half and packs it as one run of PACRs.
+    static __attribute__((noinline)) void tilize_columns(const Windows& w, uint32_t base, uint32_t rows) {
+        constexpr uint32_t DST_TILES = 8;
+        const uint32_t tiles = rows * w.blocks;
+        cb_reserve_back(CB_ACT, tiles);
+        [[maybe_unused]] uint32_t run = 0;
+        for (uint32_t left = tiles, block = 0, n; left > 0; left -= n) {
+            n = left < DST_TILES ? left : DST_TILES;
+            tile_regs_acquire();
+            for (uint32_t i = 0; i < n; ++i) {
+                UNPACK((get_local_cb_interface(CB_F).fifo_rd_ptr = base + w.start[block]));
+                UNPACK((llk_unpack_tilize_block(CB_F, 1)));
+                MATH((llk_math_eltwise_unary_datacopy<
+                      DataCopyType::A2D,
+                      DST_ACCUM_MODE,
+                      BroadcastType::NONE,
+                      UnpackToDestEn>(i, CB_F)));
+                if (++block == w.blocks) {
+                    block = 0;
+                    base += w.next_row;
+                }
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+#ifdef TRISC_PACK
+            if (n != run) {
+                // The outer loop of tilize_init's MOP goes over pairs of faces; its last PACR closes the run.
+                run = n;
+                mop_sync();
+                reinterpret_cast<volatile uint32_t*>(TENSIX_MOP_CFG_BASE)[0] = 2 * n;
+            }
+            llk_pack<DST_ACCUM_MODE, true, PackMode::Default>(0, CB_ACT, 0);
+#endif
+            tile_regs_release();
+            cb_push_back(CB_ACT, n);
+        }
+        fast_tilize_uninit(CB_F, CB_ACT, 1);
     }
     // Tiles that fast_tilize takes at a time when `tiles` are left of a block.
     static FORCE_INLINE uint32_t tilize_width(uint32_t tiles) { return tiles > 5 ? 4 : tiles == 5 ? 2 : tiles; }
     static __attribute__((noinline)) void tilize(const Windows& w, uint32_t base, uint32_t rows) {
         const uint32_t blocks = w.blocks, block_w = w.block_w;
         cb_reserve_back(CB_ACT, rows * blocks * block_w);
-        if (block_w > 1) {
-            // Its address advances by itself from tile to tile.
-            PACK((llk_pack_fast_tilize_row_begin(CB_ACT, 0)));
-        }
+        // Its address advances by itself from tile to tile.
+        PACK((llk_pack_fast_tilize_row_begin(CB_ACT, 0)));
         uint32_t width = tilize_width(block_w);  // set up by init_tilize
         for (uint32_t t = 0; t < rows; ++t, base += w.next_row) {
             for (uint32_t i = 0; i < blocks; ++i) {
                 [[maybe_unused]] uint32_t address = base + w.start[i];
-                if (block_w == 1) {
-                    UNPACK((get_local_cb_interface(CB_F).fifo_rd_ptr = address));
-                    tilize_block(CB_F, 1, CB_ACT, 0, i);
-                    continue;
-                }
                 for (uint32_t left = block_w; left > 0; left -= width, address += width * 4) {
                     const uint32_t next = tilize_width(left);
                     if (next != width) {
