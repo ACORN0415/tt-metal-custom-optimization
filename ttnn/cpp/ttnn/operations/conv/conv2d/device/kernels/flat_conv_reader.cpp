@@ -130,18 +130,10 @@ private:
         }
         read_planes<Cfg>(faces);
         zero_chunks(f + Cfg::ZERO_PIXEL, f + Cfg::IMG_BYTES, 2 * Cfg::PLANE_BYTES, Cfg::PIXEL_BYTES);
-        clear_border<Cfg>(span, f);
-        const auto clear_plane = [&](uint32_t plane) {
-            zero(
-                f + plane * Cfg::PLANE_BYTES + span.first * Cfg::PIXEL_BYTES,
-                (span.end - span.first) * Cfg::PIXEL_BYTES);
-        };
         if constexpr (Cfg::SKIP_FIRST_HALF) {
-            clear_plane(0);
+            zero(f + Cfg::PLANE_BYTES + Cfg::ZERO_PIXEL, Cfg::PIXEL_BYTES);  // the first plane is not in use
         }
-        if constexpr (Cfg::SKIP_LAST_HALF) {
-            clear_plane(Cfg::PLANES - 1);
-        }
+        clear_border<Cfg>(span, f);
         noc_async_read_barrier();
         push_tiles(CB_READY_READER, 1);
         if constexpr (Cfg::HAS_RESIDUAL) {

@@ -85,6 +85,8 @@ struct Conv2dFlatFeatures {
     bool packer_residual = false;    // the packer adds the output to the residual in L1
     // Stride 1: multiply the activations as planes of 16 channels, kernels/flat_conv_planes.hpp, without tilizing them.
     bool planes = false;
+    // Where only half of a tile's channels are in use, multiply just those, kernels/flat_conv_math.hpp.
+    bool half_tiles = false;
 };
 Conv2dFlatFeatures conv2d_flat_features(
     tt::ARCH arch, const std::optional<ttnn::operations::unary::UnaryWithParam>& activation);

@@ -49,18 +49,20 @@ bool accumulate_residual(tt::ARCH arch) {
     return arch == tt::ARCH::BLACKHOLE && (env == nullptr || std::string(env) != "0");
 }
 
-// Clocks of a core on silicon to multiply, activate and pack rows x cols output tiles of `products` tile products each,
-// h x w at a time (h less at the end of a chunk).  DST is double-buffered: while the math engine multiplies a subblock,
-// the pack thread works on the one before it.  So small subblocks keep both of them busy sooner, but the unpackers have
-// more to do: a tile of one operand for every product, and one of the other for every max(h, w).  They read 64 bytes of
-// L1 per clock together.  activation_halves: tile halves (16 channels) per output row that the pack thread activates.
+// Clocks of a core on silicon to multiply, activate and pack rows x cols output tiles, h x w at a time (h less at the
+// end of a chunk).  DST is double-buffered: while the math engine multiplies a subblock, the pack thread works on the
+// one before it.  So small subblocks keep both of them busy sooner, but the unpackers have more to do: a tile of one
+// operand for every product, and one of the other for every max(h, w).  They read 64 bytes of L1 per clock together. In
+// tile halves (16 channels): in_halves of activations for every output tile, out_halves per output row, and
+// activation_halves of those for the pack thread to activate.
 uint64_t multiply_clks(
     uint32_t rows,
     uint32_t chunk_rows,
     uint32_t cols,
     uint32_t h,
     uint32_t w,
-    uint32_t products,
+    uint32_t in_halves,
+    uint32_t out_halves,
     uint32_t fidelity_phases,
     uint32_t activation_halves) {
     constexpr uint64_t UNPACK_CLKS = FLAT_TILE_BYTES / 64, PHASE_CLKS = 16, PACK_CLKS = 32, SILU_HALF_CLKS = 270;
@@ -70,11 +72,14 @@ uint64_t multiply_clks(
     const uint64_t tiles = uint64_t{rows} * cols;
     const uint64_t subblocks =
         uint64_t{rows / chunk_rows * tt::div_up(chunk_rows, h) + tt::div_up(rows % chunk_rows, h)} * (cols / w);
-    const uint64_t math = products * std::max(PHASE_CLKS * fidelity_phases, UNPACK_CLKS + UNPACK_CLKS / std::max(h, w));
+    // Of an output row: a product of two halves takes a quarter of the MVMULs of two tiles.
+    const uint64_t math = in_halves * std::max(
+                                          out_halves * PHASE_CLKS * fidelity_phases / 4,
+                                          cols * (UNPACK_CLKS + UNPACK_CLKS / std::max(h, w)) / 2);
     const uint64_t pack = tiles * PACK_CLKS + uint64_t{rows} * activation_halves * SILU_HALF_CLKS;
     return std::max(
-        tiles * math + subblocks * SUBBLOCK_CLKS + pack / subblocks + SUBBLOCK_PACK_CLKS,
-        h * w * math + SUBBLOCK_CLKS + pack + subblocks * SUBBLOCK_PACK_CLKS);
+        rows * math + subblocks * SUBBLOCK_CLKS + pack / subblocks + SUBBLOCK_PACK_CLKS,
+        h * w * math / cols + SUBBLOCK_CLKS + pack + subblocks * SUBBLOCK_PACK_CLKS);
 }
 
 int32_t floor_div(int32_t a, int32_t b) { return a >= 0 ? a / b : -((-a + b - 1) / b); }
@@ -118,6 +123,16 @@ Conv2dFlatLayout conv2d_flat_layout(
     const bool packer_activation = features.packer_activation && (!has_residual || l.residual_in_output);
     // A 1x1 conv multiplies the rows as they arrive: a few subblocks per core, so that reading, multiplying and writing
     // overlap.
+    const uint32_t first_channel = input_channel_offset % tt::constants::TILE_WIDTH;
+    const uint32_t out_halves = tt::div_up(out_channels, tt::constants::FACE_WIDTH);
+    uint32_t in_halves = 2 * l.ct, core_out_halves = 2 * l.cols;
+    if (features.half_tiles) {
+        in_halves = tt::div_up(first_channel + in_channels, tt::constants::FACE_WIDTH);
+        if (features.planes && kernel == 3 && stride == 1) {
+            in_halves -= first_channel / tt::constants::FACE_WIDTH;
+        }
+        core_out_halves = std::min(core_out_halves, out_halves);
+    }
     const uint32_t most_h = std::min(l.chunk_rows, kernel == 1 ? tt::div_up(l.rows, 4) : l.rows);
     l.multiply_clks = std::numeric_limits<uint64_t>::max();
     for (uint32_t w = 1; w <= std::min(l.cols, FLAT_DST_TILES); ++w) {
@@ -131,9 +146,10 @@ Conv2dFlatLayout conv2d_flat_layout(
                 l.cols,
                 h,
                 w,
-                kernel * kernel * l.ct,
+                kernel * kernel * in_halves,
+                core_out_halves,
                 fidelity_phases,
-                packer_activation ? tt::div_up(tt::div_up(out_channels, tt::constants::FACE_WIDTH), l.groups) : 0);
+                packer_activation ? tt::div_up(out_halves, l.groups) : 0);
             if (clks < l.multiply_clks) {
                 l.multiply_clks = clks;
                 l.subblock_h = h;
@@ -254,7 +270,8 @@ Conv2dFlatFeatures conv2d_flat_features(
         .packer_activation = activation.has_value() &&
                              activation->op_type == ttnn::operations::unary::UnaryOpType::SILU && own_silu(arch),
         .packer_residual = accumulate_residual(arch),
-        .planes = multiply_planes(arch)};
+        .planes = multiply_planes(arch),
+        .half_tiles = arch == tt::ARCH::BLACKHOLE};
 }
 
 uint64_t conv2d_flat_cycles(const Conv2dFlatLayout& l, tt::ARCH arch) {
@@ -430,7 +447,7 @@ uint64_t conv2d_flat_l1_bytes(const Conv2dFlatParams& params, const Conv2dFlatIn
 
 // Rather low: a program that turns out too large is launched again without its last steps (launch_flat_steps), but one
 // that could have held more is not noticed.
-constexpr uint32_t FLAT_CODE_UNIT_BYTES = 4608;
+constexpr uint32_t FLAT_CODE_UNIT_BYTES = 3840;
 
 uint32_t conv2d_flat_max_code(tt::tt_metal::distributed::MeshDevice* device) {
     if (device->arch() == tt::ARCH::WORMHOLE_B0) {

@@ -17,6 +17,7 @@
 #include "ttnn/cpp/ttnn/kernel_lib/untilize_helpers.hpp"
 #include "ttnn/cpp/ttnn/operations/conv/conv2d/device/kernels/flat_conv_args.hpp"
 #ifdef ARCH_BLACKHOLE
+#include "ttnn/cpp/ttnn/operations/conv/conv2d/device/kernels/flat_conv_math.hpp"
 #include "ttnn/cpp/ttnn/operations/conv/conv2d/device/kernels/flat_conv_planes.hpp"
 #endif
 #ifdef FLAT_SILU
@@ -53,7 +54,7 @@ private:
             return;
         }
         set_up_circular_buffers<Cfg>(region, step);
-        if constexpr (Cfg::HAS_ACTIVATION) {
+        if constexpr (Cfg::HAS_ACTIVATION || Cfg::OUT_HALVES % 2 == 1) {
             out_halves = static_cast<int32_t>(Cfg::OUT_HALVES - 2 * step_arg(step, ARG_K0));
             out_rows = Cfg::OUT_PIXELS - 32 * g.t0;
         }
@@ -87,6 +88,9 @@ private:
             // Before waiting for anything.
             finish_operation();
             init_multiply<Cfg>(rows < SUBBLOCK_H ? rows : SUBBLOCK_H);
+#ifdef ARCH_BLACKHOLE
+            MATH((flat_math::record()));  // the tilizer uses the replay buffer too
+#endif
             pack_run = 0;
             if constexpr (Cfg::HAS_ACTIVATION) {
                 init_activation<ADDS_RESIDUAL<Cfg>>();
@@ -427,14 +431,17 @@ private:
 
     template <typename Cfg>
     static FORCE_INLINE void init_multiply(uint32_t h) {
-        if constexpr (Cfg::IN_PLANES) {
+        constexpr uint32_t ACT = Cfg::KERNEL == 1 ? CB_SRC : CB_ACT;
 #ifdef ARCH_BLACKHOLE
-            MATH((matmul_block_init(CB_ACT, CB_WEIGHTS, false, Cfg::SUBBLOCK_W, h, act_width<Cfg>())));
+        MATH((flat_math::init<Cfg::SUBBLOCK_W>(h)));
+        if constexpr (Cfg::IN_PLANES) {
             UNPACK((flat_planes::init_unpack(h, Cfg::SUBBLOCK_W, Cfg::PLANE_BYTES)));
-#endif
-            return;
+        } else {
+            UNPACK((matmul_block_init(ACT, CB_WEIGHTS, false, Cfg::SUBBLOCK_W, h, act_width<Cfg>())));
         }
-        matmul_block_init(Cfg::KERNEL == 1 ? CB_SRC : CB_ACT, CB_WEIGHTS, false, Cfg::SUBBLOCK_W, h, act_width<Cfg>());
+#else
+        matmul_block_init(ACT, CB_WEIGHTS, false, Cfg::SUBBLOCK_W, h, act_width<Cfg>());
+#endif
     }
     // The packer adds the output to the residual in CB_OUT, so this chunk's must be there.  It cannot begin before the
     // first subblock has been multiplied: early enough before the last product of it.
@@ -444,6 +451,16 @@ private:
             cb_wait_front(CB_RESIDUAL, 1);
         }
     }
+#ifdef ARCH_BLACKHOLE
+    // On the math thread: the product of h activation tiles by SUBBLOCK_W weight tiles, for the output columns from c
+    // on.  WHOLE_INPUT: otherwise only the left half of the activation tiles is in use.
+    template <typename Cfg, bool WHOLE_INPUT>
+    FORCE_INLINE void multiply_tiles(uint32_t c, uint32_t h) {
+        constexpr uint32_t SUBBLOCK_W = Cfg::SUBBLOCK_W;
+        const bool half_of_last_column = static_cast<int32_t>(2 * (c + SUBBLOCK_W)) > out_halves;
+        MATH((flat_math::multiply<SUBBLOCK_W, WHOLE_INPUT, Cfg::OUT_HALVES % 2 == 1>(h, half_of_last_column)));
+    }
+#endif
     // One output subblock: h rows from activation row r (row `row` of the core's output) on, columns
     // [c, c + SUBBLOCK_W).
     template <typename Cfg>
@@ -453,13 +470,26 @@ private:
         constexpr uint32_t ACT = Cfg::KERNEL == 1 ? CB_SRC : CB_ACT;
         constexpr uint32_t UNUSED = Cfg::STRIDE == 1 ? 0 : Cfg::Ct;
         tile_regs_acquire();
-        uint32_t weight = c;
+#ifdef ARCH_BLACKHOLE
+        MATH((flat_math::start_subblock()));
+#endif
+        [[maybe_unused]] uint32_t weight = c;
         for (uint32_t y = 0; y < Cfg::KERNEL; ++y) {
             for (uint32_t k = UNUSED; k < WINDOW_ROW_W; ++k, weight += KC) {
                 if (first && y + 1 == Cfg::KERNEL && k + 1 == WINDOW_ROW_W) {
                     wait_for_residual<Cfg>();
                 }
-                matmul_block(ACT, CB_WEIGHTS, r * ACT_W + y * WINDOW_ROW_W + k, weight, 0, false, SUBBLOCK_W, h, ACT_W);
+                [[maybe_unused]] const uint32_t act = r * ACT_W + y * WINDOW_ROW_W + k;
+#ifdef ARCH_BLACKHOLE
+                UNPACK((matmul_block(ACT, CB_WEIGHTS, act, weight, 0, false, SUBBLOCK_W, h, ACT_W)));
+                if (Cfg::SKIP_LAST_HALF && k % Cfg::Ct + 1 == Cfg::Ct) {
+                    multiply_tiles<Cfg, false>(c, h);
+                } else {
+                    multiply_tiles<Cfg, true>(c, h);
+                }
+#else
+                matmul_block(ACT, CB_WEIGHTS, act, weight, 0, false, SUBBLOCK_W, h, ACT_W);
+#endif
             }
         }
         finish_subblock(Subblock{h, SUBBLOCK_W, KC, c, row, Cfg::HAS_BIAS, Cfg::HAS_ACTIVATION, ADDS_RESIDUAL<Cfg>});
@@ -489,13 +519,26 @@ private:
                 if (COLUMN == 2 && first && start == w.start[8] && k + 1 == Cfg::Ct) {
                     wait_for_residual<Cfg>();
                 }
-                UNPACK((flat_planes::unpack<Cfg::W, COLUMN != 1>(act, weights, h, SUBBLOCK_W, ends)));
-                MATH((matmul_block(CB_ACT, CB_WEIGHTS, 0, 0, 0, false, SUBBLOCK_W, h, act_width<Cfg>())));
+                // Half a tile: its plane instead of the first one, and the rows of the weights that belong to it.
+                const bool second_half = Cfg::SKIP_FIRST_HALF && k == 0;
+                if (second_half || (Cfg::SKIP_LAST_HALF && k + 1 == Cfg::Ct)) {
+                    UNPACK((flat_planes::unpack<Cfg::W, COLUMN != 1, false>(
+                        act + second_half * (Cfg::PLANE_BYTES / 16),
+                        weights + second_half * (TILE_BYTES / 2 / 16),
+                        h,
+                        SUBBLOCK_W,
+                        ends)));
+                    multiply_tiles<Cfg, false>(c, h);
+                } else {
+                    UNPACK((flat_planes::unpack<Cfg::W, COLUMN != 1, true>(act, weights, h, SUBBLOCK_W, ends)));
+                    multiply_tiles<Cfg, true>(c, h);
+                }
                 UNPACK((act += 2 * Cfg::PLANE_BYTES / 16));
                 UNPACK((weights += KC * (TILE_BYTES / 16)));
             }
         };
         tile_regs_acquire();
+        MATH((flat_math::start_subblock()));
         for (uint32_t i = 0; i < w.blocks; i += 3) {
             multiply_block.template operator()<0>(w.start[i]);
             multiply_block.template operator()<1>(w.start[i + 1]);

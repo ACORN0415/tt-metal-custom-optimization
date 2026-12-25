@@ -184,6 +184,49 @@ def test_flat_planes_match_the_tilized_activations(device, monkeypatch, h, w, c,
     assert torch.equal(ttnn.to_torch(conv(x)), y)
 
 
+# Where only half of a tile's channels are in use, the other half is left out (or, on Wormhole, zeros are multiplied).
+@pytest.mark.parametrize(
+    "h, c, offset, k, stride, kernel",
+    [
+        (80, 16, 0, 16, 1, 3),
+        (80, 16, 16, 16, 1, 3),
+        (40, 80, 0, 80, 1, 3),
+        (40, 64, 16, 48, 1, 3),
+        (20, 48, 48, 80, 1, 3),
+        (10, 80, 0, 144, 1, 3),
+        (40, 16, 0, 48, 2, 3),
+        (40, 64, 16, 80, 2, 3),
+        (40, 80, 0, 80, 1, 1),
+        (40, 48, 32, 80, 1, 1),
+    ],
+)
+@pytest.mark.parametrize("config", ["default", "LoFi", "HiFi4", "throttled"])
+def test_flat_half_tiles(device, h, c, offset, k, stride, kernel, config):
+    torch.manual_seed(0)
+    x = _to_device(torch.randn(1, 1, h * h, 128).bfloat16(), device)
+    options = {
+        "default": {},
+        "LoFi": {"math_fidelity": ttnn.MathFidelity.LoFi},
+        "HiFi4": {"math_fidelity": ttnn.MathFidelity.HiFi4},
+        "throttled": {"math_fidelity": ttnn.MathFidelity.HiFi2, "throttle_level": ttnn.ThrottleLevel.LEVEL_5},
+    }[config]
+    kwargs = {"compute_config": ttnn.init_device_compute_kernel_config(device.arch(), **options)} if options else {}
+    conv = Conv(device, h, h, c, k, stride, kernel=kernel)
+    y = ttnn.to_torch(conv(x, input_channel_offset=offset, **kwargs))
+    assert conv.ran_flat()
+    # The same with whole tiles, whose other weights are 0.
+    first = offset % 32
+    whole = Conv(device, h, h, -(-(first + c) // 32) * 32, -(-k // 32) * 32, stride, kernel=kernel)
+    whole.weight.zero_(), whole.bias.zero_()
+    whole.weight[:k, first : first + c], whole.bias[..., :k] = conv.weight, conv.bias
+    whole.reset()
+    if config == "throttled":
+        kwargs["compute_config"].throttle_level = ttnn.ThrottleLevel.NO_THROTTLE
+    z = ttnn.to_torch(whole(x, input_channel_offset=offset - first, **kwargs))
+    assert whole.ran_flat()
+    assert torch.equal(z[..., :k], y) and torch.all(z[..., k:] == 0)
+
+
 @pytest.mark.parametrize("activation", [None, SILU, ttnn.UnaryWithParam(ttnn.UnaryOpType.RELU)])
 @pytest.mark.parametrize("bias", [False, True])
 def test_flat_activation_and_bias(device, activation, bias):
