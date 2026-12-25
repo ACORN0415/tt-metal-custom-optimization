@@ -164,6 +164,9 @@ def test_flat_residual_is_added_with_one_rounding(device, h, c, k, kernel, activ
         (3, 100, 32, 64),
         (100, 3, 32, 64),
         (1, 64, 32, 32),
+        (70, 2, 32, 32),
+        (33, 17, 64, 96),
+        (20, 31, 32, 32),
         (45, 33, 32, 256),
     ],
 )
@@ -172,7 +175,8 @@ def test_flat_planes_match_the_tilized_activations(device, monkeypatch, h, w, c,
         pytest.skip("always tilized")
     torch.manual_seed(0)
     conv = Conv(device, h, w, c, k)
-    x = _to_device(torch.randn(1, 1, h * w, c), device)
+    # From another conv, whose bias is what the padding of the last tiles holds then.
+    x = Conv(device, h, w, 32, c, kernel=1)(_to_device(torch.randn(1, 1, h * w, 32), device))
     y = ttnn.to_torch(conv(x))
     assert conv.ran_flat()
     monkeypatch.setenv("TT_CONV_FLAT_PLANES", "0")

@@ -36,8 +36,8 @@ constexpr uint32_t NUM_WEIGHT_AREAS = NUM_STEPS > 1 ? 2 : 1;
 // RISC in every step: they keep their tile counts to themselves.
 enum FlatCb : uint32_t {
     CB_SRC,           // input tiles, on their way to the untilizer (3x3) or the activation matrix itself (1x1)
-    CB_F,             // the flat images
-    CB_READY_READER,  // tokens without data: images made
+    CB_F,             // the flat image, and copies of it
+    CB_READY_READER,  // tokens without data: F and its copies are ready
     CB_READY_WRITER,
     CB_ACT,  // 3x3: activation matrix.  FLAT_UPSAMPLE: the output image, untilized; no counters, only its place
     CB_WEIGHTS,
@@ -60,7 +60,7 @@ struct Config {
     static constexpr uint32_t H = arg<3>;
     static constexpr uint32_t W = arg<4>;
     static constexpr uint32_t F_BYTES = arg<5>;    // stride 2: bytes of F, in front of the images
-    static constexpr uint32_t IMG_BYTES = arg<6>;  // bytes of one image
+    static constexpr uint32_t IMG_BYTES = arg<6>;  // bytes of one image; IN_PLANES: of all planes
     // The channel window starts / ends in the middle of a tile: the other half belongs to someone else, read zeros.
     static constexpr bool SKIP_FIRST_HALF = (arg<7> & 1) != 0;
     static constexpr bool SKIP_LAST_HALF = (arg<7> & 2) != 0;
@@ -76,8 +76,9 @@ struct Config {
     // Whether CB_SRC / CB_OUT has room for all input / output tiles of a core.
     static constexpr bool HOLDS_INPUT = (arg<15> & 4) != 0;
     static constexpr bool HOLDS_OUTPUT = (arg<15> & 8) != 0;
-    // Stride 1: F and its images consist of planes of 16 channels, which are multiplied as they are
-    // (flat_conv_planes.hpp).  Otherwise a single plane has all channels, and the activation matrix is tilized from it.
+    // Stride 1: F consists of planes of 16 channels, which are multiplied as they are (flat_conv_planes.hpp).  Every
+    // plane has another face at its end, which starts with a pixel of zeros in the even planes.  Otherwise a single
+    // plane has all channels, and the activation matrix is tilized from it and two copies.
     static constexpr bool IN_PLANES = (arg<15> & 16) != 0;
     static constexpr uint32_t SCALE_W = arg<16>;  // FLAT_UPSAMPLE: pixels written per pixel read
     static constexpr bool HAS_RESIDUAL = arg<17> != 0;
@@ -101,6 +102,7 @@ struct Config {
     static constexpr uint32_t SB = Ct * 64;  // stick bytes
     static constexpr uint32_t PLANES = IN_PLANES ? 2 * Ct : 1;
     static constexpr uint32_t PLANE_BYTES = IMG_BYTES / PLANES, PIXEL_BYTES = SB / PLANES;  // stride 1
+    static constexpr uint32_t ZERO_PIXEL = PLANE_BYTES - 512;                               // IN_PLANES: its place
     // Of a conv.
     static constexpr uint32_t OUT_PIXELS = ((H + STRIDE - 1) / STRIDE) * ((W + STRIDE - 1) / STRIDE);
 };

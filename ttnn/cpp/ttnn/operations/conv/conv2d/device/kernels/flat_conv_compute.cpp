@@ -92,8 +92,10 @@ private:
             }
             if (chunk == 0) {
                 if constexpr (Cfg::IN_PLANES) {
-                    wait_for_images();
-                    pop_images(g.nv * Cfg::Ct);  // now, for the reason given above; they stay where they are
+                    cb_wait_front(CB_F, g.nv * Cfg::Ct);
+                    cb_wait_front(CB_READY_READER, 1);
+                    cb_pop_front(CB_READY_READER, 1);
+                    pop_images(g.nv * Cfg::Ct);  // now, for the reason given above; F stays where it is
                 }
                 cb_wait_front(CB_WEIGHTS, Cfg::WEIGHT_ROWS * KC);
                 if constexpr (Cfg::HAS_BIAS) {
@@ -114,7 +116,7 @@ private:
                         init_multiply<Cfg>(h);
                     }
                     if constexpr (Cfg::IN_PLANES) {
-                        multiply_planes<Cfg>(base, chunk + r, c, h);
+                        multiply_planes<Cfg>(base, g.t0, chunk + r, c, h);
                     } else {
                         cb_wait_front(ACT, (r + h) * ACT_W);
                         multiply<Cfg>(r, chunk + r, c, h);
@@ -334,6 +336,7 @@ private:
         }
         cb_push_back(CB_F, rows * ct);
         PACK((llk_pack_init<PackMode::Default>(CB_F)));
+        UNPACK((flat_planes::init_rows()));
 #endif
     }
 
@@ -347,7 +350,8 @@ private:
     };
     template <typename Cfg>
     static constexpr Windows windows() {
-        constexpr uint32_t PIXEL = Cfg::PIXEL_BYTES / 16, ROW = Cfg::W * PIXEL, IMG = Cfg::IMG_BYTES / 16;
+        constexpr uint32_t PIXEL = Cfg::PIXEL_BYTES / 16, ROW = Cfg::W * PIXEL;
+        constexpr uint32_t IMG = Cfg::IN_PLANES ? 0 : Cfg::IMG_BYTES / 16;  // no copies of F
         Windows w{};
         if (Cfg::STRIDE == 1) {
             for (uint32_t y = 0; y < 3; ++y) {
@@ -499,22 +503,38 @@ private:
         finish_subblock(Subblock{h, SUBBLOCK_W, KC, c, row, Cfg::HAS_BIAS, Cfg::HAS_ACTIVATION, ADDS_RESIDUAL<Cfg>});
     }
 
-    // As multiply(), from the images: `base` is where the first output pixel is in F.
+    // As multiply(), from the planes of F: `base` is where the first output pixel of the core, of tile row t0, is.
     template <typename Cfg>
-    FORCE_INLINE void multiply_planes(uint32_t base, uint32_t row, uint32_t c, uint32_t h) {
+    FORCE_INLINE void multiply_planes(uint32_t base, uint32_t t0, uint32_t row, uint32_t c, uint32_t h) {
 #ifdef ARCH_BLACKHOLE
         constexpr uint32_t KC = Cfg::KC, SUBBLOCK_W = Cfg::SUBBLOCK_W;
         static constexpr Windows w = windows<Cfg>();
         [[maybe_unused]] const uint32_t rows_down = base + row * (flat_planes::PLANE_TILE_BYTES / 16);
         [[maybe_unused]] uint32_t weights = 0;
+        [[maybe_unused]] uint32_t zeros = 0, x = 0;  // x: of the first pixel
         UNPACK((weights = get_local_cb_interface(CB_WEIGHTS).fifo_rd_ptr + c * (TILE_BYTES / 16)));
-        tile_regs_acquire();
-        for (uint32_t i = 0; i < w.blocks; ++i) {
-            for (uint32_t k = 0; k < Cfg::Ct; ++k, weights += KC * (TILE_BYTES / 16)) {
-                UNPACK((flat_planes::unpack(
-                    rows_down + w.start[i] + k * (2 * Cfg::PLANE_BYTES / 16), weights, h, SUBBLOCK_W)));
+        UNPACK((zeros = cb_start(CB_F) + Cfg::ZERO_PIXEL / 16));
+        UNPACK((x = (t0 + row) * 32 % Cfg::W));
+        const auto multiply_block = [&]<uint32_t COLUMN>(uint32_t start) __attribute__((always_inline)) {
+#ifdef TRISC_UNPACK
+            uint32_t act = rows_down + start;
+            const uint32_t distance = zeros - act;
+            // Window column -1 leaves the image at the first pixel of a row, column +1 at the last one.
+            const flat_planes::RowEnds ends{
+                COLUMN == 0 && x == 0 ? 0 : Cfg::W - x - (COLUMN == 2), distance / 32, distance % 32 * 8};
+#endif
+            for (uint32_t k = 0; k < Cfg::Ct; ++k) {
+                UNPACK((flat_planes::unpack<Cfg::W, COLUMN != 1>(act, weights, h, SUBBLOCK_W, ends)));
                 MATH((matmul_block(CB_ACT, CB_WEIGHTS, 0, 0, 0, false, SUBBLOCK_W, h, act_width<Cfg>())));
+                UNPACK((act += 2 * Cfg::PLANE_BYTES / 16));
+                UNPACK((weights += KC * (TILE_BYTES / 16)));
             }
+        };
+        tile_regs_acquire();
+        for (uint32_t i = 0; i < w.blocks; i += 3) {
+            multiply_block.template operator()<0>(w.start[i]);
+            multiply_block.template operator()<1>(w.start[i + 1]);
+            multiply_block.template operator()<2>(w.start[i + 2]);
         }
         finish_subblock(Subblock{h, SUBBLOCK_W, KC, c, row, Cfg::HAS_BIAS, Cfg::HAS_ACTIVATION, ADDS_RESIDUAL<Cfg>});
 #endif

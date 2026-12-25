@@ -34,7 +34,12 @@ struct Writer {
             upsample_pixels<Cfg>(g, g.nt * 16, g.nt * 32, region.at<Cfg, CB_F>(), region.at<Cfg, CB_ACT>());
             push_tiles(CB_READY_WRITER, 1);
         }
-        if constexpr (Cfg::KERNEL == 3) {
+        if constexpr (Cfg::IN_PLANES) {
+            const uint32_t f = region.at<Cfg, CB_F>();
+            zero_chunks(f + Cfg::ZERO_PIXEL, f + Cfg::IMG_BYTES, 2 * Cfg::PLANE_BYTES, Cfg::PIXEL_BYTES);
+            noc_async_read_barrier();
+            push_weights<Cfg>(step);  // the compute kernel waits for them
+        } else if constexpr (Cfg::KERNEL == 3) {
             const uint32_t f = region.at<Cfg, CB_F>();
             if constexpr (Cfg::STRIDE == 1) {
                 make_image_stride1<Cfg, true>(g, step, f, f + 2 * Cfg::IMG_BYTES);

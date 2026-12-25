@@ -98,7 +98,19 @@ private:
             upsample_pixels<Cfg>(g, 0, g.nt * 16, region.at<Cfg, CB_F>(), region.at<Cfg, CB_ACT>());
             push_tiles(CB_READY_READER, 1);
         }
-        if constexpr (Cfg::KERNEL == 3) {
+        if constexpr (Cfg::IN_PLANES) {
+            if (!span.has_padding()) {
+                push_tiles(CB_READY_READER, 1);
+            }
+            if constexpr (Cfg::HAS_RESIDUAL) {
+                read_residual<Cfg>(step, res_wt, g, 0);
+            }
+            if (span.has_padding()) {
+                cb_wait_front(CB_F, g.nv * Ct);
+                clear_padding<Cfg>(span, region.at<Cfg, CB_F>());
+                push_tiles(CB_READY_READER, 1);
+            }
+        } else if constexpr (Cfg::KERNEL == 3) {
             if constexpr (Cfg::HAS_RESIDUAL) {
                 read_residual<Cfg>(step, res_wt, g, 0);
             }
@@ -109,6 +121,8 @@ private:
                 make_images_stride2<Cfg, 0>(g, f, f + Cfg::F_BYTES, f + Cfg::F_BYTES + Cfg::IMG_BYTES);
             }
             push_tiles(CB_READY_READER, 1);
+        }
+        if constexpr (Cfg::KERNEL == 3) {
             if constexpr (RESIDUAL_CHUNKS<Cfg>) {
                 for (uint32_t r = Cfg::CHUNK_ROWS; r < g.nt; r += Cfg::CHUNK_ROWS) {
                     read_residual<Cfg>(step, res_wt, g, r);

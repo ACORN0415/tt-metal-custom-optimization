@@ -16,8 +16,8 @@
 //             ones; window columns 0, +1 are the pair itself and -1 the second pixel of the pair before it, read
 //             from a copy with the last pair of every row zeroed (four images: even, even-, odd, odd-).
 // F is the core's own span of the input tile rows, read from DRAM and untilized here: no halo exchange.
-// With Config::IN_PLANES (stride 1, Blackhole) nothing is tilized either: F and its images consist of planes of 16
-// channels, from which the activations are multiplied as they are (flat_conv_planes.hpp).
+// With Config::IN_PLANES (stride 1, Blackhole) nothing is copied or tilized: F consists of planes of 16 channels, from
+// which the activations are multiplied as they are (flat_conv_planes.hpp).
 #pragma once
 
 #include <stdint.h>
@@ -152,11 +152,11 @@ FORCE_INLINE void read_tiles(uint32_t address, uint32_t page, uint32_t pitch, ui
     move_tiles<false>(find_page(address, page), address, page, pitch, rows, n, dst);
 }
 
-// Zero n bytes (at most MEM_ZEROS_SIZE) at every `pitch` bytes of [dst, end).
-FORCE_INLINE void zero_chunks(uint32_t dst, uint32_t end, uint32_t pitch, uint32_t n) {
+// Zero n bytes (at most as many as there are at `zeros`) at every `pitch` bytes of [dst, end).
+FORCE_INLINE void zero_chunks(uint32_t dst, uint32_t end, uint32_t pitch, uint32_t n, uint32_t zeros = MEM_ZEROS_BASE) {
     // Only the destination changes from one read to the next.
-    noc_async_read_one_packet_set_state(self(MEM_ZEROS_BASE), n);
-    NOC_CMD_BUF_WRITE_REG(noc_index, read_cmd_buf, NOC_TARG_ADDR_LO, MEM_ZEROS_BASE);
+    noc_async_read_one_packet_set_state(self(zeros), n);
+    NOC_CMD_BUF_WRITE_REG(noc_index, read_cmd_buf, NOC_TARG_ADDR_LO, zeros);
     uint32_t issued = 0;
     for (; dst < end; dst += pitch, ++issued) {
         while (!noc_cmd_buf_ready(noc_index, read_cmd_buf)) {
@@ -245,9 +245,12 @@ inline void read_input_rows(const InputRows& in, uint32_t n, uint32_t dst) {
 
 // Zero n bytes at every `pitch` bytes of [dst, end).
 inline void zero_every(uint32_t dst, uint32_t end, uint32_t pitch, uint32_t n) {
+    constexpr uint32_t OWN =
+        ZERO_TILES * TILE_BYTES < NOC_MAX_BURST_SIZE ? ZERO_TILES * TILE_BYTES : NOC_MAX_BURST_SIZE;
+    const uint32_t zeros = own_zeros != 0 ? own_zeros : MEM_ZEROS_BASE, most = own_zeros != 0 ? OWN : MEM_ZEROS_SIZE;
     while (n > 0) {
-        const uint32_t m = n < MEM_ZEROS_SIZE ? n : MEM_ZEROS_SIZE;
-        zero_chunks(dst, end, pitch, m);
+        const uint32_t m = n < most ? n : most;
+        zero_chunks(dst, end, pitch, m, zeros);
         dst += m;
         n -= m;
     }
@@ -259,6 +262,7 @@ inline void zero_every(uint32_t dst, uint32_t end, uint32_t pitch, uint32_t n) {
 struct FlatSpan {
     uint32_t first, lead, valid, read, end;
     bool has_border() const { return first < lead || valid < end; }
+    bool has_padding() const { return valid < read && valid < end; }  // in the last input tiles
 };
 template <typename Cfg>
 FORCE_INLINE FlatSpan flat_span(const FlatGeometry& g) {
@@ -269,25 +273,38 @@ FORCE_INLINE FlatSpan flat_span(const FlatGeometry& g) {
     const uint32_t end = (tiles_end < below ? tiles_end : below) + W + 1;
     return {output - W - 1, lead, below < end ? below : end, read, end};
 }
+// The pixels [first, end) of F, in all planes.
+template <typename Cfg>
+FORCE_INLINE void clear_pixels(uint32_t first, uint32_t end, uint32_t f) {
+    constexpr uint32_t PIXEL = Cfg::PIXEL_BYTES;
+    if constexpr (Cfg::PLANES > 1) {
+        zero_every(f + first * PIXEL, f + Cfg::IMG_BYTES, Cfg::PLANE_BYTES, (end - first) * PIXEL);
+    } else {
+        zero(f + first * PIXEL, (end - first) * PIXEL);
+    }
+}
 // By the reader, in F: the pixels outside the image that the untilizer does not write.
 template <typename Cfg>
 FORCE_INLINE void clear_border(const FlatSpan& s, uint32_t f) {
-    constexpr uint32_t PIXEL = Cfg::PIXEL_BYTES;
-    for (uint32_t p = 0; p < Cfg::PLANES; ++p, f += Cfg::PLANE_BYTES) {
-        if (s.first < s.lead) {
-            zero(f + s.first * PIXEL, (s.lead - s.first) * PIXEL);
-        }
-        if (s.read < s.end) {
-            zero(f + s.read * PIXEL, (s.end - s.read) * PIXEL);
-        }
+    if (s.first < s.lead) {
+        clear_pixels<Cfg>(s.first, s.lead, f);
     }
+    if (s.read < s.end) {
+        clear_pixels<Cfg>(s.read, s.end, f);
+    }
+}
+// By the reader, once F is there: what the untilizer has written below the image, the padding of its last tiles.
+template <typename Cfg>
+FORCE_INLINE void clear_padding(const FlatSpan& s, uint32_t f) {
+    clear_pixels<Cfg>(s.valid, s.read < s.end ? s.read : s.end, f);
+    noc_async_read_barrier();
 }
 
 // Stride 1: waits for F, then writes the image of one window column: a copy with the last pixel of every row zeroed
 // (LAST_PIXEL, column -1) or the first (column +1).  The reader makes the latter, and clears F around the image first.
 template <typename Cfg, bool LAST_PIXEL>
 inline void make_image_stride1(const FlatGeometry& g, uint32_t step, uint32_t f, uint32_t image) {
-    constexpr uint32_t W = Cfg::W, PIXEL = Cfg::PIXEL_BYTES, PLANE = Cfg::PLANE_BYTES, PLANES = Cfg::PLANES;
+    constexpr uint32_t W = Cfg::W, PIXEL = Cfg::PIXEL_BYTES;
     const FlatSpan s = flat_span<Cfg>(g);
     volatile tt_l1_ptr uint32_t* border = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_BORDER));
     cb_wait_front(CB_F, g.nv * Cfg::Ct);
@@ -295,24 +312,17 @@ inline void make_image_stride1(const FlatGeometry& g, uint32_t step, uint32_t f,
         if constexpr (LAST_PIXEL) {
             noc_semaphore_wait_min(border, step + 1);
         } else {
-            if (s.valid < s.read) {
-                const uint32_t bytes = ((s.read < s.end ? s.read : s.end) - s.valid) * PIXEL;  // tile padding
-                for (uint32_t p = 0; p < PLANES; ++p) {
-                    zero(f + p * PLANE + s.valid * PIXEL, bytes);
-                }
-                noc_async_read_barrier();
+            if (s.has_padding()) {
+                clear_padding<Cfg>(s, f);
             }
             *border = step + 1;
         }
     }
-    noc_async_read(
-        self(f + s.first * PIXEL), image + s.first * PIXEL, (PLANES - 1) * PLANE + (s.end - s.first) * PIXEL);
+    noc_async_read(self(f + s.first * PIXEL), image + s.first * PIXEL, (s.end - s.first) * PIXEL);
     noc_async_read_barrier();
     const uint32_t x0 = g.v0 * 32 % W;
     const uint32_t patch = LAST_PIXEL ? W - 1 - x0 : (x0 != 0 ? W - x0 : 0);
-    for (uint32_t p = 0; p < PLANES; ++p, image += PLANE) {
-        zero_every(image + (s.lead + patch) * PIXEL, image + s.valid * PIXEL, W * PIXEL, PIXEL);
-    }
+    zero_every(image + (s.lead + patch) * PIXEL, image + s.valid * PIXEL, W * PIXEL, PIXEL);
     noc_async_read_barrier();
 }
 

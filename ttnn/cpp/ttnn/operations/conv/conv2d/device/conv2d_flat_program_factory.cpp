@@ -197,10 +197,11 @@ Conv2dFlatLayout conv2d_flat_layout(
     } else if (upsample) {
         l.cb_f_tiles = f_rows * stick / FLAT_TILE_BYTES;
     } else if (stride == 1) {
-        l.image_bytes = f_rows * stick;
         // The unpacker counts the distance between two planes in faces, up to 255.
-        l.in_planes = features.planes && 2 * f_rows / T <= 255;
-        l.cb_f_tiles = 3 * l.image_bytes / FLAT_TILE_BYTES;
+        l.in_planes = features.planes && 2 * f_rows / T + 1 <= 255;
+        // A face more per plane, or the image and two copies.
+        l.image_bytes = (f_rows + (l.in_planes ? tt::constants::FACE_HEIGHT : 0)) * stick;
+        l.cb_f_tiles = tt::div_up((l.in_planes ? 1 : 3) * l.image_bytes, FLAT_TILE_BYTES);
     } else {
         l.f_bytes = f_rows * stick;
         l.image_bytes = image_rows * W * stick;
