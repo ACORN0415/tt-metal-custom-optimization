@@ -220,15 +220,41 @@ private:
         tilize(w, base, rows);
         return base + rows * w.next_row;
     }
+    // Tiles that fast_tilize takes at a time when `tiles` are left of a block.
+    static FORCE_INLINE uint32_t tilize_width(uint32_t tiles) { return tiles > 5 ? 4 : tiles == 5 ? 2 : tiles; }
     static __attribute__((noinline)) void tilize(const Windows& w, uint32_t base, uint32_t rows) {
         const uint32_t blocks = w.blocks, block_w = w.block_w;
         cb_reserve_back(CB_ACT, rows * blocks * block_w);
+        if (block_w > 1) {
+            // Its address advances by itself from tile to tile.
+            PACK((llk_pack_fast_tilize_row_begin(CB_ACT, 0)));
+        }
+        uint32_t width = tilize_width(block_w);  // set up by init_tilize
         for (uint32_t t = 0; t < rows; ++t, base += w.next_row) {
             for (uint32_t i = 0; i < blocks; ++i) {
-                UNPACK((get_local_cb_interface(CB_F).fifo_rd_ptr = base + w.start[i]));
-                fast_tilize_block(CB_F, block_w, CB_ACT);
-                cb_push_back(CB_ACT, block_w);
+                uint32_t address = base + w.start[i];
+                if (block_w == 1) {
+                    UNPACK((get_local_cb_interface(CB_F).fifo_rd_ptr = address));
+                    tilize_block(CB_F, 1, CB_ACT, 0, i);
+                    continue;
+                }
+                for (uint32_t left = block_w; left > 0; left -= width, address += width * 4) {
+                    const uint32_t next = tilize_width(left);
+                    if (next != width) {
+                        width = next;
+                        UNPACK((llk_unpack_fast_tilize_reinit_xdim(width)));
+                        PACK((llk_pack_fast_tilize_reinit_unit_dim(CB_ACT, width)));
+                    }
+                    MATH((llk_math_wait_for_dest_available()));
+                    PACK((llk_packer_wait_for_math_done()));
+                    UNPACK((_llk_unpack_fast_tilize_block_(address - 1, 0, 0, width)));
+                    MATH((llk_math_fast_tilize_block_<DST_ACCUM_MODE>(0, CB_F, 4)));
+                    PACK((llk_pack_fast_tilize_row_chunk(0, CB_ACT, width)));
+                    MATH((llk_math_dest_section_done<DST_ACCUM_MODE>()));
+                    PACK((llk_pack_dest_section_done<DST_ACCUM_MODE>()));
+                }
             }
+            cb_push_back(CB_ACT, blocks * block_w);
         }
         fast_tilize_uninit(CB_F, CB_ACT, block_w);
     }
