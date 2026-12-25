@@ -14,7 +14,9 @@
 #include "api/compute/tilize.h"
 #include "ttnn/cpp/ttnn/kernel_lib/untilize_helpers.hpp"
 #include "ttnn/cpp/ttnn/operations/conv/conv2d/device/kernels/flat_conv_args.hpp"
-#ifdef SFPU_OP_INIT_ACTIVATION
+#ifdef FLAT_SILU
+#include "ttnn/cpp/ttnn/operations/conv/conv2d/device/kernels/flat_conv_silu.hpp"
+#elif defined(SFPU_OP_INIT_ACTIVATION)
 #include "api/compute/eltwise_unary/sfpu_split_includes.h"
 #endif
 
@@ -65,6 +67,9 @@ private:
             // Before waiting for anything.
             finish_operation();
             init_multiply<Cfg>(rows < SUBBLOCK_H ? rows : SUBBLOCK_H);
+            if constexpr (Cfg::HAS_ACTIVATION) {
+                init_activation<Cfg::HAS_RESIDUAL>();
+            }
             if (chunk == 0) {
                 cb_wait_front(CB_WEIGHTS, Cfg::WEIGHT_ROWS * KC);
                 if constexpr (Cfg::HAS_BIAS) {
@@ -281,7 +286,23 @@ private:
             Subblock{h, SUBBLOCK_W, KC, c, residual, Cfg::HAS_BIAS, Cfg::HAS_ACTIVATION, Cfg::HAS_RESIDUAL});
     }
 
-    // Bias, activation and residual of the subblock in DST, then pack it.
+    // After the tilizer, which uses the same part of the replay buffer.
+    template <bool HAS_RESIDUAL>
+    static FORCE_INLINE void init_activation() {
+#ifdef FLAT_SILU
+        if constexpr (HAS_RESIDUAL) {
+            // The math thread takes the SFPU over from the pack thread, which may still be busy with the last step.
+            MATH((flat_silu::record()));
+            MATH((tensix_sync()));
+            MATH(while (semaphore_read(semaphore::MATH_PACK) > 0){});
+        } else {
+            PACK((flat_silu::record()));
+        }
+#endif
+    }
+
+    // Bias, activation and residual of the subblock in DST, then pack it.  SiLU runs on the pack thread while the math
+    // engine multiplies the next subblock, unless a residual has to be added to its result.
     struct Subblock {
         uint32_t h, w, kc, column, residual;  // column: its first bias tile; residual: its first residual tile
         bool has_bias, has_activation, has_residual;
@@ -295,7 +316,15 @@ private:
                 j = j + 1 == s.w ? 0 : j + 1;
             }
         }
-#ifdef SFPU_OP_INIT_ACTIVATION
+#ifdef FLAT_SILU
+        if (s.has_activation && s.has_residual) {
+            MATH((TTI_STALLWAIT(p_stall::STALL_SFPU, p_stall::MATH)));
+            MATH((TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, get_dest_buffer_base())));
+            MATH((flat_silu::run(tiles)));
+            MATH((TTI_STALLWAIT(p_stall::STALL_MATH | p_stall::STALL_CFG, p_stall::WAIT_SFPU)));
+            MATH((math::clear_dst_reg_addr()));
+        }
+#elif defined(SFPU_OP_INIT_ACTIVATION)
         if (s.has_activation) {
             for (uint32_t i = 0; i < tiles; ++i) {
                 SFPU_OP_FUNC_ACTIVATION
@@ -313,6 +342,17 @@ private:
         tile_regs_commit();
         cb_reserve_back(CB_OUT, tiles);
         tile_regs_wait();
+#ifdef FLAT_SILU
+        if (s.has_activation && !s.has_residual) {
+            PACK((TTI_SEMWAIT(
+                p_stall::STALL_SFPU | p_stall::STALL_CFG,
+                semaphore::t6_sem(semaphore::MATH_PACK),
+                p_stall::STALL_ON_ZERO)));
+            PACK((TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, packer::get_packer_dest_offset())));
+            PACK((flat_silu::run(tiles)));
+            PACK((TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU)));
+        }
+#endif
         pack_block(0, CB_OUT, tiles);
         tile_regs_release();
         cb_push_back(CB_OUT, tiles);
@@ -322,7 +362,11 @@ private:
 void kernel_main() {
     init_circular_buffers();
     compute_kernel_hw_startup(CB_SRC, CB_F);  // every CB holds bf16 tiles: once is enough
-#ifdef SFPU_OP_INIT_ACTIVATION
+#ifdef FLAT_SILU
+    MATH((flat_silu::load_constants()));
+    MATH((flat_silu::init_addr_mods()));
+    PACK((flat_silu::init_addr_mods()));
+#elif defined(SFPU_OP_INIT_ACTIVATION)
     SFPU_OP_INIT_ACTIVATION
 #endif
     Compute compute;

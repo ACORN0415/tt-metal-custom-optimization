@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <map>
 #include <string>
 
@@ -28,6 +29,12 @@ constexpr uint32_t FLAT_TILE_BYTES = 2048;
 constexpr uint32_t FLAT_DST_TILES = 8;
 constexpr uint32_t FLAT_MAX_WEIGHT_SLICES = 8;  // MAX_WEIGHT_SLICES in kernels/flat_conv_common.hpp
 constexpr uint32_t FLAT_STEP_RT_ARGS = 23;  // FlatStepArg in kernels/flat_conv_args.hpp
+
+// kernels/flat_conv_silu.hpp instead of the LLK's SiLU.  TT_CONV_FLAT_SILU=0 turns it off.
+bool own_silu(tt::ARCH arch) {
+    const char* env = std::getenv("TT_CONV_FLAT_SILU");
+    return arch == tt::ARCH::BLACKHOLE && (env == nullptr || std::string(env) != "0");
+}
 
 int32_t floor_div(int32_t a, int32_t b) { return a >= 0 ? a / b : -((-a + b - 1) / b); }
 int32_t ceil_div(int32_t a, int32_t b) { return -floor_div(-a, b); }
@@ -418,8 +425,12 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
     std::map<std::string, std::string> defines;
     for (const auto& step : args.steps) {
         if (step.activation.has_value()) {
-            defines = ttnn::operations::unary::utils::get_defines(
-                step.activation->op_type, step.activation->params, "ACTIVATION", "i", DataType::BFLOAT16);
+            if (step.activation->op_type == ttnn::operations::unary::UnaryOpType::SILU && own_silu(device->arch())) {
+                defines["FLAT_SILU"] = "1";
+            } else {
+                defines = ttnn::operations::unary::utils::get_defines(
+                    step.activation->op_type, step.activation->params, "ACTIVATION", "i", DataType::BFLOAT16);
+            }
             break;
         }
     }

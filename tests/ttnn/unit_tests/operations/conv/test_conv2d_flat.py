@@ -113,6 +113,7 @@ def test_flat_matches_golden(device, h, w, c, k, stride):
 @pytest.mark.parametrize("h, c, k, stride", [(40, 64, 64, 1), (20, 32, 80, 1), (40, 64, 128, 2), (80, 32, 64, 2)])
 @pytest.mark.parametrize("residual", [False, True])
 def test_flat_is_bit_identical_to_the_sharded_conv(device, monkeypatch, h, c, k, stride, residual):
+    monkeypatch.setenv("TT_CONV_FLAT_SILU", "0")  # the sharded conv has the LLK's SiLU
     torch.manual_seed(0)
     conv = Conv(device, h, h, c, k, stride)
     x = _to_device(torch.randn(1, 1, h * h, c), device)
@@ -136,6 +137,23 @@ def test_flat_activation_and_bias(device, activation, bias):
     assert conv.ran_flat()
     golden = conv.golden(x)
     assert _pcc(y, golden if activation is None or activation is SILU else torch.relu(golden)) > 0.999
+
+
+# With a residual SiLU runs on the math thread, without one on the pack thread.
+@pytest.mark.parametrize("residual", [False, True])
+def test_flat_silu_of_every_bfloat16(device, residual):
+    x = torch.arange(65536, dtype=torch.int32).to(torch.uint16).view(torch.bfloat16).double()
+    x = torch.where((x.abs() <= 80) & (x.abs() >= 2.0**-120), x, 0.0)  # results are not denormal
+    conv = Conv(device, 32, 64, 32, 32, kernel=1)
+    conv.weight, conv.bias = torch.eye(32).reshape(32, 32, 1, 1).bfloat16(), torch.zeros(1, 1, 1, 32).bfloat16()
+    conv.reset()
+    zeros = _to_device(torch.zeros(1, 1, 2048, 32), device)
+    y = conv(_to_device(x.reshape(1, 1, 2048, 32), device), **({"residual_tensor": zeros} if residual else {}))
+    assert conv.ran_flat()
+    golden = x * torch.sigmoid(x)
+    ulp = 2.0 ** (golden.abs().clamp(min=2.0**-126).log2().floor() - 7)
+    error = ((ttnn.to_torch(y).double().flatten() - golden) / ulp).abs()
+    assert error.max() <= (1 if ttnn.device.is_wormhole_b0(device) else 2)
 
 
 @pytest.mark.parametrize("c, offset", [(32, 0), (32, 64), (64, 32), (16, 0), (16, 16), (48, 16), (48, 80), (96, 16)])
