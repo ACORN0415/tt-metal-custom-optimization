@@ -38,7 +38,7 @@ bool own_silu(tt::ARCH arch) {
     return arch == tt::ARCH::BLACKHOLE && (env == nullptr || std::string(env) != "0");
 }
 
-// 3x3 convs of stride 1 without an activation matrix.  TT_CONV_FLAT_PLANES=0 turns it off.
+// 3x3 convs without an activation matrix.  TT_CONV_FLAT_PLANES=0 turns it off.
 bool multiply_planes(tt::ARCH arch) {
     const char* env = std::getenv("TT_CONV_FLAT_PLANES");
     return arch == tt::ARCH::BLACKHOLE && (env == nullptr || std::string(env) != "0");
@@ -85,6 +85,43 @@ uint64_t multiply_clks(
 
 int32_t floor_div(int32_t a, int32_t b) { return a >= 0 ? a / b : -((-a + b - 1) / b); }
 int32_t ceil_div(int32_t a, int32_t b) { return -floor_div(-a, b); }
+
+// The counters of an unpacker go up to 255.  It reaches the next plane in up to 3 equal steps of up to 255 faces, and
+// what is behind all planes in up to 255 such steps (flat_planes::Steps).
+constexpr uint32_t MOST_COUNTED = 255, MOST_STEPS = 3;
+bool can_count(uint32_t faces, uint32_t planes) {
+    const uint32_t steps = tt::div_up(faces, MOST_COUNTED);
+    return steps <= MOST_STEPS && planes * steps < MOST_COUNTED;
+}
+uint32_t round_up_to_steps(uint32_t faces) { return tt::round_up(faces, tt::div_up(faces, MOST_COUNTED)); }
+
+// Stride 2: the sizes of F and of the images made from it, Split in kernels/flat_conv_split.hpp.
+bool set_split_planes(Conv2dFlatLayout& l, uint32_t out_width) {
+    constexpr uint32_t F = tt::constants::FACE_HEIGHT, T = tt::constants::TILE_HEIGHT;
+    const uint32_t planes = 2 * l.ct, pixels = l.rows * T;
+    const uint32_t read_faces = tt::div_up((pixels + 1) + (out_width + pixels + 1), F / 2);
+    const uint32_t faces = 4 * (pixels / F) + 1 + tt::div_up(out_width, F) + tt::div_up(out_width + 1, F);
+    if (read_faces > MOST_COUNTED || !can_count(faces, planes)) {
+        return false;
+    }
+    l.in_planes = true;
+    l.f_bytes = planes * read_faces * FLAT_FACE_BYTES;
+    l.image_bytes = planes * round_up_to_steps(faces) * FLAT_FACE_BYTES;
+    l.cb_f_tiles = tt::div_up(l.f_bytes, FLAT_TILE_BYTES);
+    l.cb_act_tiles = tt::div_up(l.image_bytes, FLAT_TILE_BYTES) + 1;
+    l.cb_src_tiles = 0;
+    return true;
+}
+// The pixels of a core's F that are read: PairSpan in kernels/flat_conv_common.hpp.
+struct PairsRead {
+    uint32_t odd, even, end;
+    uint32_t pixels() const { return end - odd + end - even; }
+};
+PairsRead pairs_read(const Conv2dFlatLayout::Core& c, uint32_t out_height, uint32_t out_width) {
+    constexpr uint32_t T = tt::constants::TILE_HEIGHT;
+    const uint32_t first = c.t0 * T, even = 2 * first - (first % out_width != 0 ? 1 : 0);
+    return {even - std::min(even, 2 * out_width), even, 2 * std::min((c.t0 + c.nt) * T, out_height * out_width)};
+}
 }  // namespace
 
 Conv2dFlatLayout conv2d_flat_layout(
@@ -129,7 +166,7 @@ Conv2dFlatLayout conv2d_flat_layout(
     uint32_t in_halves = 2 * l.ct, core_out_halves = 2 * l.cols;
     if (features.half_tiles) {
         in_halves = tt::div_up(first_channel + in_channels, tt::constants::FACE_WIDTH);
-        if (features.planes && kernel == 3 && stride == 1) {
+        if (features.planes && kernel == 3) {
             in_halves -= first_channel / tt::constants::FACE_WIDTH;
         }
         core_out_halves = std::min(core_out_halves, out_halves);
@@ -214,13 +251,10 @@ Conv2dFlatLayout conv2d_flat_layout(
     } else if (upsample) {
         l.cb_f_tiles = f_rows * stick / FLAT_TILE_BYTES;
     } else if (stride == 1) {
-        // The unpacker reaches the next plane in up to 3 equal steps of up to 255 faces, and the zeros behind all
-        // planes in up to 255 such steps (flat_planes::Steps).
-        constexpr uint32_t MOST_COUNTED = 255, MOST_STEPS = 3;
-        const uint32_t faces = f_rows / tt::constants::FACE_HEIGHT, steps = tt::div_up(faces, MOST_COUNTED);
-        l.in_planes = features.planes && steps <= MOST_STEPS && 2 * l.ct * steps <= MOST_COUNTED;
+        const uint32_t faces = f_rows / tt::constants::FACE_HEIGHT;
+        l.in_planes = features.planes && can_count(faces, 2 * l.ct);
         if (l.in_planes) {
-            f_rows = tt::round_up(faces, steps) * tt::constants::FACE_HEIGHT;
+            f_rows = round_up_to_steps(faces) * tt::constants::FACE_HEIGHT;
         }
         // The planes and a face of zeros, or the image and two copies.
         l.image_bytes = f_rows * stick;
@@ -238,6 +272,12 @@ Conv2dFlatLayout conv2d_flat_layout(
             }
             l.cb_src_tiles = 0;
         }
+    } else if (features.planes && set_split_planes(l, OW)) {
+        for (auto& c : l.cores) {
+            if (c.nt > 0) {
+                c.nv = tt::div_up(pairs_read(c, OH, OW).pixels(), tt::constants::FACE_HEIGHT);
+            }
+        }
     } else {
         l.f_bytes = f_rows * stick;
         l.image_bytes = image_rows * W * stick;
@@ -248,7 +288,9 @@ Conv2dFlatLayout conv2d_flat_layout(
         l.subblock_w = l.cols;
         l.cb_act_tiles = l.rows * l.ct;
     } else {
-        (kernel == 1 ? l.cb_src_tiles : l.cb_act_tiles) = l.in_planes ? 0 : l.chunk_rows * act_width;
+        if (!l.in_planes) {
+            (kernel == 1 ? l.cb_src_tiles : l.cb_act_tiles) = l.chunk_rows * act_width;
+        }
         l.cb_weights_tiles = kernel * kernel * l.ct * l.cols;
     }
     l.cb_out_tiles = l.chunk_rows * l.cols;
@@ -322,7 +364,8 @@ Conv2dFlatLayout layout_of(const Conv2dFlatStep& step, const Tensor& input) {
 
 // The same for a step whose activations are multiplied from planes: of its rows of faces those of whole tiles, so that
 // both kernels are done at the same time.  The reader also clears the pixels around the image and the zero pixels.
-uint32_t planes_reader_rows(const Conv2dFlatStep& step, const Conv2dFlatLayout& l, const Conv2dFlatLayout::Core& c) {
+uint32_t planes_reader_rows(
+    const Conv2dFlatStep& step, const Conv2dFlatLayout& l, const Conv2dFlatLayout::Core& c, uint32_t writer_start) {
     constexpr uint32_t T = tt::constants::TILE_HEIGHT, F = tt::constants::FACE_HEIGHT;
     // Clocks of the RISC, measured: a row of tiles, one of its tiles, one of their faces; a loop over the planes, and
     // one of them.
@@ -333,7 +376,7 @@ uint32_t planes_reader_rows(const Conv2dFlatStep& step, const Conv2dFlatLayout& 
     const uint32_t others = clear + (top ? clear : 0) + (bottom ? clear : 0);
     uint32_t best = 0, least = std::numeric_limits<uint32_t>::max();
     for (uint32_t end = c.v0; end <= c.v0 + c.nv; end = std::max(end + 1, tt::div_up(end + 1, 2) * 2)) {
-        const uint32_t rows = end - c.v0, clks = std::max(read(rows) + others, read(c.nv - rows));
+        const uint32_t rows = end - c.v0, clks = std::max(read(rows) + others, writer_start + read(c.nv - rows));
         if (clks < least) {
             least = clks;
             best = rows;
@@ -343,12 +386,52 @@ uint32_t planes_reader_rows(const Conv2dFlatStep& step, const Conv2dFlatLayout& 
     return best;
 }
 
+// The same with stride 2, in pixels: the reader begins with the odd rows of the image, the writer ends with the even
+// ones.  Both take the pixels of a row of the image that are in the same tile together, or else those in the same face.
+uint32_t pairs_reader_pixels(
+    const Conv2dFlatStep& step, const Conv2dFlatLayout& l, const Conv2dFlatLayout::Core& c, uint32_t writer_start) {
+    constexpr uint32_t T = tt::constants::TILE_HEIGHT, F = tt::constants::FACE_HEIGHT;
+    constexpr uint32_t PIECE = 40, TILE = 12, FACE = 9, CLEAR = 40, PLANE = 9, MATRIX = 40;
+    const uint32_t w = step.input_width;
+    const auto span = pairs_read(c, step.input_height / 2, w / 2);
+    std::vector<std::pair<uint32_t, uint32_t>> pieces;  // pixels and clocks of the RISC, up to there
+    uint32_t pixels = 0, clks = 0;
+    for (const bool odd : {true, false}) {
+        for (uint32_t at = odd ? span.odd : span.even, n; at < span.end; at += n) {
+            const uint32_t x = at % w, pixel = (at / w * 2 + odd) * w + x, left = std::min(w - x, span.end - at);
+            const bool whole = pixel % T == 0 && left >= T;
+            n = whole ? T : std::min(F - pixel % F, left);
+            pixels += n;
+            clks += PIECE + l.ct * (TILE + (whole ? 4 : 2) * FACE);
+            pieces.emplace_back(pixels, clks);
+        }
+    }
+    const uint32_t others = CLEAR + MATRIX + (c.t0 * T < w / 2 ? CLEAR + 2 * l.ct * PLANE : 0);
+    uint32_t best = 0, least = std::max(others, writer_start + clks);
+    for (const auto& [n, reader] : pieces) {
+        const uint32_t most = std::max(reader + others, writer_start + clks - reader);
+        if (most < least) {
+            least = most;
+            best = n;
+        }
+    }
+    return best;
+}
+
 // How many of a core's input tile rows the reader reads; the writer reads the others at the same time.  Only if the CB
 // holds them all.  A 3x3 conv cannot start before the last row is there.  A 1x1 conv multiplies them as they come,
 // and the writer has the output to write, too: it takes fewer.
-uint32_t reader_rows(const Conv2dFlatStep& step, const Conv2dFlatLayout& l, const Conv2dFlatLayout::Core& c) {
+// The weights of the first step of a program are not sent ahead: at its start the writer is busy with them, if it sends
+// any.
+uint32_t reader_rows(
+    const Conv2dFlatStep& step, const Conv2dFlatLayout& l, const Conv2dFlatLayout::Core& c, bool sends_weights) {
     if (l.in_planes) {
-        return planes_reader_rows(step, l, c);
+        const uint32_t writer_start = sends_weights ? 480 : 0;  // clocks, measured
+        return step.stride == 1 ? planes_reader_rows(step, l, c, writer_start)
+                                : pairs_reader_pixels(step, l, c, writer_start);
+    }
+    if (sends_weights) {
+        return c.nv;
     }
     if (c.nv * l.ct > l.cb_src_tiles) {
         return c.nv;
@@ -379,7 +462,7 @@ std::vector<uint32_t> config_of(const Conv2dFlatStep& step, const Conv2dFlatLayo
         l.ct,
         step.input_height,
         step.input_width,
-        l.f_bytes,
+        l.in_planes && step.stride == 2 ? l.rows : l.f_bytes,
         l.image_bytes,
         (first_half != 0 ? 1u : 0u) | ((first_half + step.in_channels) % TW != 0 ? 2u : 0u),
         tt::div_up(step.out_channels, 16),
@@ -622,8 +705,7 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
                 static_cast<uint32_t>(c.i0),
                 c.in,
                 c.group * l.cols,
-                // The weights of the first step are not sent ahead: the writer is busy with them, if it sends any.
-                s == 0 && c.index < weight_slices(step, l) ? c.nv : reader_rows(step, l, c)};
+                reader_rows(step, l, c, s == 0 && c.index < weight_slices(step, l))};
             rt.insert(rt.end(), work.begin(), work.end());
             compute_rt.insert(compute_rt.end(), work.begin(), work.end());
             compute_rt.resize(rt.size() - work.size() + FLAT_STEP_RT_ARGS, 0);

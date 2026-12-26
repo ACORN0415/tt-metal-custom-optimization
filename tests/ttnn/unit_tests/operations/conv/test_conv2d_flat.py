@@ -154,30 +154,41 @@ def test_flat_residual_is_added_with_one_rounding(device, h, c, k, kernel, activ
 
 
 @pytest.mark.parametrize(
-    "h, w, c, k",
+    "h, w, c, k, stride",
     [
-        (80, 80, 16, 16),
-        (40, 40, 80, 80),
-        (10, 10, 256, 64),
-        (8, 8, 512, 32),
-        (7, 5, 48, 32),
-        (3, 100, 32, 64),
-        (100, 3, 32, 64),
-        (1, 64, 32, 32),
-        (70, 2, 32, 32),
-        (33, 17, 64, 96),
-        (20, 31, 32, 32),
-        (45, 33, 32, 256),
+        (80, 80, 16, 16, 1),
+        (40, 40, 80, 80, 1),
+        (10, 10, 256, 64, 1),
+        (8, 8, 512, 32, 1),
+        (7, 5, 48, 32, 1),
+        (3, 100, 32, 64, 1),
+        (100, 3, 32, 64, 1),
+        (1, 64, 32, 32, 1),
+        (70, 2, 32, 32, 1),
+        (33, 17, 64, 96, 1),
+        (20, 31, 32, 32, 1),
+        (45, 33, 32, 256, 1),
         # On small grids the unpacker cannot count from one plane to the next in one step, or in two.
-        (300, 290, 16, 16),
-        (400, 421, 32, 16),
+        (300, 290, 16, 16, 1),
+        (400, 421, 32, 16, 1),
+        (160, 160, 16, 32, 2),
+        (80, 80, 32, 64, 2),
+        (40, 40, 80, 128, 2),
+        (20, 20, 128, 256, 2),
+        (10, 6, 48, 32, 2),
+        (6, 100, 32, 64, 2),
+        (100, 2, 32, 64, 2),
+        (2, 64, 32, 32, 2),
+        (66, 34, 64, 96, 2),
+        (38, 62, 512, 32, 2),
+        (240, 200, 16, 32, 2),
     ],
 )
-def test_flat_planes_match_the_tilized_activations(device, monkeypatch, h, w, c, k):
+def test_flat_planes_match_the_tilized_activations(device, monkeypatch, h, w, c, k, stride):
     if ttnn.device.is_wormhole_b0(device):
         pytest.skip("always tilized")
     torch.manual_seed(0)
-    conv = Conv(device, h, w, c, k)
+    conv = Conv(device, h, w, c, k, stride=stride)
     # From another conv, whose bias is what the padding of the last tiles holds then.
     x = Conv(device, h, w, 32, c, kernel=1)(_to_device(torch.randn(1, 1, h * w, 32), device))
     y = ttnn.to_torch(conv(x))

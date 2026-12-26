@@ -121,22 +121,52 @@ private:
     // A 3x3 step whose activations are multiplied from planes of F.
     template <typename Cfg>
     FORCE_INLINE void run_planes(uint32_t step, uint32_t src_wt, uint32_t res_wt, const FlatGeometry& g) {
-        const FlatSpan span = flat_span<Cfg>(g);
-        const uint32_t f = region.at<Cfg, CB_F>();
-        const FacesToRead faces = faces_to_read<Cfg>(step, src_wt, g, f, 0, step_arg(step, ARG_READER_ROWS));
-        wait_for_step(step);
-        if constexpr (Cfg::RESIDUAL_IN_OUTPUT && !Cfg::HOLDS_OUTPUT) {
-            output_written = *get_cb_tiles_acked_ptr(CB_OUT);
+        const uint32_t f = region.at<Cfg, CB_F>(), share = step_arg(step, ARG_READER_ROWS);
+        const auto start = [&]() __attribute__((always_inline)) {
+            wait_for_step(step);
+            if constexpr (Cfg::RESIDUAL_IN_OUTPUT && !Cfg::HOLDS_OUTPUT) {
+                output_written = *get_cb_tiles_acked_ptr(CB_OUT);
+            }
+        };
+        if constexpr (Cfg::STRIDE == 1) {
+            const FlatSpan span = flat_span<Cfg>(g);
+            const FacesToRead faces = faces_to_read<Cfg>(step, src_wt, g, f, 0, share);
+            start();
+            read_planes<Cfg>(faces);
+            zero(f + Cfg::IMG_BYTES, FACE_BYTES);
+            clear_border<Cfg>(span, f);
+            noc_async_read_barrier();
+        } else {
+            using S = Split<Cfg>;
+            const PairSpan span = pair_span<Cfg>(g, f);
+            const uint32_t behind_images = region.at<Cfg, CB_ACT>() + S::ZEROS;
+            start();
+            read_pairs<Cfg>(step, src_wt, span, 0, share);
+            if (span.odd < 0) {
+                const uint32_t above = span.f_odd + span.odd * Cfg::PIXEL_BYTES;
+                zero_every(above, f + Cfg::PLANES * S::F_PLANE_BYTES, S::F_PLANE_BYTES, -span.odd * Cfg::PIXEL_BYTES);
+            }
+            zero(behind_images, 2 * FACE_BYTES);
+            noc_async_read_barrier();
+            write_matrix(region.at<Cfg, CB_ACT>() + S::MATRIX);
         }
-        read_planes<Cfg>(faces);
-        zero(f + Cfg::IMG_BYTES, FACE_BYTES);
-        clear_border<Cfg>(span, f);
-        noc_async_read_barrier();
         push_tiles(CB_READY_READER, 1);
         if constexpr (Cfg::HAS_RESIDUAL) {
             read_residual<Cfg>(step, res_wt, g, 0);
             read_other_residual_chunks<Cfg>(step, res_wt, g);
         }
+    }
+
+    // Over a face of zeros, the matrix that flat_conv_split.hpp multiplies by: row i takes pixel 2 * i of 16, row 8 + i
+    // the one after it.
+    static __attribute__((noinline)) void write_matrix(uint32_t face) {
+        constexpr uint16_t ONE = 0x3f80;
+        volatile tt_l1_ptr uint16_t* const matrix = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(face);
+        for (uint32_t i = 0; i < 8; ++i) {
+            matrix[i * 16 + 2 * i] = ONE;
+            matrix[(8 + i) * 16 + 2 * i + 1] = ONE;
+        }
+        (void)matrix[255];  // the last one has arrived
     }
 
     // The residual comes in chunks, as the output leaves.

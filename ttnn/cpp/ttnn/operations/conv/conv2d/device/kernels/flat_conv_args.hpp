@@ -60,7 +60,8 @@ struct Config {
     static constexpr uint32_t H = arg<3>;
     static constexpr uint32_t W = arg<4>;
     static constexpr uint32_t F_BYTES = arg<5>;    // stride 2: bytes of F, in front of the images
-    static constexpr uint32_t IMG_BYTES = arg<6>;  // bytes of one image; IN_PLANES: of all planes
+    static constexpr uint32_t ROWS = arg<5>;       // instead, stride 2 and IN_PLANES: most output tile rows of a core
+    static constexpr uint32_t IMG_BYTES = arg<6>;  // bytes of one image; IN_PLANES: of all planes that are multiplied
     // The channel window starts / ends in the middle of a tile: the other half belongs to someone else, read zeros.
     static constexpr bool SKIP_FIRST_HALF = (arg<7> & 1) != 0;
     static constexpr bool SKIP_LAST_HALF = (arg<7> & 2) != 0;
@@ -76,9 +77,10 @@ struct Config {
     // Whether CB_SRC / CB_OUT has room for all input / output tiles of a core.
     static constexpr bool HOLDS_INPUT = (arg<15> & 4) != 0;
     static constexpr bool HOLDS_OUTPUT = (arg<15> & 8) != 0;
-    // Stride 1: F consists of planes of 16 channels, which are multiplied as they are (flat_conv_planes.hpp), and 16
-    // pixels of zeros behind them.  Otherwise a single plane has all channels, and the activation matrix is tilized
-    // from it and two copies.
+    // F consists of planes of 16 channels.  Stride 1: they are multiplied as they are (flat_conv_planes.hpp), and there
+    // are 16 pixels of zeros behind them.  Stride 2: the planes in CB_ACT are, which are made from F
+    // (flat_conv_split.hpp).  Otherwise a single plane has all channels, and the activation matrix is tilized from it
+    // and copies of it.
     static constexpr bool IN_PLANES = (arg<15> & 16) != 0;
     static constexpr uint32_t SCALE_W = arg<16>;  // FLAT_UPSAMPLE: pixels written per pixel read
     static constexpr bool HAS_RESIDUAL = arg<17> != 0;
@@ -101,7 +103,7 @@ struct Config {
     static constexpr uint32_t WEIGHT_ROWS = KERNEL * KERNEL * Ct;
     static constexpr uint32_t SB = Ct * 64;  // stick bytes
     static constexpr uint32_t PLANES = IN_PLANES ? 2 * Ct : 1;
-    static constexpr uint32_t PLANE_BYTES = IMG_BYTES / PLANES, PIXEL_BYTES = SB / PLANES;  // stride 1
+    static constexpr uint32_t PLANE_BYTES = IMG_BYTES / PLANES, PIXEL_BYTES = SB / PLANES;  // stride 1, IN_PLANES
     // Of a conv.
     static constexpr uint32_t OUT_PIXELS = ((H + STRIDE - 1) / STRIDE) * ((W + STRIDE - 1) / STRIDE);
 };
@@ -128,7 +130,8 @@ enum FlatStepArg : uint32_t {
     ARG_I0,  // stride 2: the images hold output rows [i0, i0 + in)
     ARG_IN,
     ARG_K0,           // first output tile column of this core
-    ARG_READER_ROWS,  // of the nv rows, how many the reader reads; the writer reads the rest
+    ARG_READER_ROWS,  // of the nv rows, how many the reader reads; the writer reads the rest.  Stride 2 and IN_PLANES:
+                      // how many pixels, of PairSpan
     ARG_IN_ADDR,
     ARG_IN_C0,  // first input tile column read
     ARG_RES_ADDR,

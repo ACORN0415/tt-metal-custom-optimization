@@ -16,6 +16,17 @@ struct Writer {
     __attribute__((noinline)) void begin(uint32_t step, uint32_t src_wt) {
         const FlatGeometry g = flat_geometry(step);
         const uint32_t reader_rows = step_arg(step, ARG_READER_ROWS);
+        if constexpr (Cfg::IN_PLANES && Cfg::STRIDE == 2) {
+            const PairSpan span = pair_span<Cfg>(g, region.at<Cfg, CB_F>());
+            wait_for_step(step);
+            if (g.nt > 0) {
+                read_pairs<Cfg>(step, src_wt, span, reader_rows, ALL_PIXELS);
+                noc_async_read_barrier();
+                push_tiles(CB_READY_WRITER, 1);
+                push_weights<Cfg>(step);
+            }
+            return;
+        }
         if constexpr (Cfg::IN_PLANES) {
             const uint32_t f = region.at<Cfg, CB_F>();
             const FacesToRead faces = faces_to_read<Cfg>(step, src_wt, g, f, reader_rows, g.nv - reader_rows);

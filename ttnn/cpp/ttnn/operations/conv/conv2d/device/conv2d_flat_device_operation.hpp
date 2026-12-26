@@ -83,7 +83,8 @@ struct Conv2dFlatFeatures {
     // While the math engine goes on multiplying, on the pack thread:
     bool packer_activation = false;  // kernels/flat_conv_silu.hpp; not if the math engine adds a residual after it
     bool packer_residual = false;    // the packer adds the output to the residual in L1
-    // Stride 1: multiply the activations as planes of 16 channels, kernels/flat_conv_planes.hpp, without tilizing them.
+    // Multiply the activations of a 3x3 conv as planes of 16 channels, kernels/flat_conv_planes.hpp, without tilizing
+    // them.
     bool planes = false;
     // Where only half of a tile's channels are in use, multiply just those, kernels/flat_conv_math.hpp.
     bool half_tiles = false;

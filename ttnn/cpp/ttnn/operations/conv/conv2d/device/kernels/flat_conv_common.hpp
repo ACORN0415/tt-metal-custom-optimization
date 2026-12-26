@@ -16,14 +16,16 @@
 //             ones; window columns 0, +1 are the pair itself and -1 the second pixel of the pair before it, read
 //             from a copy with the last pair of every row zeroed (four images: even, even-, odd, odd-).
 // F is the core's own span of the input tile rows, read from DRAM and untilized here: no halo exchange.
-// With Config::IN_PLANES (stride 1, Blackhole) nothing is untilized, copied or tilized: F consists of planes of 16
-// channels, of which a face of an input tile is 16 consecutive pixels.  The data-movement kernels read the faces from
-// DRAM to where they belong, and the activations are multiplied from there (flat_conv_planes.hpp).
+// With Config::IN_PLANES (Blackhole) nothing is untilized, copied or tilized: F consists of planes of 16 channels, of
+// which a face of an input tile is 16 consecutive pixels.  The data-movement kernels read the faces from DRAM to where
+// they belong, and the activations are multiplied from there (flat_conv_planes.hpp), with stride 2 after another step
+// (flat_conv_split.hpp).
 #pragma once
 
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include "ttnn/cpp/ttnn/operations/conv/conv2d/device/kernels/flat_conv_args.hpp"
+#include "ttnn/cpp/ttnn/operations/conv/conv2d/device/kernels/flat_conv_split.hpp"
 
 constexpr uint32_t FACE_BYTES = 512;
 
@@ -315,15 +317,14 @@ faces_to_read(uint32_t step, uint32_t src_wt, const FlatGeometry& g, uint32_t f,
         g.v0 + r,
         g.v0 + r + n};
 }
-// Issues the reads of `bytes` of the faces of one row of tiles: of all four, or (!BOTH) of the upper or the lower two.
+// Issues the reads from the faces of one row of tiles, from `skip` bytes into a tile on: from all four, or (!BOTH) from
+// the upper or the lower two.
 template <bool BOTH, bool SKIP_FIRST_HALF, bool SKIP_LAST_HALF>
-FORCE_INLINE void read_faces_of_tiles(const FacesToRead& from, uint32_t row, uint32_t ct, uint32_t plane_bytes) {
+FORCE_INLINE void read_faces_of_tiles(
+    const FacesToRead& from, uint32_t tile_row, uint32_t skip, uint32_t l1, uint32_t ct, uint32_t plane_bytes) {
     const auto* const banks_end = &dram_bank_to_noc_xy[noc_index][NUM_DRAM_BANKS];
-    auto [xy, offset, bank_address] = find_page(from.address, row / 2 * from.src_wt + from.c0);
-    if constexpr (!BOTH) {
-        bank_address += row % 2 * 2 * FACE_BYTES;
-    }
-    uint32_t l1 = from.f + row * FACE_BYTES;
+    auto [xy, offset, bank_address] = find_page(from.address, tile_row * from.src_wt + from.c0);
+    bank_address += skip;
     const auto wait = []() __attribute__((always_inline)) {
         while (!noc_cmd_buf_ready(noc_index, read_cmd_buf)) {
         }
@@ -368,14 +369,19 @@ template <bool SKIP_FIRST_HALF, bool SKIP_LAST_HALF>
 __attribute__((noinline)) void read_faces(
     const FacesToRead& from, uint32_t row, uint32_t end, uint32_t ct, uint32_t plane_bytes) {
     noc_reads_num_issued[noc_index] += (end - row) * (2 * ct - SKIP_FIRST_HALF - SKIP_LAST_HALF);
+    const auto read = [&]<bool BOTH>() __attribute__((always_inline)) {
+        read_faces_of_tiles<BOTH, SKIP_FIRST_HALF, SKIP_LAST_HALF>(
+            from, row / 2, BOTH ? 0 : row % 2 * 2 * FACE_BYTES, from.f + row * FACE_BYTES, ct, plane_bytes);
+        row += BOTH ? 2 : 1;
+    };
     if (row % 2 != 0) {
-        read_faces_of_tiles<false, SKIP_FIRST_HALF, SKIP_LAST_HALF>(from, row++, ct, plane_bytes);
+        read.template operator()<false>();
     }
-    for (; row + 1 < end; row += 2) {
-        read_faces_of_tiles<true, SKIP_FIRST_HALF, SKIP_LAST_HALF>(from, row, ct, plane_bytes);
+    while (row + 1 < end) {
+        read.template operator()<true>();
     }
     if (row < end) {
-        read_faces_of_tiles<false, SKIP_FIRST_HALF, SKIP_LAST_HALF>(from, row, ct, plane_bytes);
+        read.template operator()<false>();
     }
 }
 // Of the last row of faces only the pixels in the image.
@@ -397,6 +403,103 @@ FORCE_INLINE void read_planes(const FacesToRead& from) {
         read(from, from.row, end, Cfg::Ct, Cfg::PLANE_BYTES);
     }
 }
+
+// Stride 2 and IN_PLANES, see flat_conv_split.hpp.  Reads the pixels [first, end) of the rows of the image that are
+// even (`odd`: odd), counted without the others, from the faces in DRAM to `l1`, in all planes.
+template <bool SKIP_FIRST_HALF, bool SKIP_LAST_HALF>
+__attribute__((noinline)) void read_pixels(
+    const FacesToRead& from,
+    uint32_t w,
+    bool odd,
+    uint32_t first,
+    uint32_t end,
+    uint32_t l1,
+    uint32_t planes,
+    uint32_t plane_bytes) {
+    constexpr uint32_t PIXEL = 32;
+    const auto set_length = [](uint32_t bytes) __attribute__((always_inline)) {
+        while (!noc_cmd_buf_ready(noc_index, read_cmd_buf)) {
+        }
+        NOC_CMD_BUF_WRITE_REG(noc_index, read_cmd_buf, NOC_AT_LEN_BE, bytes);
+    };
+    uint32_t x = first % w, pixel = (first / w * 2 + odd) * w + x, rows_of_faces = 0;
+    for (uint32_t left = end - first; left > 0; pixel += w, x = 0) {
+        uint32_t of_row = w - x < left ? w - x : left;
+        left -= of_row;
+        do {
+            if (pixel % 32 == 0 && of_row >= 32) {
+                set_length(FACE_BYTES);
+                do {
+                    read_faces_of_tiles<true, SKIP_FIRST_HALF, SKIP_LAST_HALF>(
+                        from, pixel / 32, 0, l1, planes / 2, plane_bytes);
+                    rows_of_faces += 2;
+                    pixel += 32;
+                    l1 += 32 * PIXEL;
+                    of_row -= 32;
+                } while (of_row >= 32);
+            } else {
+                const uint32_t in_face = pixel % 16, n = 16 - in_face < of_row ? 16 - in_face : of_row;
+                set_length(n * PIXEL);
+                read_faces_of_tiles<false, SKIP_FIRST_HALF, SKIP_LAST_HALF>(
+                    from, pixel / 32, pixel % 32 / 16 * 2 * FACE_BYTES + in_face * PIXEL, l1, planes / 2, plane_bytes);
+                ++rows_of_faces;
+                pixel += n;
+                l1 += n * PIXEL;
+                of_row -= n;
+            }
+        } while (of_row > 0);
+    }
+    noc_reads_num_issued[noc_index] += rows_of_faces * (planes - SKIP_FIRST_HALF - SKIP_LAST_HALF);
+}
+// The pixels of F that the windows of the core's output pixels touch: those of the odd rows [odd, end), where those
+// before 0 are above the image, and those of the even rows [even, end).
+struct PairSpan {
+    int32_t odd;
+    uint32_t even, end;
+    uint32_t f_odd, f_even;  // where pixel 0 of the odd and of the even rows would be in F
+};
+template <typename Cfg>
+FORCE_INLINE PairSpan pair_span(const FlatGeometry& g, uint32_t f) {
+    using S = Split<Cfg>;
+    constexpr uint32_t PIXEL = Cfg::PIXEL_BYTES;
+    const uint32_t first = g.t0 * 32, tiles_end = (g.t0 + g.nt) * 32;
+    // In front of the first output pixel of a row there is nothing.
+    const uint32_t even = 2 * first - (first % S::OW != 0);
+    return {
+        static_cast<int32_t>(even - Cfg::W),
+        even,
+        2 * (tiles_end < Cfg::OUT_PIXELS ? tiles_end : Cfg::OUT_PIXELS),
+        f + S::ODD_ROWS * S::PAIR - (2 * (first - 1) - Cfg::W) * PIXEL,
+        f - 2 * (first - 1) * PIXEL};
+}
+// Issues the reads of a data-movement kernel's share of them: [begin, end) of the pixels in the image, the odd rows
+// first.
+template <typename Cfg>
+FORCE_INLINE void read_pairs(uint32_t step, uint32_t src_wt, const PairSpan& s, uint32_t begin, uint32_t end) {
+    constexpr auto read = read_pixels<Cfg::SKIP_FIRST_HALF, Cfg::SKIP_LAST_HALF>;
+    const FacesToRead from{.address = step_arg(step, ARG_IN_ADDR), .src_wt = src_wt, .c0 = step_arg(step, ARG_IN_C0)};
+    noc_async_read_one_packet_set_state(0, FACE_BYTES);
+    const uint32_t odd = s.odd < 0 ? 0 : s.odd, odd_pixels = s.end - odd, pixels = odd_pixels + s.end - s.even;
+    if (end > pixels) {
+        end = pixels;
+    }
+    const auto part = [&](bool of_odd_rows, uint32_t first, uint32_t a, uint32_t b, uint32_t f) {
+        if (a < b) {
+            read(
+                from,
+                Cfg::W,
+                of_odd_rows,
+                first + a,
+                first + b,
+                f + (first + a) * Cfg::PIXEL_BYTES,
+                Cfg::PLANES,
+                Split<Cfg>::F_PLANE_BYTES);
+        }
+    };
+    part(true, odd, begin, end < odd_pixels ? end : odd_pixels, s.f_odd);
+    part(false, s.even, begin > odd_pixels ? begin - odd_pixels : 0, end > odd_pixels ? end - odd_pixels : 0, s.f_even);
+}
+constexpr uint32_t ALL_PIXELS = 0xffffffff;  // `end` of the last share
 
 // Stride 1: waits for F, then writes the image of one window column: a copy with the last pixel of every row zeroed
 // (LAST_PIXEL, column -1) or the first (column +1).  The reader makes the latter, and clears F around the image first.
