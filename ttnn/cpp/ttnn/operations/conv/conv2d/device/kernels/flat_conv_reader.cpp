@@ -122,17 +122,11 @@ private:
     template <typename Cfg>
     FORCE_INLINE void run_planes(uint32_t step, uint32_t src_wt, uint32_t res_wt, const FlatGeometry& g) {
         const uint32_t f = region.at<Cfg, CB_F>(), share = step_arg(step, ARG_READER_ROWS);
-        const auto start = [&]() __attribute__((always_inline)) {
-            wait_for_step(step);
-            if constexpr (Cfg::RESIDUAL_IN_OUTPUT && !Cfg::HOLDS_OUTPUT) {
-                output_written = *get_cb_tiles_acked_ptr(CB_OUT);
-            }
-        };
         if constexpr (Cfg::STRIDE == 1) {
             const FlatSpan span = flat_span<Cfg>(g);
             const FacesToRead faces = faces_to_read<Cfg>(step, src_wt, g, f, 0, share);
-            start();
-            read_planes<Cfg>(faces);
+            begin_read_planes();
+            read_planes<Cfg>(faces, step);
             zero(f + Cfg::IMG_BYTES, FACE_BYTES);
             clear_border<Cfg>(span, f);
             noc_async_read_barrier();
@@ -140,7 +134,7 @@ private:
             using S = Split<Cfg>;
             const PairSpan span = pair_span<Cfg>(g, f);
             const uint32_t behind_images = region.at<Cfg, CB_ACT>() + S::ZEROS;
-            start();
+            wait_for_step(step);
             read_pairs<Cfg>(step, src_wt, span, 0, share);
             if (span.odd < 0) {
                 const uint32_t above = span.f_odd + span.odd * Cfg::PIXEL_BYTES;
@@ -152,6 +146,9 @@ private:
         }
         push_tiles(CB_READY_READER, 1);
         if constexpr (Cfg::HAS_RESIDUAL) {
+            if constexpr (RESIDUAL_CHUNKS<Cfg>) {
+                output_written = *get_cb_tiles_acked_ptr(CB_OUT);  // the first output waits for this chunk
+            }
             read_residual<Cfg>(step, res_wt, g, 0);
             read_other_residual_chunks<Cfg>(step, res_wt, g);
         }
@@ -183,6 +180,47 @@ private:
         }
     }
 
+    // `rows` rows of `halves` tile halves, beginning with the second half of `page`, into the tiles at `dst`.
+    // from_lower_half: of the first row only the lower halves of the tiles, into the upper ones.
+    template <bool HALF_ROWS>
+    static __attribute__((noinline)) void read_shifted_residual(
+        uint32_t address,
+        uint32_t page,
+        uint32_t res_wt,
+        uint32_t rows,
+        uint32_t halves,
+        uint32_t dst,
+        uint32_t row_bytes,
+        bool from_lower_half) {
+        noc_async_read_one_packet_set_state(0, FACE_BYTES);
+        const auto read = [](uint32_t source, uint32_t destination) __attribute__((always_inline)) {
+            while (!noc_cmd_buf_ready(noc_index, read_cmd_buf)) {
+            }
+            NOC_CMD_BUF_WRITE_REG(noc_index, read_cmd_buf, NOC_TARG_ADDR_LO, source);
+            NOC_CMD_BUF_WRITE_REG(noc_index, read_cmd_buf, NOC_RET_ADDR_LO, destination);
+            NOC_CMD_BUF_WRITE_REG(noc_index, read_cmd_buf, NOC_CMD_CTRL, NOC_CTRL_SEND_REQ);
+        };
+        noc_reads_num_issued[noc_index] += (2 * rows - (HALF_ROWS && from_lower_half)) * halves;
+        for (; rows > 0; --rows, page += res_wt, dst += row_bytes) {
+            uint32_t to = dst;
+            for (uint32_t half = 1; half <= halves; ++half) {
+                const TilePage at = find_page(address, page + half / 2);
+                const uint32_t from = at.bank_address + *at.offset + half % 2 * FACE_BYTES;
+                while (!noc_cmd_buf_ready(noc_index, read_cmd_buf)) {
+                }
+                NOC_CMD_BUF_WRITE_REG(noc_index, read_cmd_buf, NOC_TARG_ADDR_COORDINATE, *at.xy);
+                if (HALF_ROWS && from_lower_half) {
+                    read(from + 2 * FACE_BYTES, to);
+                } else {
+                    read(from, to);
+                    read(from + 2 * FACE_BYTES, to + 2 * FACE_BYTES);
+                }
+                to += half % 2 != 0 ? FACE_BYTES : TILE_BYTES - FACE_BYTES;
+            }
+            from_lower_half = false;
+        }
+    }
+
     // The tiles from output row r0 on: all of them, or those of the chunk, as soon as the last chunk has left CB_OUT.
     template <typename Cfg>
     FORCE_INLINE void read_residual(uint32_t step, uint32_t res_wt, const FlatGeometry& g, uint32_t r0) {
@@ -203,7 +241,17 @@ private:
         const uint32_t half0 = step_arg(step, ARG_RES_HALF0), k0 = step_arg(step, ARG_K0);
         uint32_t dst = region.at<Cfg, Cfg::RESIDUAL_IN_OUTPUT ? CB_OUT : CB_RESIDUAL>();
         const bool from_lower_half = Cfg::HALF_ROWS && r0 == 0 && g.from_lower_half();
-        if (half0 % 2 == 0 && 2 * (k0 + KC) <= Cfg::OUT_HALVES) {  // whole tiles
+        // Of the last tile column there may be only the first half in the output: zeros in the second one.
+        const auto zero_last_half = [&](uint32_t begin, uint32_t rows) {
+            constexpr uint32_t ROW = KC * TILE_BYTES;
+            if (2 * (k0 + KC) > Cfg::OUT_HALVES) {
+                const uint32_t first = begin + ROW - 3 * FACE_BYTES, end = begin + rows * ROW;
+                zero_chunks(first, end, ROW, FACE_BYTES);
+                zero_chunks(first + 2 * FACE_BYTES, end, ROW, FACE_BYTES);
+            }
+        };
+        const uint32_t begin = dst, rows = nt;
+        if (half0 % 2 == 0) {  // whole tiles
             uint32_t page = (g.t0 + r0) * res_wt + half0 / 2 + k0;
             begin_read_tiles();
             if (from_lower_half) {
@@ -216,37 +264,18 @@ private:
                 read_tiles(address, page, res_wt, nt, KC, dst);
             }
             noc_async_read_barrier();
-            push_tiles(CB_RESIDUAL, TILES);
-            return;
-        }
-        const auto res = TensorAccessor(accessor_args, address, TILE_BYTES);
-        const auto read_row = [&]<bool LOWER_ROWS>(uint32_t row_page) {
-            for (uint32_t c = 0; c < KC; ++c, dst += TILE_BYTES) {
-                const uint32_t out_half = 2 * (k0 + c), res_half = half0 + out_half;
-                const bool has_second = out_half + 1 < Cfg::OUT_HALVES;
-                if (half0 % 2 == 0 && has_second) {
-                    constexpr uint32_t SKIPPED = LOWER_ROWS ? TILE_BYTES / 2 : 0;
-                    noc_async_read_one_packet(
-                        res.get_noc_addr(row_page + res_half / 2, SKIPPED), dst, TILE_BYTES - SKIPPED);
-                    continue;
-                }
-                read_half_tile<LOWER_ROWS>(res, row_page + res_half / 2, res_half % 2, dst, 0);
-                if (has_second) {
-                    read_half_tile<LOWER_ROWS>(res, row_page + (res_half + 1) / 2, (res_half + 1) % 2, dst, 1);
-                } else {
-                    zero_half_tile(dst, 1);
-                }
-            }
-        };
-        for (uint32_t r = 0; r < nt; ++r) {
-            const uint32_t row_page = (g.t0 + r0 + r) * res_wt;
-            if constexpr (Cfg::HALF_ROWS) {
-                if (r == 0 && from_lower_half) {
-                    read_row.template operator()<true>(row_page);
-                    continue;
-                }
-            }
-            read_row.template operator()<false>(row_page);
+            zero_last_half(begin, rows);
+        } else {
+            read_shifted_residual<Cfg::HALF_ROWS>(
+                address,
+                (g.t0 + r0) * res_wt + half0 / 2 + k0,
+                res_wt,
+                nt,
+                2 * (k0 + KC) > Cfg::OUT_HALVES ? 2 * KC - 1 : 2 * KC,
+                dst,
+                KC * TILE_BYTES,
+                from_lower_half);
+            zero_last_half(begin, rows);
         }
         noc_async_read_barrier();
         push_tiles(CB_RESIDUAL, TILES);

@@ -165,10 +165,11 @@ FORCE_INLINE void unpack_with_zeros(uint32_t r, uint32_t h, uint32_t& first, con
 
 // The operands of a product, h x 1 activation tiles by 1 x w weight tiles: act_tile(r) unpacks one of the former, and
 // rewind() goes back to the first one.  The latter follow each other from `weights` on.  Addresses are in 16-byte
-// units.  WHOLE: otherwise only the upper half of the weight tiles, for the upper half of SrcA.
-template <bool WHOLE, typename ActTile, typename Rewind>
+// units.  WHOLE: otherwise only the upper half of the weight tiles, for the upper half of SrcA.  Calls wait() before
+// the first UNPACR, when nothing else is left to do.
+template <bool WHOLE, typename Wait, typename ActTile, typename Rewind>
 FORCE_INLINE void unpack_operands(
-    uint32_t act, uint32_t weights, uint32_t h, uint32_t w, ActTile act_tile, Rewind rewind) {
+    uint32_t act, uint32_t weights, uint32_t h, uint32_t w, Wait wait, ActTile act_tile, Rewind rewind) {
     using namespace ckernel;
     using namespace ckernel::unpacker;
     volatile uint32_t tt_reg_ptr* cfg = get_cfg_pointer();
@@ -179,6 +180,7 @@ FORCE_INLINE void unpack_operands(
     if constexpr (!WHOLE) {
         TTI_SETADCXX(p_setadc::UNP_A, 2 * FACE_R_DIM * FACE_C_DIM - 1, 0);
     }
+    wait();
     if (w >= h) {
         for (uint32_t r = 0; r < h; ++r) {
             act_tile(r);
@@ -205,15 +207,16 @@ FORCE_INLINE void unpack_operands(
 }
 // Of planes: the pixels of the activation tiles follow each other, the first plane of the first one starts at `act`.
 // Not WHOLE: only that plane.
-template <uint32_t W, bool HAS_ROW_ENDS, bool WHOLE, bool HALF_ROWS>
+template <uint32_t W, bool HAS_ROW_ENDS, bool WHOLE, bool HALF_ROWS, typename Wait>
 FORCE_INLINE void unpack(
-    uint32_t act, uint32_t weights, uint32_t h, uint32_t w, const RowEnds& ends, HalfRows half_rows) {
+    uint32_t act, uint32_t weights, uint32_t h, uint32_t w, const RowEnds& ends, HalfRows half_rows, Wait wait) {
     uint32_t first = ends.first;
     unpack_operands<WHOLE>(
         act,
         weights,
         h,
         w,
+        wait,
         [&](uint32_t r) __attribute__((always_inline)) {
             if constexpr (HAS_ROW_ENDS) {
                 unpack_with_zeros<W, WHOLE, HALF_ROWS>(r, h, first, ends, half_rows);
@@ -243,9 +246,9 @@ inline void init_unpack_tiles(uint32_t w) {
     load_replay_buf(WEIGHT_TILES, w + 2, [w] { record_weight_tiles(w, false); });
 }
 // lower_half: the half of the first activation tile, if it is one of the half_rows, is its lower one.
-template <bool WHOLE, bool HALF_ROWS>
+template <bool WHOLE, bool HALF_ROWS, typename Wait>
 FORCE_INLINE void unpack_tiles(
-    uint32_t act, uint32_t weights, uint32_t h, uint32_t w, HalfRows half_rows, bool lower_half) {
+    uint32_t act, uint32_t weights, uint32_t h, uint32_t w, HalfRows half_rows, bool lower_half, Wait wait) {
     const auto unpack_tile = []() __attribute__((always_inline)) {
         TTI_UNPACR(p_srcs::SrcB, 0, 0, 0, 0, 1, 1, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
     };
@@ -254,6 +257,7 @@ FORCE_INLINE void unpack_tiles(
         weights,
         h,
         w,
+        wait,
         [&](uint32_t r) __attribute__((always_inline)) {
             if (HALF_ROWS && half_rows.contains(r)) {
                 set_pixels<32>();

@@ -214,23 +214,6 @@ inline void zero(uint32_t dst, uint32_t bytes) {
     }
 }
 
-// Channels 16 * src_half .. + 16 of a tile page into channels 16 * dst_half .. + 16 of the tile at dst.  LOWER_ROWS:
-// only the lower half of the page, into the upper one of the tile.
-template <bool LOWER_ROWS, typename Accessor>
-FORCE_INLINE void read_half_tile(
-    const Accessor& src, uint32_t page, uint32_t src_half, uint32_t dst, uint32_t dst_half) {
-    const uint64_t from = src.get_noc_addr(page, (src_half + 2 * LOWER_ROWS) * FACE_BYTES);
-    dst += dst_half * FACE_BYTES;
-    noc_async_read_one_packet(from, dst, FACE_BYTES);
-    if constexpr (!LOWER_ROWS) {
-        noc_async_read_one_packet(from + 2 * FACE_BYTES, dst + 2 * FACE_BYTES, FACE_BYTES);
-    }
-}
-FORCE_INLINE void zero_half_tile(uint32_t dst, uint32_t half) {
-    zero(dst + half * FACE_BYTES, FACE_BYTES);
-    zero(dst + (2 + half) * FACE_BYTES, FACE_BYTES);
-}
-
 // A data-movement kernel's share of a step's input tile rows.
 struct InputRows {
     uint32_t address, src_wt, page;  // the tensor and its width in tiles; the first page of the next row to read
@@ -323,25 +306,28 @@ struct FacesToRead {
     uint32_t address, src_wt, c0;  // the tensor, its width in tiles, and the first tile column
     uint32_t f;                    // where the first pixel of the image would be in F
     uint32_t row, end;
+    TilePage at;  // the first tile of `row`
 };
 template <typename Cfg>
 FORCE_INLINE FacesToRead
 faces_to_read(uint32_t step, uint32_t src_wt, const FlatGeometry& g, uint32_t f, uint32_t r, uint32_t n) {
+    const uint32_t address = step_arg(step, ARG_IN_ADDR), c0 = step_arg(step, ARG_IN_C0), row = g.v0 + r;
     return {
-        step_arg(step, ARG_IN_ADDR),
+        address,
         src_wt,
-        step_arg(step, ARG_IN_C0),
+        c0,
         f - static_cast<uint32_t>(g.f0) * Cfg::PIXEL_BYTES,
-        g.v0 + r,
-        g.v0 + r + n};
+        row,
+        row + n,
+        find_page(address, row / 2 * src_wt + c0)};
 }
-// Issues the reads from the faces of one row of tiles, from `skip` bytes into a tile on: from all four, or (!BOTH) from
-// the upper or the lower two.
+// Issues the reads from the faces of one row of tiles, the first of which is at `at`, from `skip` bytes into a tile on:
+// from all four, or (!BOTH) from the upper or the lower two.
 template <bool BOTH, bool SKIP_FIRST_HALF, bool SKIP_LAST_HALF>
 FORCE_INLINE void read_faces_of_tiles(
-    const FacesToRead& from, uint32_t tile_row, uint32_t skip, uint32_t l1, uint32_t ct, uint32_t plane_bytes) {
+    const TilePage& at, uint32_t skip, uint32_t l1, uint32_t ct, uint32_t plane_bytes) {
     const auto* const banks_end = &dram_bank_to_noc_xy[noc_index][NUM_DRAM_BANKS];
-    auto [xy, offset, bank_address] = find_page(from.address, tile_row * from.src_wt + from.c0);
+    auto [xy, offset, bank_address] = at;
     bank_address += skip;
     const auto wait = []() __attribute__((always_inline)) {
         while (!noc_cmd_buf_ready(noc_index, read_cmd_buf)) {
@@ -383,43 +369,58 @@ FORCE_INLINE void read_faces_of_tiles(
         }
     }
 }
+// After begin_read_planes, when `step` may start.  Of row `whole_rows` of the image's faces only the first last_bytes
+// of a face are in the image.
 template <bool SKIP_FIRST_HALF, bool SKIP_LAST_HALF>
 __attribute__((noinline)) void read_faces(
-    const FacesToRead& from, uint32_t row, uint32_t end, uint32_t ct, uint32_t plane_bytes) {
+    const FacesToRead& from,
+    uint32_t whole_rows,
+    uint32_t last_bytes,
+    uint32_t ct,
+    uint32_t plane_bytes,
+    uint32_t step) {
+    const uint32_t end = from.end, whole_end = whole_rows < end ? whole_rows : end;
+    uint32_t row = from.row, page = row / 2 * from.src_wt + from.c0, l1 = from.f + row * FACE_BYTES;
     noc_reads_num_issued[noc_index] += (end - row) * (2 * ct - SKIP_FIRST_HALF - SKIP_LAST_HALF);
-    const auto read = [&]<bool BOTH>() __attribute__((always_inline)) {
-        read_faces_of_tiles<BOTH, SKIP_FIRST_HALF, SKIP_LAST_HALF>(
-            from, row / 2, BOTH ? 0 : row % 2 * 2 * FACE_BYTES, from.f + row * FACE_BYTES, ct, plane_bytes);
-        row += BOTH ? 2 : 1;
-    };
-    if (row % 2 != 0) {
-        read.template operator()<false>();
-    }
-    while (row + 1 < end) {
-        read.template operator()<true>();
-    }
-    if (row < end) {
-        read.template operator()<false>();
+    TilePage at = from.at;
+    wait_for_step(step);
+    while (true) {
+        uint32_t rows = 1;
+        if (row % 2 != 0 || row + 1 >= whole_end) {
+            if (row == whole_rows) {
+                while (!noc_cmd_buf_ready(noc_index, read_cmd_buf)) {
+                }
+                NOC_CMD_BUF_WRITE_REG(noc_index, read_cmd_buf, NOC_AT_LEN_BE, last_bytes);
+            }
+            read_faces_of_tiles<false, SKIP_FIRST_HALF, SKIP_LAST_HALF>(
+                at, row % 2 * 2 * FACE_BYTES, l1, ct, plane_bytes);
+        } else {
+            read_faces_of_tiles<true, SKIP_FIRST_HALF, SKIP_LAST_HALF>(at, 0, l1, ct, plane_bytes);
+            rows = 2;
+        }
+        row += rows;
+        if (row == end) {
+            return;
+        }
+        l1 += rows * FACE_BYTES;
+        if (row % 2 == 0) {
+            page += from.src_wt;
+            at = find_page(from.address, page);
+        }
     }
 }
-// Of the last row of faces only the pixels in the image.
+// To be called before read_planes(), with no other read in between.
+FORCE_INLINE void begin_read_planes() { noc_async_read_one_packet_set_state(0, FACE_BYTES); }
+// Waits for the step, but not before everything else is done.
 template <typename Cfg>
-FORCE_INLINE void read_planes(const FacesToRead& from) {
-    constexpr uint32_t WHOLE_ROWS = Cfg::H * Cfg::W / 16, PIXELS = Cfg::H * Cfg::W % 16;
-    constexpr auto read = read_faces<Cfg::SKIP_FIRST_HALF, Cfg::SKIP_LAST_HALF>;
-    uint32_t end = from.end;
-    if (from.row == end) {
+FORCE_INLINE void read_planes(const FacesToRead& from, uint32_t step) {
+    constexpr uint32_t PIXELS = Cfg::H * Cfg::W;
+    if (from.row == from.end) {
+        wait_for_step(step);
         return;
     }
-    if (PIXELS != 0 && end > WHOLE_ROWS) {
-        end = WHOLE_ROWS;
-        noc_async_read_one_packet_set_state(0, PIXELS * Cfg::PIXEL_BYTES);
-        read(from, WHOLE_ROWS, WHOLE_ROWS + 1, Cfg::Ct, Cfg::PLANE_BYTES);
-    }
-    if (from.row < end) {
-        noc_async_read_one_packet_set_state(0, FACE_BYTES);
-        read(from, from.row, end, Cfg::Ct, Cfg::PLANE_BYTES);
-    }
+    read_faces<Cfg::SKIP_FIRST_HALF, Cfg::SKIP_LAST_HALF>(
+        from, PIXELS / 16, PIXELS % 16 * Cfg::PIXEL_BYTES, Cfg::Ct, Cfg::PLANE_BYTES, step);
 }
 
 // Stride 2 and IN_PLANES, see flat_conv_split.hpp.  Reads the pixels [first, end) of the rows of the image that are
@@ -440,6 +441,9 @@ __attribute__((noinline)) void read_pixels(
         }
         NOC_CMD_BUF_WRITE_REG(noc_index, read_cmd_buf, NOC_AT_LEN_BE, bytes);
     };
+    const auto page_of = [&](uint32_t pixel) __attribute__((always_inline)) {
+        return find_page(from.address, pixel / 32 * from.src_wt + from.c0);
+    };
     uint32_t x = first % w, pixel = (first / w * 2 + odd) * w + x, rows_of_faces = 0;
     for (uint32_t left = end - first; left > 0; pixel += w, x = 0) {
         uint32_t of_row = w - x < left ? w - x : left;
@@ -449,7 +453,7 @@ __attribute__((noinline)) void read_pixels(
                 set_length(FACE_BYTES);
                 do {
                     read_faces_of_tiles<true, SKIP_FIRST_HALF, SKIP_LAST_HALF>(
-                        from, pixel / 32, 0, l1, planes / 2, plane_bytes);
+                        page_of(pixel), 0, l1, planes / 2, plane_bytes);
                     rows_of_faces += 2;
                     pixel += 32;
                     l1 += 32 * PIXEL;
@@ -459,7 +463,7 @@ __attribute__((noinline)) void read_pixels(
                 const uint32_t in_face = pixel % 16, n = 16 - in_face < of_row ? 16 - in_face : of_row;
                 set_length(n * PIXEL);
                 read_faces_of_tiles<false, SKIP_FIRST_HALF, SKIP_LAST_HALF>(
-                    from, pixel / 32, pixel % 32 / 16 * 2 * FACE_BYTES + in_face * PIXEL, l1, planes / 2, plane_bytes);
+                    page_of(pixel), pixel % 32 / 16 * 2 * FACE_BYTES + in_face * PIXEL, l1, planes / 2, plane_bytes);
                 ++rows_of_faces;
                 pixel += n;
                 l1 += n * PIXEL;

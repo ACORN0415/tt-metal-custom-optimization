@@ -49,6 +49,24 @@ private:
     template <typename Cfg>
     static constexpr bool ADDS_RESIDUAL = Cfg::HAS_RESIDUAL && !Cfg::RESIDUAL_IN_OUTPUT;
 
+    // For what a step's first product needs, or its first subblock.
+    template <typename Cfg>
+    static FORCE_INLINE void wait_for_operands() {
+        if constexpr (Cfg::IN_PLANES && Cfg::STRIDE == 1) {
+            cb_wait_front(CB_READY_READER, 1);  // the writer's share of F comes before the weights
+            cb_pop_front(CB_READY_READER, 1);
+        } else if constexpr (Cfg::IN_PLANES) {
+            cb_wait_front(CB_ACT, Split<Cfg>::STREAM_TILES);
+        }
+        cb_wait_front(CB_WEIGHTS, Cfg::WEIGHT_ROWS * Cfg::KC);
+        if constexpr (Cfg::HAS_BIAS) {
+            cb_wait_front(CB_BIAS, Cfg::KC);
+        }
+        if constexpr (ADDS_RESIDUAL<Cfg>) {
+            cb_wait_front(CB_RESIDUAL, Cfg::template CB_TILES<CB_RESIDUAL>);
+        }
+    }
+
     template <typename Cfg>
     __attribute__((noinline)) void run_step(uint32_t step) {
         constexpr uint32_t KERNEL = Cfg::KERNEL, KC = Cfg::KC, CHUNK_ROWS = Cfg::CHUNK_ROWS;
@@ -107,21 +125,6 @@ private:
             if constexpr (Cfg::HAS_ACTIVATION) {
                 init_activation<ADDS_RESIDUAL<Cfg>>();
             }
-            if (chunk == 0) {
-                if constexpr (Cfg::IN_PLANES && Cfg::STRIDE == 1) {
-                    cb_wait_front(CB_READY_READER, 1);  // the writer's share of F comes before the weights
-                    cb_pop_front(CB_READY_READER, 1);
-                } else if constexpr (Cfg::IN_PLANES) {
-                    cb_wait_front(CB_ACT, Split<Cfg>::STREAM_TILES);
-                }
-                cb_wait_front(CB_WEIGHTS, Cfg::WEIGHT_ROWS * KC);
-                if constexpr (Cfg::HAS_BIAS) {
-                    cb_wait_front(CB_BIAS, KC);
-                }
-                if constexpr (ADDS_RESIDUAL<Cfg>) {
-                    cb_wait_front(CB_RESIDUAL, RESIDUAL_TILES);
-                }
-            }
             if constexpr (Cfg::RESIDUAL_IN_OUTPUT) {
                 pack_reconfig_l1_acc(1);
             }
@@ -132,11 +135,19 @@ private:
                         init_multiply<Cfg>(h);
                     }
                     const bool first = r + c == 0;
+                    // Called when the unpacker has nothing else left to do before the subblock's first product.
+                    const auto wait = [&]() __attribute__((always_inline)) {
+                        if (chunk + r + c == 0) {
+                            wait_for_operands<Cfg>();
+                        }
+                        if constexpr (!Cfg::IN_PLANES) {
+                            cb_wait_front(ACT, (r + h) * ACT_W);
+                        }
+                    };
                     if constexpr (Cfg::IN_PLANES) {
-                        multiply_planes<Cfg>(base, g, chunk + r, c, h, first);
+                        multiply_planes<Cfg>(base, g, chunk + r, c, h, first, wait);
                     } else {
-                        cb_wait_front(ACT, (r + h) * ACT_W);
-                        multiply<Cfg>(r, g, chunk + r, c, h, first);
+                        multiply<Cfg>(r, g, chunk + r, c, h, first, wait);
                     }
                 }
             }
@@ -570,8 +581,9 @@ private:
 #endif
     // One output subblock: h rows from activation row r (row `row` of the core's output) on, columns
     // [c, c + SUBBLOCK_W).
-    template <typename Cfg>
-    FORCE_INLINE void multiply(uint32_t r, const FlatGeometry& g, uint32_t row, uint32_t c, uint32_t h, bool first) {
+    template <typename Cfg, typename Wait>
+    FORCE_INLINE void multiply(
+        uint32_t r, const FlatGeometry& g, uint32_t row, uint32_t c, uint32_t h, bool first, Wait wait) {
         constexpr uint32_t KC = Cfg::KC, SUBBLOCK_W = Cfg::SUBBLOCK_W;
         constexpr uint32_t ACT_W = act_width<Cfg>(), WINDOW_ROW_W = window_row_width<Cfg>();
         constexpr uint32_t ACT = Cfg::KERNEL == 1 ? CB_SRC : CB_ACT;
@@ -586,6 +598,19 @@ private:
         [[maybe_unused]] uint32_t acts = 0, weights = 0;  // addresses
         UNPACK((acts = get_local_cb_interface(ACT).fifo_rd_ptr));
         UNPACK((weights = get_local_cb_interface(CB_WEIGHTS).fifo_rd_ptr));
+        [[maybe_unused]] bool waiting = true;
+        [[maybe_unused]] const auto wait_once = [&]() __attribute__((always_inline)) {
+            if (waiting) {
+                wait();
+                waiting = false;
+            }
+        };
+#ifdef ARCH_BLACKHOLE
+        if constexpr (!UNPACKS_TILES<Cfg>)
+#endif
+        {
+            wait();
+        }
         for (uint32_t y = 0; y < Cfg::KERNEL; ++y) {
             for (uint32_t k = UNUSED; k < WINDOW_ROW_W; ++k, weight += KC) {
                 if (first && y + 1 == Cfg::KERNEL && k + 1 == WINDOW_ROW_W) {
@@ -597,7 +622,13 @@ private:
                     if constexpr (UNPACKS_TILES<Cfg>) {
                         constexpr uint32_t TILE = TILE_BYTES / 16;
                         UNPACK((flat_planes::unpack_tiles<WHOLE_INPUT, Cfg::HALF_ROWS>(
-                            acts + act * TILE, weights + weight * TILE, h, SUBBLOCK_W, {half}, from_lower_half)));
+                            acts + act * TILE,
+                            weights + weight * TILE,
+                            h,
+                            SUBBLOCK_W,
+                            {half},
+                            from_lower_half,
+                            wait_once)));
                     } else {
                         UNPACK((matmul_block(ACT, CB_WEIGHTS, act, weight, 0, false, SUBBLOCK_W, h, ACT_W)));
                     }
@@ -620,14 +651,14 @@ private:
     }
 
     // As multiply(), from the planes of F: `base` is where the first output pixel of the core is.
-    template <typename Cfg>
+    template <typename Cfg, typename Wait>
     FORCE_INLINE void multiply_planes(
-        uint32_t base, const FlatGeometry& g, uint32_t row, uint32_t c, uint32_t h, bool first) {
+        uint32_t base, const FlatGeometry& g, uint32_t row, uint32_t c, uint32_t h, bool first, Wait wait) {
 #ifdef ARCH_BLACKHOLE
         const uint32_t half = half_rows<Cfg>(g, row, h);
         tile_regs_acquire();
 #ifdef TRISC_UNPACK
-        unpack_planes<Cfg>(base, g, row, c, h, half, first);
+        unpack_planes<Cfg>(base, g, row, c, h, half, first, wait);
 #endif
 #ifdef TRISC_MATH
         flat_math::start_subblock();
@@ -661,9 +692,16 @@ private:
         return (Cfg::SKIP_FIRST_HALF && k == 0) || (Cfg::SKIP_LAST_HALF && k + 1 == Cfg::Ct);
     }
 #if defined(TRISC_UNPACK) && defined(ARCH_BLACKHOLE)
-    template <typename Cfg>
+    template <typename Cfg, typename Wait>
     FORCE_INLINE void unpack_planes(
-        uint32_t base, const FlatGeometry& g, uint32_t row, uint32_t c, uint32_t h, uint32_t half_rows, bool first) {
+        uint32_t base,
+        const FlatGeometry& g,
+        uint32_t row,
+        uint32_t c,
+        uint32_t h,
+        uint32_t half_rows,
+        bool first,
+        Wait wait) {
         constexpr uint32_t KC = Cfg::KC, SUBBLOCK_W = Cfg::SUBBLOCK_W;
         constexpr uint32_t OUT_W = Cfg::W / Cfg::STRIDE, ROW = flat_planes::ROW_BYTES / 16;
         static constexpr Windows w = windows<Cfg>();
@@ -677,42 +715,53 @@ private:
         } else {
             zeros = cb_start(CB_ACT) + Split<Cfg>::ZEROS / 16;
         }
-        const auto unpack_block = [&]<bool HAS_ROW_ENDS>(
-                                      uint32_t start, uint32_t row_end, bool last) __attribute__((always_inline)) {
-            uint32_t act = rows_down + start;
-            const uint32_t rows = (zeros - act + ROW - 1) / ROW;
-            flat_planes::RowEnds ends{row_end, rows % PlaneSteps<Cfg>::Y_DIM, rows / PlaneSteps<Cfg>::Y_DIM};
-            for (uint32_t k = 0; k < Cfg::Ct; ++k) {
-                if (last && k + 1 == Cfg::Ct) {
-                    wait_for_residual<Cfg>();
-                }
-                // Half a tile: its plane instead of the first one, and the rows of the weights that belong to it.
-                const bool second_half = Cfg::SKIP_FIRST_HALF && k == 0;
-                if (is_half_plane_pair<Cfg>(k)) {
-                    ends.z -= second_half * PlaneSteps<Cfg>::Z_PER_PLANE;
-                    flat_planes::unpack<OUT_W, HAS_ROW_ENDS, false, Cfg::HALF_ROWS>(
-                        act + second_half * (Cfg::PLANE_BYTES / 16),
-                        weights + second_half * (TILE_BYTES / 2 / 16),
-                        h,
-                        SUBBLOCK_W,
-                        ends,
-                        {half_rows});
-                } else {
-                    flat_planes::unpack<OUT_W, HAS_ROW_ENDS, true, Cfg::HALF_ROWS>(
-                        act, weights, h, SUBBLOCK_W, ends, {half_rows});
-                }
-                act += 2 * Cfg::PLANE_BYTES / 16;
-                ends.z -= (2 - second_half) * PlaneSteps<Cfg>::Z_PER_PLANE;
-                weights += KC * (TILE_BYTES / 16);
-            }
-        };
+        const auto unpack_block =
+            [&]<bool HAS_ROW_ENDS>(uint32_t start, uint32_t row_end, bool last, auto wait)
+                __attribute__((always_inline)) {
+                    uint32_t act = rows_down + start;
+                    const uint32_t rows = (zeros - act + ROW - 1) / ROW;
+                    flat_planes::RowEnds ends{row_end, rows % PlaneSteps<Cfg>::Y_DIM, rows / PlaneSteps<Cfg>::Y_DIM};
+                    for (uint32_t k = 0; k < Cfg::Ct; ++k) {
+                        if (last && k + 1 == Cfg::Ct) {
+                            wait_for_residual<Cfg>();
+                        }
+                        // Half a tile: its plane instead of the first one, and the rows of the weights that belong to
+                        // it.
+                        const bool second_half = Cfg::SKIP_FIRST_HALF && k == 0;
+                        if (is_half_plane_pair<Cfg>(k)) {
+                            ends.z -= second_half * PlaneSteps<Cfg>::Z_PER_PLANE;
+                            flat_planes::unpack<OUT_W, HAS_ROW_ENDS, false, Cfg::HALF_ROWS>(
+                                act + second_half * (Cfg::PLANE_BYTES / 16),
+                                weights + second_half * (TILE_BYTES / 2 / 16),
+                                h,
+                                SUBBLOCK_W,
+                                ends,
+                                {half_rows},
+                                wait);
+                        } else {
+                            flat_planes::unpack<OUT_W, HAS_ROW_ENDS, true, Cfg::HALF_ROWS>(
+                                act, weights, h, SUBBLOCK_W, ends, {half_rows}, wait);
+                        }
+                        act += 2 * Cfg::PLANE_BYTES / 16;
+                        ends.z -= (2 - second_half) * PlaneSteps<Cfg>::Z_PER_PLANE;
+                        weights += KC * (TILE_BYTES / 16);
+                    }
+                };
         // Window column -1 leaves the image at the first pixel of a row; column +1 at the last one, but with stride 2
         // that is not the middle of a window.
+        bool waiting = true;
+        const auto wait_once = [&]() __attribute__((always_inline)) {
+            if (waiting) {
+                wait();
+                waiting = false;
+            }
+        };
+        const auto no_wait = []() __attribute__((always_inline)) {};
         for (uint32_t i = 0; i < w.blocks; i += 3) {
-            unpack_block.template operator()<true>(w.start[i], x == 0 ? 0 : OUT_W - x, false);
-            unpack_block.template operator()<false>(w.start[i + 1], 0, false);
+            unpack_block.template operator()<true>(w.start[i], x == 0 ? 0 : OUT_W - x, false, wait_once);
+            unpack_block.template operator()<false>(w.start[i + 1], 0, false, no_wait);
             unpack_block.template operator()<Cfg::STRIDE == 1>(
-                w.start[i + 2], OUT_W - x - 1, first && i + 3 == w.blocks);
+                w.start[i + 2], OUT_W - x - 1, first && i + 3 == w.blocks, no_wait);
         }
     }
 #endif

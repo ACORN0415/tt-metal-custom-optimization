@@ -409,17 +409,18 @@ Conv2dFlatLayout layout_of(const Conv2dFlatStep& step, const Tensor& input) {
 }
 
 // The same for a step whose activations are multiplied from planes: of its rows of faces those of whole tiles, so that
-// both kernels are done at the same time.  The reader also clears the pixels around the image and the zero pixels.
+// both kernels are done at the same time.  The reader also clears the pixels around the image and the zero pixels; the
+// writer needs writer_start clocks for other things.
 uint32_t planes_reader_rows(
     const Conv2dFlatStep& step, const Conv2dFlatLayout& l, const Conv2dFlatLayout::Core& c, uint32_t writer_start) {
     constexpr uint32_t T = tt::constants::TILE_HEIGHT, F = tt::constants::FACE_HEIGHT;
-    // Clocks of the RISC, measured: a row of tiles, one of its tiles, one of their faces; a loop over the planes, and
-    // one of them.
-    constexpr uint32_t ROW = 20, TILE = 12, FACE = 9, CLEAR = 40, PLANE = 9;
+    // Clocks of the RISC, measured: a row of tiles, one of its tiles, one of their faces; the zero pixels; a loop over
+    // the planes, and one of them.
+    constexpr uint32_t ROW = 19, TILE = 8, FACE = 7, ZEROS = 41, CLEAR = 36, PLANE = 7;
     const auto read = [&](uint32_t rows) { return tt::div_up(rows, 2) * (ROW + l.ct * TILE) + rows * 2 * l.ct * FACE; };
     const uint32_t clear = CLEAR + 2 * l.ct * PLANE, pixels = step.input_height * step.input_width;
     const bool top = c.first * F<step.input_width + 1, bottom = c.end * F + step.input_width + 1> pixels;
-    const uint32_t others = clear + (top ? clear : 0) + (bottom ? clear : 0);
+    const uint32_t others = ZEROS + (top ? clear : 0) + (bottom ? clear : 0);
     uint32_t best = 0, least = std::numeric_limits<uint32_t>::max();
     for (uint32_t end = c.v0; end <= c.v0 + c.nv; end = std::max(end + 1, tt::div_up(end + 1, 2) * 2)) {
         const uint32_t rows = end - c.v0, clks = std::max(read(rows) + others, writer_start + read(c.nv - rows));
@@ -468,11 +469,15 @@ uint32_t pairs_reader_pixels(
 // holds them all.  A 3x3 conv cannot start before the last row is there.  A 1x1 conv multiplies them as they come,
 // and the writer has the output to write, too: it takes fewer.
 // The weights of the first step of a program are not sent ahead: at its start the writer is busy with them, if it sends
-// any.
+// any.  The first core's also has to start every other step (starts_step).
 uint32_t reader_rows(
-    const Conv2dFlatStep& step, const Conv2dFlatLayout& l, const Conv2dFlatLayout::Core& c, bool sends_weights) {
+    const Conv2dFlatStep& step,
+    const Conv2dFlatLayout& l,
+    const Conv2dFlatLayout::Core& c,
+    bool sends_weights,
+    bool starts_step) {
     if (l.in_planes) {
-        const uint32_t writer_start = sends_weights ? 480 : 0;  // clocks, measured
+        const uint32_t writer_start = sends_weights ? 480 : starts_step ? 100 : 40;  // clocks, measured
         return step.stride == 1 ? planes_reader_rows(step, l, c, writer_start)
                                 : pairs_reader_pixels(step, l, c, writer_start);
     }
@@ -771,7 +776,7 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
                 c.in,
                 c.group * l.cols,
                 static_cast<uint32_t>(s - begin),
-                reader_rows(step, l, c, k == 0 && c.index < weight_slices(step, l))};
+                reader_rows(step, l, c, k == 0 && c.index < weight_slices(step, l), i == 0)};
             rt.insert(rt.end(), work.begin(), work.end());
             compute_rt.insert(compute_rt.end(), work.begin(), work.end());
             compute_rt.resize(rt.size() - work.size() + FLAT_STEP_RT_ARGS, 0);

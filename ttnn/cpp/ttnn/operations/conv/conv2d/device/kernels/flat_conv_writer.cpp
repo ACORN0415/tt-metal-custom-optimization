@@ -10,46 +10,66 @@
 
 struct Writer {
     const FlatRegion region;
+    // Of the step that comes next.
+    struct {
+        FlatGeometry geometry;
+        uint32_t reader_rows;
+        union {  // the share of the input
+            InputRows rows;
+            FacesToRead faces;  // Config::IN_PLANES, stride 1
+            PairSpan pairs;     // and stride 2
+        };
+    } next;
+
+    // All of a step that can be done before it may start.  There is time for it in the step before, while the compute
+    // kernel multiplies, but not once that one is over.  Nothing may be read between this and begin().
+    template <typename Cfg>
+    __attribute__((noinline)) void prepare(uint32_t step, uint32_t src_wt) {
+        const FlatGeometry g = flat_geometry(step);
+        const uint32_t reader_rows = step_arg(step, ARG_READER_ROWS);
+        next.geometry = g;
+        next.reader_rows = reader_rows;
+        if constexpr (!Cfg::IN_PLANES) {
+            next.rows = input_rows(step, src_wt, reader_rows);
+            begin_read_tiles();
+        } else if constexpr (Cfg::STRIDE == 2) {
+            next.pairs = pair_span<Cfg>(g, region.at<Cfg, CB_F>());
+        } else {
+            next.faces = faces_to_read<Cfg>(step, src_wt, g, region.at<Cfg, CB_F>(), reader_rows, g.nv - reader_rows);
+            begin_read_planes();
+        }
+    }
 
     // Up to where the compute kernel has what it needs.
     template <typename Cfg>
     __attribute__((noinline)) void begin(uint32_t step, uint32_t src_wt) {
-        const FlatGeometry g = flat_geometry(step);
-        const uint32_t reader_rows = step_arg(step, ARG_READER_ROWS);
-        if constexpr (Cfg::IN_PLANES && Cfg::STRIDE == 2) {
-            const PairSpan span = pair_span<Cfg>(g, region.at<Cfg, CB_F>());
+        const FlatGeometry& g = next.geometry;
+        const uint32_t reader_rows = next.reader_rows;
+        if (g.nt == 0) {
             wait_for_step(step);
-            if (g.nt > 0) {
-                read_pairs<Cfg>(step, src_wt, span, reader_rows, ALL_PIXELS);
-                noc_async_read_barrier();
-                push_tiles(CB_READY_WRITER, 1);
-                push_weights<Cfg>(step);
-            }
             return;
+        }
+        if constexpr (!Cfg::IN_PLANES || Cfg::STRIDE != 1) {
+            wait_for_step(step);
         }
         if constexpr (Cfg::IN_PLANES) {
-            const uint32_t f = region.at<Cfg, CB_F>();
-            const FacesToRead faces = faces_to_read<Cfg>(step, src_wt, g, f, reader_rows, g.nv - reader_rows);
-            wait_for_step(step);
-            if (g.nt > 0) {
-                read_planes<Cfg>(faces);
+            if constexpr (Cfg::STRIDE == 2) {
+                read_pairs<Cfg>(step, src_wt, next.pairs, reader_rows, ALL_PIXELS);
                 noc_async_read_barrier();
-                push_weights<Cfg>(step);  // the compute kernel waits for them
+                push_tiles(CB_READY_WRITER, 1);
+            } else {
+                read_planes<Cfg>(next.faces, step);
+                noc_async_read_barrier();
             }
-            return;
-        }
-        // All that can be done before the step may start.
-        const InputRows in = input_rows(step, src_wt, reader_rows);
-        begin_read_tiles();
-        wait_for_step(step);
-        if (g.nt == 0) {
+            push_weights<Cfg>(step);  // the compute kernel waits for them
             return;
         }
         if constexpr (Cfg::KERNEL == 1) {
             push_weights<Cfg>(step);  // it multiplies the first rows as soon as they arrive
         }
         if (reader_rows < g.nv) {
-            read_input_rows<Cfg>(in, g.nv - reader_rows, region.at<Cfg, CB_SRC>() + reader_rows * Cfg::Ct * TILE_BYTES);
+            read_input_rows<Cfg>(
+                next.rows, g.nv - reader_rows, region.at<Cfg, CB_SRC>() + reader_rows * Cfg::Ct * TILE_BYTES);
             noc_async_read_barrier();
             *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_INPUT)) = step + 1;
         }
@@ -276,14 +296,18 @@ private:
 
 void kernel_main() {
     Writer writer;
-    with_part<0>([&]<typename Part>() __attribute__((always_inline)) { writer.send_weights<typename Part::Cfg>(0); });
+    const auto send_weights_and_prepare = [&]<uint32_t STEP>() __attribute__((always_inline)) {
+        with_part<STEP>([&]<typename Part>() __attribute__((always_inline)) {
+            writer.send_weights<typename Part::Cfg>(STEP);
+            writer.prepare<typename Part::Cfg>(STEP, Part::SRC_WT);
+        });
+    };
+    send_weights_and_prepare.operator()<0>();
     for_each_step([&]<uint32_t STEP>() __attribute__((always_inline)) {
         with_part<STEP>([&]<typename Part>()
                             __attribute__((always_inline)) { writer.begin<typename Part::Cfg>(STEP, Part::SRC_WT); });
         if constexpr (STEP + 1 < NUM_STEPS) {
-            with_part<STEP + 1>([&]<typename Part>() __attribute__((always_inline)) {
-                writer.send_weights<typename Part::Cfg>(STEP + 1);
-            });
+            send_weights_and_prepare.template operator()<STEP + 1>();
         }
         with_part<STEP>([&]<typename Part>()
                             __attribute__((always_inline)) { writer.end<typename Part::Cfg>(STEP, Part::DST_WT); });
