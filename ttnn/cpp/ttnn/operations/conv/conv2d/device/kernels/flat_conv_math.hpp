@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// The math thread's part of a subblock, Blackhole only: the MVMULs of llk_math_matmul, but
+// The math thread's part of a subblock: the MVMULs of llk_math_matmul, but
 // - where only the left half of a tile is in use (16 channels), just those of its faces: half as many for the input
 //   channels, half for the output channels;
 // - nothing in between: the last MVMUL of a tile also releases the operand and moves DST on to the next tile;
@@ -10,7 +10,7 @@
 #pragma once
 #include <cstdint>
 
-#if defined(TRISC_MATH) && defined(ARCH_BLACKHOLE)
+#ifdef TRISC_MATH
 namespace flat_math {
 using namespace ckernel;
 

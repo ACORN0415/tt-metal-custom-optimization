@@ -28,7 +28,7 @@ namespace ttnn::prim {
 // window assembly: see kernels/flat_conv_common.hpp.  The cores split the output by tile rows and, for small images,
 // also by channels.  Input, residual and output may be channel windows of wider tensors.  ttnn::conv2d uses this op
 // where it applies (try_conv2d_flat), one step per program, or several in a conv2d sequence
-// (ttnn::begin_conv2d_sequence).
+// (ttnn::begin_conv2d_sequence).  Blackhole only: the kernels program its unpackers, math engine and packer themselves.
 //
 // Or a nearest upsample (kernel == CONV2D_FLAT_UPSAMPLE) of a tile-aligned channel window, so that one between two
 // convs does not split the program (ttnn::upsample_tiled).
@@ -86,7 +86,7 @@ uint32_t conv2d_flat_code(const Conv2dFlatParams& params, const Conv2dFlatInputs
 // L1 of the program: with several steps, two sets of weights.
 uint64_t conv2d_flat_l1_bytes(const Conv2dFlatParams& params, const Conv2dFlatInputs& tensors);
 
-// What the kernels can do on a chip.
+// What the kernels may do for a step.  Each can be turned off by an environment variable.
 struct Conv2dFlatFeatures {
     // While the math engine goes on multiplying, on the pack thread:
     bool packer_activation = false;  // kernels/flat_conv_silu.hpp; not if the math engine adds a residual after it
@@ -94,13 +94,10 @@ struct Conv2dFlatFeatures {
     // Multiply the activations of a 3x3 conv as planes of 16 channels, kernels/flat_conv_planes.hpp, without tilizing
     // them.
     bool planes = false;
-    // Where only half of a tile's channels are in use, multiply just those, kernels/flat_conv_math.hpp.
-    bool half_tiles = false;
     // Split the output between the cores in units of 16 pixels: half a row of tiles.
     bool half_rows = false;
 };
-Conv2dFlatFeatures conv2d_flat_features(
-    tt::ARCH arch, const std::optional<ttnn::operations::unary::UnaryWithParam>& activation);
+Conv2dFlatFeatures conv2d_flat_features(const std::optional<ttnn::operations::unary::UnaryWithParam>& activation);
 
 // How the work is split, and the L1 it takes.
 struct Conv2dFlatLayout {
@@ -149,7 +146,7 @@ struct Conv2dFlatCycles {
     uint64_t multiply = 0;
     uint64_t total() const { return std::max(dram, core) + multiply; }
 };
-Conv2dFlatCycles conv2d_flat_cycles(const Conv2dFlatLayout& layout, tt::ARCH arch);
+Conv2dFlatCycles conv2d_flat_cycles(const Conv2dFlatLayout& layout);
 // Sets the groups and chunk_rows of a conv to those that look fastest on silicon among those that fit, and returns the
 // layout; none if nothing does.  They hold as many activation rows in L1 as fit.  Both from a fixed budget, 3/4 of L1
 // or else all of it, so that they do not depend on what else is allocated; only if the free L1 is even smaller, use

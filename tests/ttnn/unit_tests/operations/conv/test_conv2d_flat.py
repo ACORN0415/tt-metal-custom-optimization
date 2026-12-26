@@ -11,8 +11,12 @@ from contextlib import nullcontext
 import pytest
 import torch
 import ttnn
+from tt_py_test_utils_common.utility_functions import run_for_blackhole
 
-pytestmark = pytest.mark.parametrize("device_params", [{"l1_small_size": 32768}], indirect=True)
+pytestmark = [
+    pytest.mark.parametrize("device_params", [{"l1_small_size": 32768}], indirect=True),
+    run_for_blackhole("conv2d_flat's kernels are for Blackhole"),
+]
 SILU = ttnn.UnaryWithParam(ttnn.UnaryOpType.SILU)
 
 
@@ -168,8 +172,6 @@ def test_flat_activation_is_bit_identical_to_the_unary_op(device, monkeypatch, h
 @pytest.mark.parametrize("activation", [None, SILU, ttnn.UnaryWithParam(ttnn.UnaryOpType.RELU)])
 def test_flat_residual_is_added_with_one_rounding(device, h, c, k, kernel, activation):
     # The packer adds the output to the residual in L1: the exact sum, rounded to nearest, ties to even.
-    if ttnn.device.is_wormhole_b0(device):
-        pytest.skip("the math engine adds it")
     torch.manual_seed(0)
     conv = Conv(device, h, h, c, k, activation=activation, kernel=kernel)
     x, r = _to_device(torch.randn(1, 1, h * h, c), device), torch.randn(1, 1, h * h, k).bfloat16()
@@ -211,8 +213,6 @@ def test_flat_residual_is_added_with_one_rounding(device, h, c, k, kernel, activ
     ],
 )
 def test_flat_planes_match_the_tilized_activations(device, monkeypatch, h, w, c, k, stride):
-    if ttnn.device.is_wormhole_b0(device):
-        pytest.skip("always tilized")
     torch.manual_seed(0)
     conv = Conv(device, h, w, c, k, stride=stride)
     # From another conv, whose bias is what the padding of the last tiles holds then.
@@ -359,7 +359,7 @@ def test_flat_default_fidelity(device, monkeypatch, c, k, kernel, positive):
 
     default, hifi4 = run(), run(ttnn.MathFidelity.HiFi4)
     assert conv.kernel == 1 or conv.ran_flat()
-    assert torch.equal(default, run(ttnn.MathFidelity.HiFi4 if ttnn.device.is_wormhole_b0(device) else ttnn.MathFidelity.HiFi2))
+    assert torch.equal(default, run(ttnn.MathFidelity.HiFi2))
     assert error(default) <= (1.05 * error(hifi4) if c * kernel**2 > 128 else 0.006)
     monkeypatch.setenv("TT_CONV_FLAT_FIDELITY", "4")
     assert torch.equal(run(), hifi4)
@@ -380,7 +380,7 @@ def test_flat_silu_of_every_bfloat16(device, monkeypatch, residual):
     golden = x * torch.sigmoid(x)
     ulp = 2.0 ** (golden.abs().clamp(min=2.0**-126).log2().floor() - 7)
     error = ((ttnn.to_torch(y).double().flatten() - golden) / ulp).abs()
-    assert error.max() <= (1 if ttnn.device.is_wormhole_b0(device) else 2)
+    assert error.max() <= 2
 
 
 @pytest.mark.parametrize("operation", ["min", "topk", "sort"])
@@ -480,8 +480,6 @@ def test_flat_residual_is_the_output(device):
 def test_flat_in_chunks(device, monkeypatch, planes, residual):
     # Little free L1: the activations of a core are tilized and multiplied a few tile rows at a time.  From planes, which
     # take less L1, they are multiplied so only when the output does not fit.
-    if planes and ttnn.device.is_wormhole_b0(device):
-        pytest.skip("always tilized")
     monkeypatch.setenv("TT_CONV_FLAT_PLANES", str(int(planes)))
     torch.manual_seed(0)
     grid = device.compute_with_storage_grid_size()

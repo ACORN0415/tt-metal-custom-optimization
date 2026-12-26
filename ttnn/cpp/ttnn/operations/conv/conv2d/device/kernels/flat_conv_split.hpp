@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// A 3x3 conv with stride 2 from planes of 16 channels (Config::IN_PLANES), Blackhole only.  Its windows touch every
+// A 3x3 conv with stride 2 from planes of 16 channels (Config::IN_PLANES).  Its windows touch every
 // other pixel, but the unpacker takes consecutive ones (flat_conv_planes.hpp).  So the compute kernel first splits the
 // input into four images of the size of the output, by whether the row and the column of a pixel are even or odd.  With
 // p an output pixel and OW the width of the output, the windows find in them, as with stride 1,
@@ -51,7 +51,7 @@ struct Split {
     static_assert(STREAM_TILES < Cfg::template CB_TILES<CB_ACT>);
 };
 
-#if defined(COMPILE_FOR_TRISC) && defined(ARCH_BLACKHOLE)
+#ifdef COMPILE_FOR_TRISC
 namespace flat_split {
 using namespace ckernel;
 constexpr uint32_t DST_FACES = 32;  // of half of DST

@@ -1410,13 +1410,19 @@ struct FlatStepTensors {
     ttnn::Tensor output;
 };
 
-// The compute config of flat convs whose caller gives none: HiFi2 on Blackhole, where the other convs have HiFi4.  The
+// Whether ttnn::prim::conv2d_flat can run there, and may.  TT_CONV_FLAT=0 turns it off.
+bool runs_flat_convs(MeshDevice* device) {
+    const char* env = std::getenv("TT_CONV_FLAT");
+    return device->arch() == tt::ARCH::BLACKHOLE && (env == nullptr || std::string_view(env) != "0");
+}
+
+// The compute config of flat convs whose caller gives none: HiFi2, where the other convs on Blackhole have HiFi4.  The
 // two fidelity phases left out only add the lowest mantissa bit of the bf16 activations.  But every phase also rounds
 // the sum in the 16-bit DST once more, so a conv that sums up many products gets no more exact with four phases, and
 // takes twice as long.  TT_CONV_FLAT_FIDELITY=4: HiFi4.
 DeviceComputeKernelConfig flat_default_compute_config(MeshDevice* device) {
     const char* env = std::getenv("TT_CONV_FLAT_FIDELITY");
-    if (device->arch() != tt::ARCH::BLACKHOLE || (env != nullptr && std::string_view(env) == "4")) {
+    if (env != nullptr && std::string_view(env) == "4") {
         return get_conv_default_compute_kernel_config(device, DataType::BFLOAT16, DataType::BFLOAT16);
     }
     return init_device_compute_kernel_config(
@@ -1499,8 +1505,8 @@ bool try_upsample_flat(
                !t.memory_config().is_sharded() && t.logical_shape().rank() == 4 && t.logical_shape()[0] == 1 &&
                t.logical_shape()[1] == 1;
     };
-    if (!flat_tensor(input) || !flat_tensor(output) || channels == 0 || channels % T != 0 ||
-        input_channel_offset % T != 0 || output_channel_offset % T != 0 ||
+    if (!flat_tensor(input) || !runs_flat_convs(input.device()) || !flat_tensor(output) || channels == 0 ||
+        channels % T != 0 || input_channel_offset % T != 0 || output_channel_offset % T != 0 ||
         flat_windows_overlap(
             input,
             input_channel_offset,
@@ -1557,7 +1563,7 @@ bool is_flat_conv_bias(const ttnn::Tensor& b, uint32_t out_channels) {
 
 // Runs the conv as ttnn::prim::conv2d_flat if it is one that op covers: 1x1, or 3x3 with padding 1, stride 1 or 2 and
 // one image; bf16 DRAM-interleaved TILE in and out, no sharding wishes, weights and bias on the host or prepared by an
-// earlier such call.  TT_CONV_FLAT=0 disables.
+// earlier such call.
 std::optional<FlatConvResult> try_conv2d_flat(
     const ttnn::Tensor& input,
     const ttnn::Tensor& weights,
@@ -1583,8 +1589,7 @@ std::optional<FlatConvResult> try_conv2d_flat(
     uint32_t output_channel_offset,
     uint32_t input_channel_offset,
     uint32_t residual_channel_offset) {
-    const char* env = std::getenv("TT_CONV_FLAT");
-    if (env != nullptr && std::string_view(env) == "0") {
+    if (!runs_flat_convs(device)) {
         return std::nullopt;
     }
     auto flat_tensor = [](const ttnn::Tensor& t, uint32_t rows, uint32_t channels_end) {

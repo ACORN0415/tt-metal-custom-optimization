@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Activations as planes of 16 channels, Blackhole only: 32 bytes per pixel, pixels in raster order, one plane after the
+// Activations as planes of 16 channels: 32 bytes per pixel, pixels in raster order, one plane after the
 // other.  Any 32 consecutive pixels of a plane, wherever they start, are the left or the right half of an activation
 // tile.  So the unpacker takes the activations of a 3x3 conv out of F (flat_conv_common.hpp) by itself, a plane of a
 // tile per instruction, and nobody has to untilize or tilize them.  Where the window leaves the image at a row end, it

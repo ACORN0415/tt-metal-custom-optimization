@@ -5,12 +5,11 @@
 # A conv2d sequence on a device opened with a larger kernel config buffer (test_conv2d_flat.py has all other tests).
 import pytest
 
-import ttnn
 from tests.ttnn.unit_tests.operations.conv.test_conv2d_flat import SILU, run_sequence_of_large_kernels
+from tt_py_test_utils_common.utility_functions import run_for_blackhole
 
 
+@run_for_blackhole("conv2d_flat's kernels are for Blackhole")
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 32768, "worker_l1_size": 1_300_000}], indirect=True)
 def test_sequence_of_large_kernels(device):
-    programs = run_sequence_of_large_kernels(device, SILU)
-    if not ttnn.device.is_wormhole_b0(device):  # the reader's 16 KB of IRAM are the limit there
-        assert programs == 1
+    assert run_sequence_of_large_kernels(device, SILU) == 1

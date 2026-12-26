@@ -33,9 +33,9 @@ constexpr uint32_t FLAT_MAX_WEIGHT_SLICES = 8;  // MAX_WEIGHT_SLICES in kernels/
 constexpr uint32_t FLAT_MOST_TILE_PITCH = 255;  // MOST_PITCH in kernels/flat_conv_planes.hpp
 
 // kernels/flat_conv_silu.hpp instead of the LLK's SiLU.  TT_CONV_FLAT_SILU=0 turns it off.
-bool own_silu(tt::ARCH arch) {
+bool own_silu() {
     const char* env = std::getenv("TT_CONV_FLAT_SILU");
-    return arch == tt::ARCH::BLACKHOLE && (env == nullptr || std::string(env) != "0");
+    return env == nullptr || std::string(env) != "0";
 }
 
 // Clocks of it for a tile half (16 rows of 32 values): 11 a row, or 14 and the stalls between dependent instructions
@@ -46,21 +46,21 @@ uint64_t silu_half_clks() {
 }
 
 // 3x3 convs without an activation matrix.  TT_CONV_FLAT_PLANES=0 turns it off.
-bool multiply_planes(tt::ARCH arch) {
+bool multiply_planes() {
     const char* env = std::getenv("TT_CONV_FLAT_PLANES");
-    return arch == tt::ARCH::BLACKHOLE && (env == nullptr || std::string(env) != "0");
+    return env == nullptr || std::string(env) != "0";
 }
 
 // Residuals through the packer's L1 accumulation instead of the math engine.  TT_CONV_FLAT_L1_ACC=0 turns it off.
-bool accumulate_residual(tt::ARCH arch) {
+bool accumulate_residual() {
     const char* env = std::getenv("TT_CONV_FLAT_L1_ACC");
-    return arch == tt::ARCH::BLACKHOLE && (env == nullptr || std::string(env) != "0");
+    return env == nullptr || std::string(env) != "0";
 }
 
 // TT_CONV_FLAT_HALF_ROWS=0 turns it off.
-bool split_tile_rows(tt::ARCH arch) {
+bool split_tile_rows() {
     const char* env = std::getenv("TT_CONV_FLAT_HALF_ROWS");
-    return arch == tt::ARCH::BLACKHOLE && (env == nullptr || std::string(env) != "0");
+    return env == nullptr || std::string(env) != "0";
 }
 
 // What there is to multiply for a step, in tile halves (16 channels): in_halves of activations for every output tile,
@@ -221,19 +221,16 @@ Conv2dFlatLayout conv2d_flat_layout(CoreCoord grid, const Conv2dFlatStep& step, 
     // subblocks per core, so that reading, multiplying and writing overlap.
     const uint32_t first_channel = input_channel_offset % tt::constants::TILE_WIDTH;
     const uint32_t out_halves = tt::div_up(out_channels, tt::constants::FACE_WIDTH);
-    uint32_t in_halves = 2 * l.ct, core_out_halves = 2 * l.cols;
-    if (features.half_tiles) {
-        in_halves = tt::div_up(first_channel + in_channels, tt::constants::FACE_WIDTH);
-        if (features.planes && kernel == 3) {
-            in_halves -= first_channel / tt::constants::FACE_WIDTH;
-        }
-        core_out_halves = std::min(core_out_halves, out_halves);
+    // Where only half of a tile's channels are in use, just those are multiplied (kernels/flat_conv_math.hpp).
+    uint32_t in_halves = tt::div_up(first_channel + in_channels, tt::constants::FACE_WIDTH);
+    if (features.planes && kernel == 3) {
+        in_halves -= first_channel / tt::constants::FACE_WIDTH;
     }
     constexpr uint32_t READ_ROWS = 4;
     const uint32_t most_h = std::min(l.chunk_rows, kernel == 1 && l.rows > READ_ROWS ? tt::div_up(l.rows, 4) : l.rows);
     const Multiplication work{
         kernel * kernel * in_halves,
-        core_out_halves,
+        std::min(2 * l.cols, out_halves),
         packer_activation ? tt::div_up(out_halves, l.groups) : 0,
         step.fidelity_phases};
     const bool any_order = kernel == 3 && features.planes;  // SubblockRows in kernels/flat_conv_args.hpp
@@ -370,21 +367,18 @@ Conv2dFlatLayout conv2d_flat_layout(CoreCoord grid, const Conv2dFlatStep& step, 
     return l;
 }
 
-Conv2dFlatFeatures conv2d_flat_features(
-    tt::ARCH arch, const std::optional<ttnn::operations::unary::UnaryWithParam>& activation) {
+Conv2dFlatFeatures conv2d_flat_features(const std::optional<ttnn::operations::unary::UnaryWithParam>& activation) {
     return {
-        .packer_activation = activation.has_value() &&
-                             activation->op_type == ttnn::operations::unary::UnaryOpType::SILU && own_silu(arch),
-        .packer_residual = accumulate_residual(arch),
-        .planes = multiply_planes(arch),
-        .half_tiles = arch == tt::ARCH::BLACKHOLE,
-        .half_rows = split_tile_rows(arch)};
+        .packer_activation =
+            activation.has_value() && activation->op_type == ttnn::operations::unary::UnaryOpType::SILU && own_silu(),
+        .packer_residual = accumulate_residual(),
+        .planes = multiply_planes(),
+        .half_rows = split_tile_rows()};
 }
 
-Conv2dFlatCycles conv2d_flat_cycles(const Conv2dFlatLayout& l, tt::ARCH arch) {
+Conv2dFlatCycles conv2d_flat_cycles(const Conv2dFlatLayout& l) {
     // Peak DRAM bytes per clock of the chip, one tile through a core's NoC port, one DRAM round trip.
-    const uint64_t dram_bytes_per_clk = arch == tt::ARCH::BLACKHOLE ? 380 : 288;
-    constexpr uint64_t TILE_CLKS = 32, ROUND_TRIP_CLKS = 700, READ_ROWS = 4;
+    constexpr uint64_t DRAM_BYTES_PER_CLK = 380, TILE_CLKS = 32, ROUND_TRIP_CLKS = 700, READ_ROWS = 4;
     uint64_t rows_read = 0, most_rows_read = 0;
     for (const auto& c : l.cores) {
         const uint32_t tile_rows = l.in_planes ? tt::div_up(c.nv, 2) : c.nv;
@@ -392,7 +386,7 @@ Conv2dFlatCycles conv2d_flat_cycles(const Conv2dFlatLayout& l, tt::ARCH arch) {
         most_rows_read = std::max<uint64_t>(most_rows_read, tile_rows);
     }
     return {
-        .dram = rows_read * l.ct * FLAT_TILE_BYTES / dram_bytes_per_clk,
+        .dram = rows_read * l.ct * FLAT_TILE_BYTES / DRAM_BYTES_PER_CLK,
         .core = tt::div_up(most_rows_read, READ_ROWS) * ROUND_TRIP_CLKS + most_rows_read * l.ct * TILE_CLKS,
         .multiply = l.multiply_clks};
 }
@@ -400,7 +394,7 @@ Conv2dFlatCycles conv2d_flat_cycles(const Conv2dFlatLayout& l, tt::ARCH arch) {
 std::optional<Conv2dFlatLayout> conv2d_flat_choose_layout(
     tt::tt_metal::distributed::MeshDevice* device, Conv2dFlatStep& step, uint64_t l1_size, uint64_t l1_free) {
     const CoreCoord grid = device->compute_with_storage_grid_size();
-    const auto features = conv2d_flat_features(device->arch(), step.activation);
+    const auto features = conv2d_flat_features(step.activation);
     auto fitting_layout = [&](uint32_t groups, uint64_t budget) {
         step.groups = groups;
         step.chunk_rows = 0;
@@ -422,7 +416,7 @@ std::optional<Conv2dFlatLayout> conv2d_flat_choose_layout(
             }
             auto l = fitting_layout(groups, budget);
             if (l.has_value()) {
-                const uint64_t cycles = conv2d_flat_cycles(*l, device->arch()).total();
+                const uint64_t cycles = conv2d_flat_cycles(*l).total();
                 if (!best.has_value() || cycles < best_cycles) {
                     best = std::move(l);
                     best_cycles = cycles;
@@ -448,8 +442,7 @@ constexpr uint32_t NUM_FLAT_CBS = 9;  // FlatCb in kernels/flat_conv_args.hpp
 
 Conv2dFlatLayout layout_of(const Conv2dFlatStep& step, const Tensor& input) {
     const auto* device = input.device();
-    return conv2d_flat_layout(
-        device->compute_with_storage_grid_size(), step, conv2d_flat_features(device->arch(), step.activation));
+    return conv2d_flat_layout(device->compute_with_storage_grid_size(), step, conv2d_flat_features(step.activation));
 }
 
 // The same for a step whose activations are multiplied from planes: of its rows of faces those of whole tiles, so that
@@ -635,9 +628,6 @@ uint64_t conv2d_flat_l1_bytes(const Conv2dFlatParams& params, const Conv2dFlatIn
 constexpr uint32_t FLAT_CODE_UNIT_BYTES = 3840;
 
 uint32_t conv2d_flat_max_code(tt::tt_metal::distributed::MeshDevice* device) {
-    if (device->arch() == tt::ARCH::WORMHOLE_B0) {
-        return 8;  // the reader must fit in its 16 KB of IRAM
-    }
     // From the start of the kernel config buffer to that of the L1 the allocator has.
     const uint64_t buffer =
         device->allocator()->get_base_allocator_addr(HalMemType::L1) +
@@ -752,7 +742,7 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
     std::map<std::string, std::string> defines;
     for (const auto& step : args.steps) {
         if (step.activation.has_value()) {
-            if (step.activation->op_type == ttnn::operations::unary::UnaryOpType::SILU && own_silu(device->arch())) {
+            if (step.activation->op_type == ttnn::operations::unary::UnaryOpType::SILU && own_silu()) {
                 defines["FLAT_SILU"] = "1";
             } else {
                 defines = ttnn::operations::unary::utils::get_defines(

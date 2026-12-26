@@ -100,8 +100,8 @@ public:
         choices_(steps.size(), std::vector<std::optional<Choice>>(grid_rows_ + 1)) {
         for (const auto& step : steps) {
             const auto l = conv2d_flat_layout(
-                device->compute_with_storage_grid_size(), step, conv2d_flat_features(device->arch(), step.activation));
-            alone_.push_back(step_clks + (is_conv(step) ? conv2d_flat_cycles(l, device->arch()).total() : 0));
+                device->compute_with_storage_grid_size(), step, conv2d_flat_features(step.activation));
+            alone_.push_back(step_clks + (is_conv(step) ? conv2d_flat_cycles(l).total() : 0));
         }
     }
 
@@ -244,7 +244,7 @@ private:
                 *c = {
                     step.groups,
                     step.chunk_rows,
-                    conv2d_flat_cycles(*l, device_->arch()),
+                    conv2d_flat_cycles(*l),
                     l->weights_bytes(),
                     l->l1_bytes - l->weights_bytes()};
             }
@@ -273,7 +273,7 @@ private:
             s.rows[slowest] += more;
             left -= more;
         }
-        uint64_t dram = 0;                           // they read at the same time
+        uint64_t dram = 0;                            // they read at the same time
         uint64_t weights_bytes = 0, other_bytes = 0;  // every core has room for any of them
         for (size_t p = 0; p < parts.size(); ++p) {
             const Choice& c = choice(parts[p], s.rows[p]);

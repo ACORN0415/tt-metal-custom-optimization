@@ -6,7 +6,7 @@
 // of the images of flat_conv_common.hpp by moving the read pointer of cb_f (neither with Config::IN_PLANES, see
 // flat_conv_planes.hpp); multiply by the weights; bias (a full tile per column, every row the same), activation and
 // residual are applied in DST.  A 1x1 conv only has the second half: its activation matrix is the input, pushed tile
-// row by tile row by the reader.
+// row by tile row by the reader.  Blackhole only.
 #include <cstdint>
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/compute_kernel_hw_startup.h"
@@ -16,11 +16,9 @@
 #include "api/compute/tilize.h"
 #include "ttnn/cpp/ttnn/kernel_lib/untilize_helpers.hpp"
 #include "ttnn/cpp/ttnn/operations/conv/conv2d/device/kernels/flat_conv_args.hpp"
-#ifdef ARCH_BLACKHOLE
 #include "ttnn/cpp/ttnn/operations/conv/conv2d/device/kernels/flat_conv_math.hpp"
 #include "ttnn/cpp/ttnn/operations/conv/conv2d/device/kernels/flat_conv_planes.hpp"
 #include "ttnn/cpp/ttnn/operations/conv/conv2d/device/kernels/flat_conv_split.hpp"
-#endif
 #ifdef FLAT_SILU
 #include "ttnn/cpp/ttnn/operations/conv/conv2d/device/kernels/flat_conv_silu.hpp"
 #elif defined(SFPU_OP_INIT_ACTIVATION)
@@ -78,6 +76,9 @@ private:
             return;
         }
         set_up_circular_buffers<Cfg>(region, step);
+        if constexpr (!Cfg::HOLDS_OUTPUT) {
+            PACK((wait_until_empty(CB_OUT)));
+        }
         if constexpr (Cfg::HAS_ACTIVATION || Cfg::OUT_HALVES % 2 == 1) {
             out_halves = static_cast<int32_t>(Cfg::OUT_HALVES - 2 * step_arg(step, ARG_K0));
             const uint32_t end = Cfg::HALF_ROWS && 16 * g.end < Cfg::OUT_PIXELS ? 16 * g.end : Cfg::OUT_PIXELS;
@@ -169,11 +170,9 @@ private:
         if constexpr (ADDS_RESIDUAL<Cfg>) {
             cb_pop_front(CB_RESIDUAL, RESIDUAL_TILES);
         }
-#ifdef ARCH_BLACKHOLE
         if constexpr (Cfg::IN_PLANES || UNPACKS_TILES<Cfg>) {
             UNPACK((flat_planes::end_products()));
         }
-#endif
         if constexpr (Cfg::IN_PLANES && Cfg::STRIDE == 1) {
             cb_pop_front(CB_READY_READER, 1);
             cb_pop_front(CB_READY_WRITER, 1);
@@ -181,7 +180,7 @@ private:
             cb_pop_front(CB_ACT, Split<Cfg>::STREAM_TILES);
         }
     }
-#if defined(TRISC_UNPACK) && defined(ARCH_BLACKHOLE)
+#ifdef TRISC_UNPACK
     template <typename Cfg>
     using PlaneSteps = flat_planes::Steps<Cfg::PLANE_BYTES>;
 #endif
@@ -196,12 +195,20 @@ private:
     static constexpr uint32_t act_width() {
         return Cfg::KERNEL * window_row_width<Cfg>();
     }
-#ifdef ARCH_BLACKHOLE
     // Activation tiles by flat_planes::unpack_tiles, not by the LLK.
     template <typename Cfg>
     static constexpr bool UNPACKS_TILES = !Cfg::IN_PLANES && act_width<Cfg>() <= flat_planes::MOST_PITCH;
-#endif
 
+#ifdef TRISC_PACK
+    // The pack thread gets to a step while the writer still sends the last output of the one before.  With more tiles
+    // of it in the CB than that holds from now on, cb_reserve_back would take the free space for a very large one, and
+    // the second chunk of the step could overwrite the first.
+    static FORCE_INLINE void wait_until_empty(uint32_t cb) {
+        const uint32_t acked = reinterpret_cast<uint32_t>(get_cb_tiles_acked_ptr(cb));
+        while (static_cast<uint16_t>(reg_read(acked)) != get_local_cb_interface(cb).tiles_received) {
+        }
+    }
+#endif
     static FORCE_INLINE uint32_t cb_start(uint32_t cb) {
         return get_local_cb_interface(cb).fifo_limit - get_local_cb_interface(cb).fifo_size;
     }
@@ -323,7 +330,6 @@ private:
     // wait for CB_ACT.
     template <typename Cfg>
     FORCE_INLINE void split_input() {
-#ifdef ARCH_BLACKHOLE
         using S = Split<Cfg>;
         finish_operation();
         UNPACK((flat_split::init_unpack<Cfg>()));
@@ -347,7 +353,6 @@ private:
             tile_regs_release();
             cb_push_back(CB_ACT, n);
         }
-#endif
     }
 
     // Returns (on the unpacker) the address, in 16-byte units, of the first output pixel's stick at window position
@@ -521,17 +526,11 @@ private:
     }
 
     // Whether nothing between the products of two subblocks undoes init_multiply().
-#ifdef ARCH_BLACKHOLE
     template <typename Cfg>
     static constexpr bool KEEPS_SET_UP = !ADDS_RESIDUAL<Cfg> && (!Cfg::HAS_ACTIVATION || OWN_ACTIVATION);
-#else
-    template <typename Cfg>
-    static constexpr bool KEEPS_SET_UP = false;
-#endif
     template <typename Cfg>
     static FORCE_INLINE void init_multiply(uint32_t h) {
         constexpr uint32_t ACT = Cfg::KERNEL == 1 ? CB_SRC : CB_ACT;
-#ifdef ARCH_BLACKHOLE
         MATH((flat_math::init<Cfg::SUBBLOCK_W, Cfg::IN_PLANES>(h)));
         // The tilizers use the replay buffer too, and activations of the LLK, or the compiler for them, all of it.
         MATH((flat_math::record()));
@@ -542,14 +541,10 @@ private:
         } else {
             UNPACK((matmul_block_init(ACT, CB_WEIGHTS, false, Cfg::SUBBLOCK_W, h, act_width<Cfg>())));
         }
-#else
-        matmul_block_init(ACT, CB_WEIGHTS, false, Cfg::SUBBLOCK_W, h, act_width<Cfg>());
-#endif
     }
     // The same after init_multiply() for subblocks of another height.
     template <typename Cfg>
     static FORCE_INLINE void set_rows(uint32_t h) {
-#ifdef ARCH_BLACKHOLE
         if constexpr (Cfg::IN_PLANES || UNPACKS_TILES<Cfg>) {
             MATH((flat_math::set_rows<Cfg::SUBBLOCK_W>(h)));
             if constexpr (Cfg::IN_PLANES) {
@@ -557,7 +552,6 @@ private:
             }
             return;
         }
-#endif
         init_multiply<Cfg>(h);
     }
     // The packer adds the output to the residual in CB_OUT, so this chunk's must be there.  It cannot begin before the
@@ -580,16 +574,13 @@ private:
     template <typename Cfg>
     FORCE_INLINE void add_bias(
         [[maybe_unused]] uint32_t c, [[maybe_unused]] uint32_t h, [[maybe_unused]] uint32_t half_rows) {
-#ifdef ARCH_BLACKHOLE
         if constexpr (Cfg::HAS_BIAS) {
             UNPACK((flat_planes::unpack_bias(
                 get_local_cb_interface(CB_BIAS).fifo_rd_ptr + c * (TILE_BYTES / 16), h, Cfg::SUBBLOCK_W)));
             MATH((flat_math::add_bias<Cfg::SUBBLOCK_W, Cfg::IN_PLANES, Cfg::OUT_HALVES % 2 == 1, Cfg::HALF_ROWS>(
                 h, static_cast<int32_t>(2 * (c + Cfg::SUBBLOCK_W)) > out_halves, half_rows)));
         }
-#endif
     }
-#ifdef ARCH_BLACKHOLE
     // On the math thread: the product of h activation tiles by SUBBLOCK_W weight tiles, for the output columns from c
     // on.  WHOLE_INPUT: otherwise only the left half of the activation tiles is in use.
     template <typename Cfg, bool WHOLE_INPUT>
@@ -599,7 +590,6 @@ private:
         MATH((flat_math::multiply<SUBBLOCK_W, WHOLE_INPUT, Cfg::OUT_HALVES % 2 == 1, Cfg::HALF_ROWS>(
             h, half_of_last_column, half_rows)));
     }
-#endif
     // One output subblock: h rows from activation row r (row `row` of the core's output) on, columns
     // [c, c + SUBBLOCK_W).
     template <typename Cfg, typename Wait>
@@ -610,9 +600,7 @@ private:
         constexpr uint32_t ACT = Cfg::KERNEL == 1 ? CB_SRC : CB_ACT;
         constexpr uint32_t UNUSED = Cfg::STRIDE == 1 ? 0 : Cfg::Ct;
         tile_regs_acquire();
-#ifdef ARCH_BLACKHOLE
         MATH((flat_math::start_subblock()));
-#endif
         const uint32_t half = half_rows<Cfg>(g, row, h);
         const bool from_lower_half = Cfg::HALF_ROWS && row == 0 && g.from_lower_half();
         [[maybe_unused]] uint32_t weight = c;
@@ -626,10 +614,7 @@ private:
                 waiting = false;
             }
         };
-#ifdef ARCH_BLACKHOLE
-        if constexpr (!UNPACKS_TILES<Cfg>)
-#endif
-        {
+        if constexpr (!UNPACKS_TILES<Cfg>) {
             wait();
         }
         for (uint32_t y = 0; y < Cfg::KERNEL; ++y) {
@@ -638,7 +623,6 @@ private:
                     wait_for_residual<Cfg>();
                 }
                 [[maybe_unused]] const uint32_t act = r * ACT_W + y * WINDOW_ROW_W + k;
-#ifdef ARCH_BLACKHOLE
                 const auto multiply_tile = [&]<bool WHOLE_INPUT>() __attribute__((always_inline)) {
                     if constexpr (UNPACKS_TILES<Cfg>) {
                         constexpr uint32_t TILE = TILE_BYTES / 16;
@@ -660,9 +644,6 @@ private:
                 } else {
                     multiply_tile.template operator()<true>();
                 }
-#else
-                matmul_block(ACT, CB_WEIGHTS, act, weight, 0, false, SUBBLOCK_W, h, ACT_W);
-#endif
             }
         }
         add_bias<Cfg>(c, h, half);
@@ -675,7 +656,6 @@ private:
     template <typename Cfg, typename Wait>
     FORCE_INLINE void multiply_planes(
         uint32_t base, const FlatGeometry& g, uint32_t row, uint32_t c, uint32_t h, bool first, Wait wait) {
-#ifdef ARCH_BLACKHOLE
         const uint32_t half = half_rows<Cfg>(g, row, h);
         tile_regs_acquire();
 #ifdef TRISC_UNPACK
@@ -705,14 +685,13 @@ private:
                 Cfg::HAS_BIAS,
                 Cfg::HAS_ACTIVATION,
                 ADDS_RESIDUAL<Cfg>});
-#endif
     }
     // Of the two planes of input tile column k only one is in the channel window.
     template <typename Cfg>
     static constexpr bool is_half_plane_pair(uint32_t k) {
         return (Cfg::SKIP_FIRST_HALF && k == 0) || (Cfg::SKIP_LAST_HALF && k + 1 == Cfg::Ct);
     }
-#if defined(TRISC_UNPACK) && defined(ARCH_BLACKHOLE)
+#ifdef TRISC_UNPACK
     template <typename Cfg, typename Wait>
     FORCE_INLINE void unpack_planes(
         uint32_t base,
@@ -817,15 +796,6 @@ private:
     // engine multiplies the next subblock, unless a residual has to be added to its result here.
     __attribute__((noinline)) void finish_subblock(const Subblock& s) {
         const uint32_t tiles = s.h * s.w;
-#ifndef ARCH_BLACKHOLE
-        if (s.has_bias) {
-            add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(CB_BIAS);
-            for (uint32_t i = 0, j = 0; i < tiles; ++i) {
-                add_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(CB_BIAS, s.column + j, i);
-                j = j + 1 == s.w ? 0 : j + 1;
-            }
-        }
-#endif
 #ifdef FLAT_SILU
         if (s.has_activation && s.adds_residual) {
             MATH((TTI_STALLWAIT(p_stall::STALL_SFPU, p_stall::MATH)));
@@ -836,18 +806,14 @@ private:
         }
 #elif defined(SFPU_OP_INIT_ACTIVATION)
         if (s.has_activation) {
-#ifdef ARCH_BLACKHOLE
             SFPU_OP_INIT_ACTIVATION  // it may have recorded something where flat_math::record() has since
-#endif
                 for (uint32_t i = 0; i < tiles; ++i) {
                 SFPU_OP_FUNC_ACTIVATION
             }
         }
 #endif
         if (s.adds_residual) {
-#ifdef ARCH_BLACKHOLE
             UNPACK((flat_planes::end_products()));
-#endif
             add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(CB_RESIDUAL);
             for (uint32_t i = 0, idst = 0, row = s.row * s.kc + s.column; i < s.h; ++i, row += s.kc) {
                 for (uint32_t j = 0; j < s.w; ++j, ++idst) {
@@ -878,9 +844,7 @@ private:
 void kernel_main() {
     init_circular_buffers();
     compute_kernel_hw_startup(CB_SRC, CB_F);  // every CB holds bf16 tiles: once is enough
-#ifdef ARCH_BLACKHOLE
     MATH((flat_math::init_once()));
-#endif
 #ifdef FLAT_SILU
     MATH((flat_silu::load_constants()));
 #ifndef DISABLE_SFPLOADMACRO

@@ -243,7 +243,7 @@ private:
 
 // The compute kernel's view of the circular buffers for a step.  (The data-movement kernels only use their counters and
 // take the addresses from FlatRegion.)  The counters carry on: at the end of a step everything that was pushed has
-// been popped.
+// been popped.  (The pack thread may be ahead of that, see Compute::wait_until_empty().)
 #ifdef COMPILE_FOR_TRISC
 #if COMPILE_FOR_TRISC == 1  // the math RISC has no use for them
 FORCE_INLINE uint32_t cb_region_start() { return 0; }

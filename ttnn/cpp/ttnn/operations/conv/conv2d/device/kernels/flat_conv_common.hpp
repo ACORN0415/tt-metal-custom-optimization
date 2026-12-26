@@ -16,7 +16,7 @@
 //             ones; window columns 0, +1 are the pair itself and -1 the second pixel of the pair before it, read
 //             from a copy with the last pair of every row zeroed (four images: even, even-, odd, odd-).
 // F is the core's own span of the input tile rows, read from DRAM and untilized here: no halo exchange.
-// With Config::IN_PLANES (Blackhole) nothing is untilized, copied or tilized: F consists of planes of 16 channels, of
+// With Config::IN_PLANES nothing is untilized, copied or tilized: F consists of planes of 16 channels, of
 // which a face of an input tile is 16 consecutive pixels.  The data-movement kernels read the faces from DRAM to where
 // they belong, and the activations are multiplied from there (flat_conv_planes.hpp), with stride 2 after another step
 // (flat_conv_split.hpp).

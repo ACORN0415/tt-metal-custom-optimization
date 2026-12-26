@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// SiLU of whole bf16 DST tiles, Blackhole only: 32 values in 11 clocks of the SFPU, or 14 instructions without
+// SiLU of whole bf16 DST tiles: 32 values in 11 clocks of the SFPU, or 14 instructions without
 // SFPLOADMACRO (silu_tile: 27).
 //
 //   silu(x) = max(x, 0) - t / (1 + e^t),  t = min(|x|, 87)

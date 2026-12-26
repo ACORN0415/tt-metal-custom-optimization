@@ -5,6 +5,7 @@
 import pytest
 import torch
 import ttnn
+from tt_py_test_utils_common.utility_functions import run_for_blackhole
 
 
 def _ref(x, n, h, w, c, s):
@@ -79,6 +80,7 @@ def test_upsample_tiled_too_large_for_one_step(device):
     assert torch.equal(ttnn.to_torch(ttnn.upsample_tiled(t, 1, h, h, [2, 2])), _ref(x, 1, h, h, c, (2, 2)))
 
 
+@run_for_blackhole("the convs run as conv2d_flat")
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 32768}], indirect=True)
 def test_upsample_tiled_between_convs(device):
     # A YOLO neck: conv, upsample into a concat buffer, conv from that buffer; one program, and nothing changes.
