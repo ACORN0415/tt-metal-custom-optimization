@@ -1,8 +1,9 @@
 #!/bin/bash
-# Builds libttsim_bh_rounds.so from a ttsim v1.18.0 checkout with rounds.patch applied.
-# usage: build.sh <ttsim checkout> <output directory>
+# Builds libttsim_bh_<name>.so from a ttsim v1.18.0 checkout with rounds.patch, and maybe ../ttsim-macro/macro.patch, applied.
+# usage: build.sh <ttsim checkout> <output directory> [name, "rounds" if not given]
 set -e
 out=$(realpath "$2")
+name=${3:-rounds}
 cd "$1/src"
 mkdir -p _out/bh
 python3 riscv_gen_decode.py
@@ -15,4 +16,4 @@ flags="$flags -march=x86-64-v3 -O2 -DTT_ARCH_VERSION=1 -I_out/bh"
 for f in libttsim pcie common rv32 tensix tile; do g++ $flags -c $f.cpp -o _out/bh/$f.o; done
 g++ $flags -DNUM_CHIPS=1 -DNUM_MMIO_CHIPS=1 -c sim.cpp -o _out/bh/sim.o
 g++ _out/bh/{libttsim,pcie,common,rv32,tensix,tile,sim}.o -shared -Wl,-Bsymbolic -Wl,--no-undefined \
-    -Wl,--version-script=libttsim.map -Wl,--strip-all -o "$out/libttsim_bh_rounds.so"
+    -Wl,--version-script=libttsim.map -Wl,--strip-all -o "$out/libttsim_bh_$name.so"

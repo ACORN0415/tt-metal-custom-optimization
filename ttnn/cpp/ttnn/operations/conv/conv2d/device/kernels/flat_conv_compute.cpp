@@ -740,6 +740,9 @@ void kernel_main() {
 #endif
 #ifdef FLAT_SILU
     MATH((flat_silu::load_constants()));
+#ifndef DISABLE_SFPLOADMACRO
+    MATH((flat_silu::init_macros()));
+#endif
     MATH((flat_silu::init_addr_mods()));
     PACK((flat_silu::init_addr_mods()));
 #elif defined(SFPU_OP_INIT_ACTIVATION)
@@ -747,4 +750,7 @@ void kernel_main() {
 #endif
     Compute compute;
     run_steps(compute);
+#ifdef FLAT_SILU
+    PACK((flat_silu::restore_constants()));
+#endif
 }

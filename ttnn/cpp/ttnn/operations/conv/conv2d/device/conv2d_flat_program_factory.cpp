@@ -38,6 +38,13 @@ bool own_silu(tt::ARCH arch) {
     return arch == tt::ARCH::BLACKHOLE && (env == nullptr || std::string(env) != "0");
 }
 
+// Clocks of it for a tile half (16 rows of 32 values): 11 a row, or 14 and the stalls between dependent instructions
+// when the kernels are built without SFPLOADMACRO.
+uint64_t silu_half_clks() {
+    const char* env = std::getenv("TT_METAL_DISABLE_SFPLOADMACRO");
+    return env == nullptr || env[0] != '1' ? 180 : 270;
+}
+
 // 3x3 convs without an activation matrix.  TT_CONV_FLAT_PLANES=0 turns it off.
 bool multiply_planes(tt::ARCH arch) {
     const char* env = std::getenv("TT_CONV_FLAT_PLANES");
@@ -66,7 +73,7 @@ uint64_t multiply_clks(
     uint32_t out_halves,
     uint32_t fidelity_phases,
     uint32_t activation_halves) {
-    constexpr uint64_t UNPACK_CLKS = FLAT_TILE_BYTES / 64, PHASE_CLKS = 16, PACK_CLKS = 32, SILU_HALF_CLKS = 270;
+    constexpr uint64_t UNPACK_CLKS = FLAT_TILE_BYTES / 64, PHASE_CLKS = 16, PACK_CLKS = 32;
     // Per subblock: on the math thread, the bias, and setting up the math engine for it and back; on the pack thread,
     // taking DST over and the output address.
     constexpr uint64_t SUBBLOCK_CLKS = 150, SUBBLOCK_PACK_CLKS = 40;
@@ -77,7 +84,7 @@ uint64_t multiply_clks(
     const uint64_t math = in_halves * std::max(
                                           out_halves * PHASE_CLKS * fidelity_phases / 4,
                                           cols * (UNPACK_CLKS + UNPACK_CLKS / std::max(h, w)) / 2);
-    const uint64_t pack = tiles * PACK_CLKS + uint64_t{rows} * activation_halves * SILU_HALF_CLKS;
+    const uint64_t pack = tiles * PACK_CLKS + uint64_t{rows} * activation_halves * silu_half_clks();
     return std::max(
         rows * math + subblocks * SUBBLOCK_CLKS + pack / subblocks + SUBBLOCK_PACK_CLKS,
         h * w * math / cols + SUBBLOCK_CLKS + pack + subblocks * SUBBLOCK_PACK_CLKS);

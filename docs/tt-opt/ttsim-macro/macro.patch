@@ -1,0 +1,620 @@
+--- a/src/libttsim.cpp
++++ b/src/libttsim.cpp
+@@ -224,6 +224,7 @@
+     for (uint32_t tensix_id = 0; tensix_id < std::size(p_tile->tensix); tensix_id++) {
+         active |= p_tile->tensix[tensix_id].inst_pipes_active;
+         active |= p_tile->tensix[tensix_id].expand_pipes_active;
++        active |= p_tile->tensix[tensix_id].macro_pending;
+     }
+     return active;
+ }
+@@ -269,6 +270,7 @@
+                 for (uint32_t pipe_mask = p_tensix->expand_pipes_active; pipe_mask; pipe_mask &= pipe_mask - 1) {
+                     tensix_frontend_step(p_tensix, __builtin_ctz(pipe_mask));
+                 }
++                p_tensix->sfpu_issued = false;
+                 for (uint32_t pipe_mask = p_tensix->inst_pipes_active; pipe_mask; pipe_mask &= pipe_mask - 1) {
+                     uint32_t pipe = __builtin_ctz(pipe_mask);
+                     uint32_t inst_rd_ptr = p_tensix->inst_rd_ptr[pipe];
+@@ -285,6 +287,9 @@
+                         }
+                     }
+                 }
++                if (!p_tensix->sfpu_issued) {
++                    tensix_sfpu_idle_clock(p_tensix);
++                }
+             }
+             if (!any_tensix || s_one_round) {
+                 break; // no Tensix instructions executed, bail out
+--- a/src/sim.h
++++ b/src/sim.h
+@@ -235,6 +235,16 @@
+ // with more of its expansion to follow
+ enum InstOrigin : uint8_t { INST_PUSH, INST_MOP, INST_REPLAY };
+ 
++// An instruction that SFPLOADMACRO has scheduled, with the LRegs it works on (LReg[16] is l_reg16)
++struct SfpuScheduled {
++    bool valid;
++    uint32_t inst; // the template; an SFPSTORE for the store sub-unit
++    uint8_t vd, va, vb, vc;
++    bool vb_is_vd; // SequenceBits & 0x80
++    uint8_t pipe, mod0;
++    uint32_t dst_row; // store
++};
++
+ struct TensixState {
+     uint32_t tile_id;
+     uint32_t tensix_id;
+@@ -296,6 +306,17 @@
+     uint32_t fidelity[TENSIX_INST_PIPES];
+     uint32_t l_regs[16][32]; // only 8 fully usable regs, but 16 sources easier to implement this way
+     uint32_t lane_config[8]; // LaneConfig of each SFPU instance; lane l is in instance l & 7
++    // SFPLOADMACRO (Blackhole)
++    uint32_t l_reg16[32];
++    uint32_t macro_template[4], macro_sequence[4], macro_misc;
++    SfpuScheduled macro_sched[4][8]; // [simple, MAD, round, store][clocks or instructions left]
++    bool macro_pending;
++    int32_t macro_store_row; // Dst row of the scheduled store being executed, or -1
++    // What the SFPU did in the clock before: LRegs written by the MAD sub-unit or an SFPSWAP (bit 16: LReg[16]) and
++    // whether that instruction was scheduled; whether an issued SFPSWAP still blocks the issue
++    uint32_t sfpu_late_mad, sfpu_late_swap;
++    bool sfpu_late_mad_sched, sfpu_swap_sched, sfpu_swap_issued, sfpu_issued;
++    uint32_t sfpu_jitter;
+     uint32_t prng_state[32];
+     bool cc_en;
+     uint32_t cc;
+@@ -658,6 +679,7 @@
+ void tc_remap_cross(uint32_t tile_id, uint32_t client, uint32_t counter, uint32_t index, uint32_t data);
+ void tc_remap_check_view(uint32_t tile_id, uint32_t client, uint32_t counter, bool reset);
+ bool tensix_decode_and_execute(TensixState *p_tensix, uint32_t pipe, uint32_t inst);
++void tensix_sfpu_idle_clock(TensixState *p_tensix); // a clock in which no SFPU instruction was issued
+ 
+ uint32_t sfpu_mad(uint32_t a, uint32_t b, uint32_t c);
+ 
+--- a/src/tensix.cpp
++++ b/src/tensix.cpp
+@@ -11,6 +11,8 @@
+ #include "tensix_decode.h" // generated
+ #include <algorithm>
+ 
++#include <cstdlib>
++
+ #define IS_TENSIX_NOP(inst) (bits<31,24>(inst) == TENSIX_OPCODE_NOP)
+ 
+ void tensix_init(TensixState *p_tensix, uint32_t tile_id, uint32_t tensix_id) {
+@@ -18,6 +20,7 @@
+     memset(p_tensix->sem_max, 15, sizeof(p_tensix->sem_max));
+     p_tensix->tile_id = tile_id;
+     p_tensix->tensix_id = tensix_id;
++    p_tensix->macro_store_row = -1;
+     for (uint32_t row = 0; row < DST_ROWS; row++) {
+         p_tensix->dst_row_valid[row] = true; // hardware resets zero flags to 0, not 1
+     }
+@@ -4386,6 +4389,9 @@
+         // Note: DEST_REGW_BASE_Base (cfg6) is not instantiated and errors on write; always 0
+         dst_row = math_dst_rwc(p_tensix, pipe) + dest_reg_addr + math_dest_offset(p_tensix, p_config, pipe);
+         dst_row &= DST_ROWS - 1;
++        if (p_tensix->macro_store_row >= 0) {
++            dst_row = p_tensix->macro_store_row;
++        }
+     }
+     TTSIM_VERIFY(!(dst_row & 1), UnsupportedFunctionality, "dst_row=%d", dst_row);
+ 
+@@ -4429,7 +4435,9 @@
+     for (uint32_t row = dst_row & ~3u; row < (dst_row & ~3u) + 4; row++) {
+         p_tensix->dst_row_valid[dst_valid_row(p_tensix, row, is_32b)] = true;
+     }
+-    math_update_counters(p_tensix, pipe, sfpu_addr_mode, false);
++    if (p_tensix->macro_store_row < 0) {
++        math_update_counters(p_tensix, pipe, sfpu_addr_mode, false);
++    }
+     return true;
+ }
+ 
+@@ -5317,11 +5325,16 @@
+     switch (config_dest) {
+         case 0 ... 3:
+             TTSIM_VERIFY(!instr_mod1, UnsupportedFunctionality, "config_dest=%d instr_mod1=%d", config_dest, instr_mod1);
++            p_tensix->macro_template[config_dest] = p_tensix->l_regs[0][0];
++            break;
++        case 4 ... 7:
++            p_tensix->macro_sequence[config_dest - 4] = (instr_mod1 & 1) ? imm16_math : p_tensix->l_regs[0][0];
+             break;
+-        case 4 ... 7: break;
+         case 8:
+             TTSIM_VERIFY(instr_mod1 == 1, UnsupportedFunctionality, "config_dest=%d instr_mod1=%d", config_dest, instr_mod1);
+             TTSIM_VERIFY(imm16_math <= 0xFFF, UnsupportedFunctionality, "config_dest=%d imm16_math=0x%x", config_dest, imm16_math);
++            TTSIM_VERIFY(!p_tensix->macro_pending, UndefinedBehavior, "SFPCONFIG of Misc with instructions still scheduled");
++            p_tensix->macro_misc = imm16_math;
+             break;
+         case 9: case 10:
+             TTSIM_ERROR(UnsupportedFunctionality, "config_dest=%d", config_dest);
+@@ -5426,7 +5439,7 @@
+ }
+ 
+ TENSIX_EXECUTE_SFPLOADMACRO() {
+-    TTSIM_ERROR(UnsupportedFunctionality, "explicitly out of scope: set TT_METAL_DISABLE_SFPLOADMACRO=1 to disable usage");
++    TTSIM_UNREACHABLE("SFPLOADMACRO is executed by sfpu_clock");
+ }
+ 
+ TENSIX_EXECUTE_SFPSHFT2() {
+@@ -5775,6 +5788,9 @@
+ #else
+     TTSIM_VERIFY(!((wait_res & 0x8) && (p_tensix->pack_held_pipe == pipe + 1)), UndefinedBehavior,
+         "wait_res=0x%x waits on a packer that holds a non-last PACR's output, which never finishes", wait_res);
++    if ((wait_res & 0x800) && p_tensix->macro_pending) {
++        return false; // stall until everything SFPLOADMACRO scheduled has been executed
++    }
+     wait_res &= ~0x1C1F; // never need to wait for ThCon memory requests, Unpack0/1, Pack, FPU, RISCV MMIO, SFPU, or Config
+     if (wait_res & 0x20) {
+         if (p_tensix->src_a_valid & (1 << p_tensix->src_a_unpack_bank)) {
+@@ -6046,11 +6062,12 @@
+ #endif
+         {
+             uint32_t lreg_dest = bits<7,4>(inst);
+-            if (lreg_dest >= 12) { // an SFPLOADMACRO template load, which nothing uses (SFPLOADMACRO is refused)
++            if (lreg_dest >= 12) { // an SFPLOADMACRO template load
+                 uint32_t mask = p_tensix->cc_en ? p_tensix->cc : 0xFFFFFFFF;
+                 TTSIM_VERIFY(mask == 0xFFFFFFFF, UnsupportedFunctionality, "inst=0x%x: not all lanes enabled: mask=0x%x", inst, mask);
+                 // Note: HW erratum (WH only): an SFPSWAP captured this way makes the very next Vector Unit
+                 // instruction execute twice; not modeled
++                p_tensix->macro_template[lreg_dest - 12] = inst;
+                 return true;
+             }
+             break;
+@@ -6079,9 +6096,455 @@
+     return true;
+ }
+ 
++#if TT_ARCH_VERSION == 1
++// SFPLOADMACRO, after SFPLOADMACRO.md.  A clock of the SFPU executes at most one issued instruction and one scheduled
++// instruction per sub-unit; all of them read the LRegs as they were before it.  Combinations that the documentation
++// calls undefined, or whose result depends on when instructions are issued, are errors.
++enum SfpuUnit { SFPU_SIMPLE, SFPU_MAD, SFPU_ROUND, SFPU_STORE, SFPU_LOAD };
++
++static SfpuUnit sfpu_unit(uint32_t opcode) {
++    switch (opcode) {
++        case TENSIX_OPCODE_SFPLOAD: case TENSIX_OPCODE_SFPLOADI: case TENSIX_OPCODE_SFPLOADMACRO: case TENSIX_OPCODE_SFPNOP:
++            return SFPU_LOAD;
++        case TENSIX_OPCODE_SFPSTORE:
++            return SFPU_STORE;
++        case TENSIX_OPCODE_SFPMAD: case TENSIX_OPCODE_SFPADD: case TENSIX_OPCODE_SFPMUL: case TENSIX_OPCODE_SFPMULI:
++        case TENSIX_OPCODE_SFPADDI: case TENSIX_OPCODE_SFPLUT: case TENSIX_OPCODE_SFPLUTFP32: case TENSIX_OPCODE_SFPMUL24:
++            return SFPU_MAD;
++        case TENSIX_OPCODE_SFP_STOCH_RND: case TENSIX_OPCODE_SFPSHFT2:
++            return SFPU_ROUND;
++        default:
++            return SFPU_SIMPLE;
++    }
++}
++
++// Whether an instruction of the simple sub-unit reads VC only, not VB (which is VD when it is issued)
++static bool sfpu_reads_only_vc(uint32_t inst) {
++    uint32_t mod1 = bits<3,0>(inst);
++    switch (bits<31,24>(inst)) {
++        case TENSIX_OPCODE_SFPABS: case TENSIX_OPCODE_SFPMOV: case TENSIX_OPCODE_SFPEXEXP: case TENSIX_OPCODE_SFPEXMAN:
++        case TENSIX_OPCODE_SFPLZ: case TENSIX_OPCODE_SFPNOT: case TENSIX_OPCODE_SFPCAST: case TENSIX_OPCODE_SFPDIVP2:
++        case TENSIX_OPCODE_SFPSETCC:
++            return true;
++        case TENSIX_OPCODE_SFPARECIP: return mod1 != 1;
++        case TENSIX_OPCODE_SFPSETSGN: case TENSIX_OPCODE_SFPSETEXP: case TENSIX_OPCODE_SFPSETMAN: return mod1 == 1;
++        case TENSIX_OPCODE_SFPIADD: return mod1 & 1;
++        case TENSIX_OPCODE_SFPSHFT: return (mod1 & 5) == 5;
++        default: return false;
++    }
++}
++
++// SFPSHFT by an immediate, in place: reads VB only
++static bool sfpu_reads_only_vb(uint32_t inst) {
++    return (bits<31,24>(inst) == TENSIX_OPCODE_SFPSHFT) && ((bits<3,0>(inst) & 5) == 1);
++}
++
++// LReg masks of an issued instruction
++static uint32_t sfpu_reads(uint32_t inst) {
++    uint32_t opcode = bits<31,24>(inst), vd = 1u << bits<7,4>(inst), vc = 1u << bits<11,8>(inst);
++    switch (opcode) {
++        case TENSIX_OPCODE_SFPLOAD: case TENSIX_OPCODE_SFPLOADMACRO: case TENSIX_OPCODE_SFPNOP: return 0;
++        case TENSIX_OPCODE_SFPLOADI: case TENSIX_OPCODE_SFPSTORE: return 1u << bits<23,20>(inst);
++        case TENSIX_OPCODE_SFPMAD: case TENSIX_OPCODE_SFPADD: case TENSIX_OPCODE_SFPMUL: case TENSIX_OPCODE_SFPMUL24:
++            return vc | (1u << bits<15,12>(inst)) | (1u << bits<19,16>(inst));
++        case TENSIX_OPCODE_SFPMULI: case TENSIX_OPCODE_SFPADDI: return vd;
++        case TENSIX_OPCODE_SFPLUT: case TENSIX_OPCODE_SFPLUTFP32: return 0x7F;
++        case TENSIX_OPCODE_SFP_STOCH_RND: return vc;
++        case TENSIX_OPCODE_SFPCONFIG: return 1;
++        case TENSIX_OPCODE_SFPSHFT2: return (bits<3,0>(inst) == 5) ? (vc | (1u << bits<15,12>(inst))) : 0xFF;
++        case TENSIX_OPCODE_SFPTRANSP: return 0xFF;
++        default: return sfpu_reads_only_vc(inst) ? vc : sfpu_reads_only_vb(inst) ? vd : (vc | vd);
++    }
++}
++
++static uint32_t sfpu_writes(uint32_t inst) {
++    uint32_t opcode = bits<31,24>(inst), vd = 1u << bits<7,4>(inst), vc = 1u << bits<11,8>(inst);
++    switch (opcode) {
++        case TENSIX_OPCODE_SFPLOAD: case TENSIX_OPCODE_SFPLOADI: return 1u << bits<23,20>(inst);
++        case TENSIX_OPCODE_SFPLOADMACRO: return 1u << (bits<21,20>(inst) | (bits<0,0>(inst) << 2));
++        case TENSIX_OPCODE_SFPLUT: return 1u << bits<23,20>(inst);
++        case TENSIX_OPCODE_SFPSTORE: case TENSIX_OPCODE_SFPNOP: case TENSIX_OPCODE_SFPSETCC: case TENSIX_OPCODE_SFPENCC:
++        case TENSIX_OPCODE_SFPPUSHC: case TENSIX_OPCODE_SFPPOPC: case TENSIX_OPCODE_SFPCOMPC: case TENSIX_OPCODE_SFPCONFIG:
++            return 0;
++        case TENSIX_OPCODE_SFPTRANSP: return 0xFF;
++        case TENSIX_OPCODE_SFPSWAP: return (vd | vc) & 0xFF;
++        default: return vd & 0xFF;
++    }
++}
++
++static bool sets_flags_only(uint32_t opcode) {
++    return (opcode == TENSIX_OPCODE_SFPSETCC) || (opcode == TENSIX_OPCODE_SFPENCC) || (opcode == TENSIX_OPCODE_SFPPUSHC) ||
++        (opcode == TENSIX_OPCODE_SFPPOPC) || (opcode == TENSIX_OPCODE_SFPCOMPC);
++}
++
++struct SfpuResult {
++    uint32_t reg[2]; // 16: LReg[16]
++    uint32_t value[2][32];
++    uint32_t count;
++};
++
++static void sfpu_execute_scheduled(TensixState *p_tensix, SfpuUnit unit, const SfpuScheduled *p_op, const uint32_t *p_before16,
++    SfpuResult *p_result) {
++    // p_tensix->l_regs holds the LRegs as before this clock and is scratch: operands move to LReg[7] (VB of the simple
++    // sub-unit, which its instructions take from VD) and LReg[6] (VC), and the result comes out of LReg[7].
++    auto &l = p_tensix->l_regs;
++    uint32_t inst = p_op->inst, opcode = bits<31,24>(inst), mod1 = bits<3,0>(inst);
++    uint32_t vb[32], vc[32];
++    memcpy(vb, l[p_op->vb], sizeof(vb));
++    memcpy(vc, l[p_op->vc], sizeof(vc));
++    p_result->count = 0;
++    if (opcode == TENSIX_OPCODE_SFPNOP) {
++        return;
++    }
++    uint32_t out = 7, scratch_inst;
++    if (unit == SFPU_STORE) {
++        memcpy(l[7], (p_op->vd == 16) ? p_before16 : l[p_op->vd], sizeof(l[7]));
++        p_tensix->macro_store_row = p_op->dst_row;
++        tensix_execute_inst(p_tensix, p_op->pipe, (uint32_t(TENSIX_OPCODE_SFPSTORE) << 24) | (7u << 20) | (uint32_t(p_op->mod0) << 16));
++        p_tensix->macro_store_row = -1;
++        return;
++    } else if (unit == SFPU_MAD) {
++        scratch_inst = (inst & ~0xF0u) | (7u << 4);
++        if ((opcode == TENSIX_OPCODE_SFPMULI) || (opcode == TENSIX_OPCODE_SFPADDI)) {
++            memcpy(l[7], vc, sizeof(vc));
++        } else if ((opcode != TENSIX_OPCODE_SFPLUT) && (opcode != TENSIX_OPCODE_SFPLUTFP32)) {
++            uint32_t va[32];
++            for (uint32_t lane = 0; lane < 32; lane++) { // MOD1_INDIRECT_VA: from LReg[7]
++                va[lane] = l[((opcode == TENSIX_OPCODE_SFPMAD) && (mod1 & 4)) ? (l[7][lane] & 15) : p_op->va][lane];
++            }
++            if (opcode == TENSIX_OPCODE_SFPMUL24) {
++                for (uint32_t lane = 0; lane < 32; lane++) {
++                    TTSIM_VERIFY(!((vc[lane] >> 23) & 0xFF), UndefinedBehavior, "scheduled SFPMUL24 with exponent bits in VC=%d", p_op->vc);
++                }
++            }
++            memcpy(l[4], va, sizeof(va));
++            memcpy(l[5], vb, sizeof(vb));
++            memcpy(l[6], vc, sizeof(vc));
++            scratch_inst = (inst & 0xFF000000) | (4u << 16) | (5u << 12) |
++                ((opcode == TENSIX_OPCODE_SFPMUL24) ? (9u << 8) : (6u << 8)) | (7u << 4) |
++                ((opcode == TENSIX_OPCODE_SFPMAD) ? (mod1 & ~4u) : mod1);
++        } else {
++            TTSIM_VERIFY(opcode == TENSIX_OPCODE_SFPLUTFP32, UnsupportedFunctionality, "scheduled SFPLUT");
++        }
++    } else if (opcode == TENSIX_OPCODE_SFPSHFT2) {
++        uint32_t mask = p_tensix->cc_en ? p_tensix->cc : 0xFFFFFFFF;
++        TTSIM_VERIFY((mod1 == 5) || (mod1 == 6), UnsupportedFunctionality, "scheduled SFPSHFT2 with instr_mod1=%d", mod1);
++        int32_t imm = signed_bits<11,0>(bits<23,12>(inst));
++        for_each_lane(mask, [&](uint32_t lane) {
++            int32_t amount = (mod1 == 6) ? imm : int32_t(vc[lane]);
++            l[7][lane] = (amount >= 0) ? (vb[lane] << (amount & 31)) : (vb[lane] >> (-amount & 31));
++        });
++        scratch_inst = 0;
++    } else {
++        if (opcode == TENSIX_OPCODE_SFP_STOCH_RND) {
++            TTSIM_VERIFY((mod1 & 6) != 4, UnsupportedFunctionality, "scheduled SFPSTOCHRND with instr_mod1=%d", mod1);
++            inst &= ~0xF008u; // these flavors read neither VB nor UseImm5
++        } else {
++            TTSIM_VERIFY((opcode != TENSIX_OPCODE_SFPCONFIG) && (opcode != TENSIX_OPCODE_SFPTRANSP) &&
++                !(((opcode == TENSIX_OPCODE_SFPAND) || (opcode == TENSIX_OPCODE_SFPOR) || (opcode == TENSIX_OPCODE_SFPARECIP)) && (mod1 & 1)),
++                UnsupportedFunctionality, "scheduled inst=0x%x", inst);
++            memcpy(l[7], vb, sizeof(vb));
++        }
++        memcpy(l[6], vc, sizeof(vc));
++        scratch_inst = (inst & ~0xFF0u) | (6u << 8) | (7u << 4);
++        if (sets_flags_only(opcode)) {
++            scratch_inst = (inst & ~0xFF0u) | ((opcode == TENSIX_OPCODE_SFPSETCC) ? (6u << 8) : 0);
++        }
++        if ((opcode == TENSIX_OPCODE_SFPSWAP) && !p_op->vb_is_vd) {
++            out = 6; // VC and VD are the same LReg, which ends up with the value for VC
++        }
++    }
++    if (scratch_inst) {
++        tensix_execute_inst(p_tensix, p_op->pipe, scratch_inst);
++    }
++    if (sets_flags_only(opcode)) {
++        return;
++    }
++    p_result->reg[0] = p_op->vd;
++    memcpy(p_result->value[0], l[out], sizeof(l[out]));
++    p_result->count = 1;
++    if ((opcode == TENSIX_OPCODE_SFPSWAP) && p_op->vb_is_vd && (p_op->vc < 8)) {
++        p_result->reg[1] = p_op->vc;
++        memcpy(p_result->value[1], l[6], sizeof(l[6]));
++        p_result->count = 2;
++    }
++}
++
++static void sfpu_schedule(TensixState *p_tensix, uint32_t pipe, uint32_t inst, uint32_t dst_row) {
++    uint32_t macro = bits<23,22>(inst), vd = bits<21,20>(inst) | (bits<0,0>(inst) << 2), mod0 = bits<19,16>(inst);
++    for (uint32_t unit = 0; unit < 4; unit++) {
++        uint32_t seq = (p_tensix->macro_sequence[macro] >> (unit * 8)) & 0xFF, delay = (seq >> 3) & 7, sel = seq & 7;
++        if (!sel) {
++            TTSIM_VERIFY(!delay || !p_tensix->macro_sched[unit][delay].valid, UnsupportedFunctionality,
++                "sequence 0x%x forgets a scheduled instruction", seq);
++            continue;
++        }
++        TTSIM_VERIFY(sel != 1, UndefinedBehavior, "sequence 0x%x", seq);
++        TTSIM_VERIFY(!p_tensix->macro_sched[unit][delay].valid, UnsupportedFunctionality,
++            "sequence 0x%x replaces a scheduled instruction", seq);
++        SfpuScheduled op = {};
++        op.valid = true;
++        op.pipe = pipe;
++        op.vb_is_vd = seq & 0x80;
++        op.inst = (sel == 2) ? (uint32_t(TENSIX_OPCODE_SFPNOP) << 24) : (sel == 3) ? (uint32_t(TENSIX_OPCODE_SFPSTORE) << 24)
++                                                                         : p_tensix->macro_template[sel - 4];
++        uint32_t opcode = bits<31,24>(op.inst);
++        if (unit == SFPU_STORE) {
++            TTSIM_VERIFY(opcode == TENSIX_OPCODE_SFPSTORE, UndefinedBehavior, "sequence 0x%x: not a store", seq);
++            op.vd = (seq & 0x40) ? 16 : (seq & 0x80) ? bits<23,20>(op.inst) : vd;
++            op.mod0 = ((p_tensix->macro_misc >> (4 + macro)) & 1) ? mod0 : (p_tensix->macro_misc & 15);
++            op.dst_row = dst_row;
++        } else {
++            TTSIM_VERIFY((opcode == TENSIX_OPCODE_SFPNOP) || (sfpu_unit(opcode) == unit), UnsupportedFunctionality,
++                "sequence 0x%x: inst=0x%x does not run on sub-unit %d", seq, op.inst, unit);
++            // The template's own fields; an instruction without a VB field has VD there
++            op.va = bits<19,16>(op.inst);
++            op.vb = (unit == SFPU_MAD) ? bits<15,12>(op.inst) : (opcode == TENSIX_OPCODE_SFPSHFT2) ? bits<15,12>(op.inst)
++                                                                                                 : bits<7,4>(op.inst);
++            op.vc = bits<11,8>(op.inst);
++            if (seq & 0x80) {
++                op.vb = vd;
++                if ((opcode == TENSIX_OPCODE_SFPMULI) || (opcode == TENSIX_OPCODE_SFPADDI)) {
++                    op.vc = bits<7,4>(op.inst);
++                }
++            } else {
++                op.vc = vd;
++            }
++            op.vd = (seq & 0x40) ? 16 : vd;
++            TTSIM_VERIFY(!((opcode == TENSIX_OPCODE_SFPNOP) && (seq & 0x40)), UndefinedBehavior, "sequence 0x%x: SFPNOP with VD = 16", seq);
++        }
++        p_tensix->macro_sched[unit][delay] = op;
++        p_tensix->macro_pending = true;
++    }
++}
++
++static uint32_t sfpu_scheduled_reads(SfpuUnit unit, const SfpuScheduled *p_op) {
++    uint32_t opcode = bits<31,24>(p_op->inst);
++    if (opcode == TENSIX_OPCODE_SFPNOP) {
++        return 0;
++    }
++    switch (unit) {
++        case SFPU_STORE: return 1u << p_op->vd;
++        case SFPU_MAD:
++            if (opcode == TENSIX_OPCODE_SFPLUTFP32) {
++                return 0x7F;
++            }
++            return ((opcode == TENSIX_OPCODE_SFPMULI) || (opcode == TENSIX_OPCODE_SFPADDI)) ? (1u << p_op->vc)
++                : (1u << p_op->va) | (1u << p_op->vb) | (1u << p_op->vc);
++        case SFPU_ROUND:
++            return ((opcode == TENSIX_OPCODE_SFPSHFT2) ? (1u << p_op->vb) : 0) |
++                ((opcode == TENSIX_OPCODE_SFPSHFT2) && (bits<3,0>(p_op->inst) == 6) ? 0 : (1u << p_op->vc));
++        default: return (sfpu_reads_only_vb(p_op->inst) ? 0 : (1u << p_op->vc)) | (sfpu_reads_only_vc(p_op->inst) ? 0 : (1u << p_op->vb));
++    }
++}
++
++static void sfpu_clock(TensixState *p_tensix, uint32_t pipe, uint32_t inst, bool issued) {
++    auto &sched = p_tensix->macro_sched;
++    uint32_t opcode = issued ? bits<31,24>(inst) : TENSIX_OPCODE_SFPNOP;
++    SfpuUnit issued_unit = sfpu_unit(opcode);
++    uint32_t late_mad = p_tensix->sfpu_late_mad, late_swap = p_tensix->sfpu_late_swap;
++    bool late_mad_sched = p_tensix->sfpu_late_mad_sched, late_swap_sched = p_tensix->sfpu_swap_sched;
++    bool busy[4] = {}, writes_l16[4] = {}, swaps = false;
++    uint32_t written = issued ? sfpu_writes(inst) : 0;
++    uint32_t next_mad = 0, next_swap = 0;
++    bool next_mad_sched = false, next_swap_sched = false;
++    if (issued) {
++        uint32_t reads = sfpu_reads(inst);
++        if (issued_unit != SFPU_LOAD) {
++            busy[issued_unit] = true;
++        }
++        TTSIM_VERIFY(!(late_mad_sched && ((reads | written) & late_mad)), UndefinedBehavior,
++            "inst=0x%x uses the result of a scheduled MAD one clock after it", inst);
++        TTSIM_VERIFY(!(late_swap_sched && ((reads | written) & late_swap)), UndefinedBehavior,
++            "inst=0x%x uses an LReg in the second clock of a scheduled SFPSWAP", inst);
++        if (issued_unit == SFPU_MAD) {
++            next_mad = written;
++        } else if (opcode == TENSIX_OPCODE_SFPSWAP) {
++            swaps = true;
++            next_swap = written;
++        }
++    }
++    for (uint32_t unit = 0; unit < 4; unit++) {
++        SfpuScheduled *p_op = &sched[unit][0];
++        if (!p_op->valid || (bits<31,24>(p_op->inst) == TENSIX_OPCODE_SFPNOP)) {
++            continue;
++        }
++        if ((bits<31,24>(p_op->inst) == TENSIX_OPCODE_SFPMAD) && (p_op->inst & 8)) { // MOD1_INDIRECT_VD
++            for (uint32_t lane = 1; lane < 32; lane++) {
++                TTSIM_VERIFY(!((p_tensix->l_regs[7][lane] ^ p_tensix->l_regs[7][0]) & 15), UnsupportedFunctionality, "VD differs between lanes");
++            }
++            TTSIM_VERIFY(!((late_mad | late_swap) & 0x80), UndefinedBehavior, "LReg[7] is being written");
++            p_op->vd = p_tensix->l_regs[7][0] & 15;
++            TTSIM_VERIFY(p_op->vd < 8, UnsupportedFunctionality, "VD=%d", p_op->vd);
++            p_op->inst &= ~8u;
++        }
++        if ((bits<31,24>(p_op->inst) == TENSIX_OPCODE_SFPMAD) && (p_op->inst & 4)) { // MOD1_INDIRECT_VA
++            uint32_t reads = 0x80;
++            for (uint32_t lane = 0; lane < 32; lane++) {
++                reads |= 1u << (p_tensix->l_regs[7][lane] & 15);
++            }
++            TTSIM_VERIFY(!(reads & (late_mad | late_swap)), UndefinedBehavior, "scheduled inst=0x%x reads an LReg too early", p_op->inst);
++        }
++        TTSIM_VERIFY(!busy[unit], UndefinedBehavior, "inst=0x%x meets the scheduled inst=0x%x on sub-unit %d", inst, p_op->inst, unit);
++        busy[unit] = true;
++        uint32_t reads = sfpu_scheduled_reads(SfpuUnit(unit), p_op);
++        TTSIM_VERIFY(!(reads & late_mad), UndefinedBehavior, "scheduled inst=0x%x reads the result of a MAD one clock after it", p_op->inst);
++        TTSIM_VERIFY(!(reads & late_swap), UndefinedBehavior, "scheduled inst=0x%x reads an LReg in the second clock of an SFPSWAP", p_op->inst);
++        // If the issued instruction comes a clock later, it reads what this one writes
++        if (unit != SFPU_STORE) {
++            uint32_t writes = sets_flags_only(bits<31,24>(p_op->inst)) ? 0 : (1u << p_op->vd);
++            if (bits<31,24>(p_op->inst) == TENSIX_OPCODE_SFPSWAP) {
++                writes |= p_op->vb_is_vd ? ((1u << p_op->vc) & 0xFF) : 0;
++                swaps = true;
++                next_swap |= writes;
++                next_swap_sched = true;
++            }
++            TTSIM_VERIFY(!(issued && (sfpu_reads(inst) & writes)), UndefinedBehavior,
++                "inst=0x%x reads what the scheduled inst=0x%x writes in the same clock", inst, p_op->inst);
++            TTSIM_VERIFY(!(written & writes), UndefinedBehavior, "scheduled inst=0x%x: two writes of LReg mask 0x%x", p_op->inst, writes);
++            TTSIM_VERIFY(!((late_mad | late_swap) & writes), UndefinedBehavior, "scheduled inst=0x%x writes an LReg one clock after a MAD or SFPSWAP does",
++                p_op->inst);
++            written |= writes;
++            writes_l16[unit] = p_op->vd == 16;
++            if (unit == SFPU_MAD) {
++                next_mad = writes;
++                next_mad_sched = true;
++            }
++        }
++    }
++    TTSIM_VERIFY(!(late_swap && (busy[SFPU_SIMPLE] || busy[SFPU_ROUND])), UndefinedBehavior, "simple or round sub-unit used in the second clock of an SFPSWAP");
++    TTSIM_VERIFY(!(swaps && busy[SFPU_MAD]), UndefinedBehavior, "MAD sub-unit used in the first clock of an SFPSWAP");
++    TTSIM_VERIFY(!(busy[SFPU_SIMPLE] && busy[SFPU_ROUND]) || (writes_l16[SFPU_SIMPLE] != writes_l16[SFPU_ROUND]), UndefinedBehavior,
++        "simple and round sub-unit in one clock: exactly one must write LReg[16]");
++
++    // Execute: every instruction on the registers as they were, then all results at once
++    static thread_local SfpuResult results[4];
++    static thread_local uint32_t before[16][32], after[16][32], before16[32];
++    memcpy(before, p_tensix->l_regs, sizeof(before));
++    memcpy(before16, p_tensix->l_reg16, sizeof(before16));
++    uint32_t mask = p_tensix->cc_en ? p_tensix->cc : 0xFFFFFFFF, cc = p_tensix->cc;
++    bool cc_en = p_tensix->cc_en, flags_set = false, new_cc_en = false;
++    uint32_t new_cc = 0;
++    for (uint32_t unit = 0; unit < 4; unit++) {
++        results[unit].count = 0;
++        if (sched[unit][0].valid) {
++            sfpu_execute_scheduled(p_tensix, SfpuUnit(unit), &sched[unit][0], before16, &results[unit]);
++            memcpy(p_tensix->l_regs, before, sizeof(before));
++            if ((p_tensix->cc != cc) || (p_tensix->cc_en != cc_en)) {
++                TTSIM_VERIFY(!flags_set, UndefinedBehavior, "LaneFlags set twice in one clock");
++                flags_set = true;
++                new_cc = p_tensix->cc;
++                new_cc_en = p_tensix->cc_en;
++                p_tensix->cc = cc;
++                p_tensix->cc_en = cc_en;
++            }
++            sched[unit][0].valid = false;
++        }
++    }
++    uint32_t dst_row = 0;
++    if (issued) {
++        if (opcode == TENSIX_OPCODE_SFPLOADMACRO) {
++            uint32_t vd = __builtin_ctz(sfpu_writes(inst)), address = bits<12,0>(inst) & ~1u;
++            const TensixConfigState *p_config = &p_tensix->config[get_state_id(p_tensix, pipe)];
++            uint32_t base = math_dst_rwc(p_tensix, pipe) + math_dest_offset(p_tensix, p_config, pipe);
++            TTSIM_VERIFY(!(base & 1), UnsupportedFunctionality, "odd Dst row %d", base);
++            dst_row = (base + address) & (DST_ROWS - 1);
++            tensix_execute_inst(p_tensix, pipe, (uint32_t(TENSIX_OPCODE_SFPLOAD) << 24) | (vd << 20) | (inst & 0xFE000) | address);
++        } else {
++            tensix_execute_inst(p_tensix, pipe, inst);
++        }
++    }
++    memcpy(after, p_tensix->l_regs, sizeof(after));
++    for (uint32_t unit = 0; unit < 4; unit++) {
++        for (uint32_t i = 0; i < results[unit].count; i++) {
++            uint32_t *p_reg = (results[unit].reg[i] == 16) ? p_tensix->l_reg16 : after[results[unit].reg[i]];
++            for_each_lane(mask, [&](uint32_t lane) { p_reg[lane] = results[unit].value[i][lane]; });
++        }
++    }
++    memcpy(p_tensix->l_regs, after, sizeof(after));
++    if (flags_set) {
++        TTSIM_VERIFY((p_tensix->cc == cc) && (p_tensix->cc_en == cc_en), UndefinedBehavior, "LaneFlags set twice in one clock");
++        p_tensix->cc = new_cc;
++        p_tensix->cc_en = new_cc_en;
++    }
++
++    // Count down
++    bool pending = false, by_instruction = false;
++    for (uint32_t unit = 0; unit < 4; unit++) {
++        for (uint32_t delay = 1; delay < 8; delay++) {
++            pending |= sched[unit][delay].valid;
++            by_instruction |= sched[unit][delay].valid && ((p_tensix->macro_misc >> (8 + unit)) & 1);
++        }
++    }
++    if (pending && (issued || !by_instruction)) {
++        for (uint32_t unit = 0; unit < 4; unit++) {
++            memmove(&sched[unit][0], &sched[unit][1], 7 * sizeof(SfpuScheduled));
++            sched[unit][7].valid = false;
++        }
++    }
++    p_tensix->macro_pending = pending;
++    p_tensix->sfpu_late_mad = next_mad;
++    p_tensix->sfpu_late_mad_sched = next_mad_sched;
++    p_tensix->sfpu_late_swap = next_swap;
++    p_tensix->sfpu_swap_sched = next_swap_sched;
++    p_tensix->sfpu_swap_issued = issued && (opcode == TENSIX_OPCODE_SFPSWAP);
++    if (issued && (opcode == TENSIX_OPCODE_SFPLOADMACRO)) {
++        sfpu_schedule(p_tensix, pipe, inst, dst_row);
++    }
++}
++
++void tensix_sfpu_idle_clock(TensixState *p_tensix) {
++    if (p_tensix->macro_pending) {
++        sfpu_clock(p_tensix, 0, 0, false);
++    } else {
++        p_tensix->sfpu_late_mad = p_tensix->sfpu_late_swap = 0;
++        p_tensix->sfpu_late_mad_sched = p_tensix->sfpu_swap_sched = p_tensix->sfpu_swap_issued = false;
++    }
++}
++
++// TTSIM_SFPU_JITTER=<n>: the SFPU waits a clock before one in n issued instructions, as if they came late
++static const uint32_t s_sfpu_jitter = getenv("TTSIM_SFPU_JITTER") ? uint32_t(atoi(getenv("TTSIM_SFPU_JITTER"))) : 0;
++
++static void sfpu_issue(TensixState *p_tensix, uint32_t pipe, uint32_t inst) {
++    uint32_t opcode = bits<31,24>(inst);
++    p_tensix->sfpu_issued = true;
++    if (!p_tensix->macro_pending && (opcode != TENSIX_OPCODE_SFPLOADMACRO)) {
++        tensix_sfpu_idle_clock(p_tensix); // forgets the clock before
++        tensix_execute_inst(p_tensix, pipe, inst);
++        return;
++    }
++    // The automatic stalls between issued instructions
++    if ((p_tensix->sfpu_swap_issued && (opcode != TENSIX_OPCODE_SFPNOP)) ||
++        (!p_tensix->sfpu_late_mad_sched && (sfpu_reads(inst) & p_tensix->sfpu_late_mad))) {
++        tensix_sfpu_idle_clock(p_tensix);
++    }
++    if (s_sfpu_jitter) {
++        p_tensix->sfpu_jitter = p_tensix->sfpu_jitter * 1664525 + 1013904223;
++        if (!((p_tensix->sfpu_jitter >> 16) % s_sfpu_jitter)) {
++            tensix_sfpu_idle_clock(p_tensix);
++        }
++    }
++    sfpu_clock(p_tensix, pipe, inst, true);
++}
++#else
++void tensix_sfpu_idle_clock(TensixState *) {}
++#endif
++
+ bool tensix_decode_and_execute(TensixState *p_tensix, uint32_t pipe, uint32_t inst) {
+     if (p_tensix->wait_block[pipe] && block_mask_holds(p_tensix->wait_block[pipe], inst)) {
+         p_tensix->wait_block[pipe] = 0;
+     }
++#if TT_ARCH_VERSION == 1
++    uint32_t opcode = bits<31,24>(inst);
++    if ((opcode >= TENSIX_OPCODE_SFPLOAD) && (opcode <= 0x9F)) {
++        sfpu_issue(p_tensix, pipe, inst); // SFPU instructions never stall
++        return true;
++    }
++    if ((opcode == TENSIX_OPCODE_PACR) && p_tensix->macro_pending) {
++        for (uint32_t delay = 0; delay < 8; delay++) {
++            TTSIM_VERIFY(!p_tensix->macro_sched[SFPU_STORE][delay].valid, UndefinedBehavior, "PACR with a scheduled SFPSTORE still to come");
++        }
++    }
++#endif
+     return tensix_execute_inst(p_tensix, pipe, inst);
+ }

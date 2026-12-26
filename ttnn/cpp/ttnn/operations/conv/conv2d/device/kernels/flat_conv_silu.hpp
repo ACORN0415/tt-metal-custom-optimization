@@ -2,7 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// SiLU of whole bf16 DST tiles in 14 SFPU instructions for 32 values (silu_tile: 27), Blackhole only.
+// SiLU of whole bf16 DST tiles, Blackhole only: 32 values in 11 clocks of the SFPU, or 14 instructions without
+// SFPLOADMACRO (silu_tile: 27).
 //
 //   silu(x) = max(x, 0) - t / (1 + e^t),  t = min(|x|, 87)
 //
@@ -12,7 +13,8 @@
 // second term, which is at most 0.28: the result is within 2 ulp of bf16 for every x (silu_tile: 1), and for normally
 // distributed x its rms error is 15% above that of exact rounding.
 //
-// It runs on the math thread or, so that the math engine can go on with the next subblock, on the pack thread.
+// It runs on the math thread or, so that the math engine can go on with the next subblock, on the pack thread, which
+// has the version with SFPLOADMACRO.
 #pragma once
 #include <cstdint>
 
@@ -24,6 +26,11 @@ namespace flat_silu {
 
 constexpr uint32_t ROW_LENGTH = 14;  // in the SFPU's half of the replay buffer
 constexpr uint32_t FP16B = 2;        // SFPLOAD / SFPSTORE format
+#ifdef DISABLE_SFPLOADMACRO
+constexpr uint32_t C1 = 5;
+#else
+constexpr uint32_t C1 = 11;  // -1 for everyone else: see restore_constants()
+#endif
 
 template <uint32_t LREG>
 inline void load_constant(float value) {
@@ -40,17 +47,34 @@ inline void load_constants() {
     TTI_SFPCONFIG(0, 13, 0);
     load_constant<0>(1.45473593f);
     TTI_SFPCONFIG(0, 14, 0);
-    load_constant<5>(-0.69363870f);
     load_constant<6>(1.4426950408889634f);  // 1 / ln2
     load_constant<7>(639.0f);
+#ifdef DISABLE_SFPLOADMACRO
+    load_constant<C1>(-0.69363870f);
+#else
+    load_constant<0>(-0.69363870f);
+    TTI_SFPCONFIG(0, C1, 0);
+#endif
+}
+
+// At the end of the kernel, on the thread that uses the SFPU last.
+inline void restore_constants() {
+#ifndef DISABLE_SFPLOADMACRO
+    load_constant<0>(-1.0f);
+    TTI_SFPCONFIG(0, 11, 0);
+#endif
 }
 
 // Once per thread.
 inline void init_addr_mods() {
     ckernel::addr_mod_t{}.set(ckernel::ADDR_MOD_7);
     ckernel::addr_mod_t{.dest = {.incr = 2}}.set(ckernel::ADDR_MOD_6);
+#if defined(TRISC_PACK) && !defined(DISABLE_SFPLOADMACRO)
+    ckernel::addr_mod_t{.dest = {.incr = 2 + 16}}.set(ckernel::ADDR_MOD_5);
+#endif
 }
 
+#if defined(DISABLE_SFPLOADMACRO) || !defined(TRISC_PACK)
 // Whenever something else has used the replay buffer.
 inline void record() {
     ckernel::load_replay_buf(0, ROW_LENGTH, [] {
@@ -61,7 +85,7 @@ inline void record() {
         TTI_SFPSWAP(0, 0, 9, 1);                         // x = max(x, 0)
         TTI_SFPSHFT(9, 2, 2, 1);                         // e = 2^k * m
         TTI_SFPSETEXP(127, 2, 3, 1);                     // m
-        TTI_SFPMAD(3, 13, 5, 4, 0);                      // q = C2 * m + C1
+        TTI_SFPMAD(3, 13, C1, 4, 0);                     // q = C2 * m + C1
         TTI_SFPMAD(4, 3, 14, 4, 0);                      // q = q * m + C0
         TTI_SFPMAD(2, 4, 10, 2, 0);                      // e * q + 1
         TTI_SFPARECIP(0, 2, 2, 0);                       // y = 1 / (1 + e^t)
@@ -91,6 +115,141 @@ inline void run(uint32_t h, uint32_t w, int32_t halves, uint32_t rows) {
         }
     }
 }
+
+#endif
+
+#ifndef DISABLE_SFPLOADMACRO
+// The same with SFPLOADMACRO, a load that also schedules an instruction for each other unit of the SFPU: they do a
+// swap, the last multiply-add, the rounding and the store while other instructions are issued.  A row takes 23 clocks,
+// and the next one starts after 11:
+//
+//    0  load t, schedule A       6  e = t / ln2 + 639       14  load x, schedule B    19  B: x - t * y
+//    1  t = |t|                  8  e = 2^k * m             15  y = e * q + 1         21  B: to bf16
+//    3  A: t = min(t, 87)        9  m                       16  B: x = max(x, 0)      22  B: store
+//                               10  q = C2 * m + C1         18  y = 1 / y
+//                               13  q = q * m + C0
+//
+// Slot 5 of the 11 stays empty: the swap at 16 keeps the multiply-add unit busy.  Scheduled instructions wait for
+// issued ones, not for clocks, so that nothing changes if the thread falls behind.  A result of the multiply-add unit
+// is only there two clocks later, which nothing checks when one of the two instructions is a scheduled one.
+constexpr uint32_t WINDOW_LENGTH = 22;  // two rows, whose t are in registers 0 and 1
+constexpr uint32_t E = 2, M = 3, Q = 4, X = 5;
+
+template <uint32_t UNIT /* simple, multiply-add, round, store */>
+constexpr uint32_t schedule(uint32_t slots, uint32_t instruction, uint32_t flags = 0) {
+    return (flags | (slots - 1) << 3 | instruction) << (8 * UNIT);
+}
+constexpr uint32_t STORE = 3, TEMPLATE = 4;            // instruction
+constexpr uint32_t TO_16 = 0x40, LOADED_IS_VB = 0x80;  // flags: result to register 16 (store: from it); not VC
+
+inline void configure(uint32_t index, uint32_t value) {
+    TT_SFPLOADI(0, 10 /* low half */, value & 0xffff);
+    TT_SFPLOADI(0, 8 /* high half */, value >> 16);
+    TT_SFPCONFIG(0, index, 0);
+}
+
+// Once, on one thread, before the first use on any.
+inline void init_macros() {
+    // Template 0 is A's min(t, register 12).  In B, the register loaded takes the place of both 12 and the first
+    // operand, and gets the larger one of itself and register 9 (0).
+    configure(0, TT_OP_SFPSWAP(0, 12, 9, 1));
+    configure(1, TT_OP_SFPMAD(0, Q, 0, 0, 1));  // x - t * y, x being the register loaded
+    configure(2, TT_OP_SFPMAD(1, Q, 0, 0, 1));
+    configure(3, TT_OP_SFP_STOCH_RND(0, 0, 0, 0, 0, 1));
+    constexpr uint32_t SEQUENCE = 4, MISC = 8;
+    const uint32_t b = schedule<0>(2, TEMPLATE) | schedule<2>(7, TEMPLATE + 3, TO_16) | schedule<3>(8, STORE, TO_16);
+    configure(SEQUENCE, schedule<0>(3, TEMPLATE, LOADED_IS_VB));
+    configure(SEQUENCE + 1, b | schedule<1>(5, TEMPLATE + 1));
+    configure(SEQUENCE + 2, b | schedule<1>(5, TEMPLATE + 2));
+    TTI_SFPCONFIG(0xF00 /* wait for instructions */ | FP16B /* of the store */, MISC, 1);
+    TTI_SFPNOP;
+}
+
+#ifdef TRISC_PACK
+#define FLAT_SILU_LOAD_T(ODD, ADDRESS) TTI_SFPLOADMACRO(0 << 2 | (ODD), FP16B, ckernel::ADDR_MOD_7, ADDRESS)
+#define FLAT_SILU_LOAD_X(ODD, ADDR_MOD) TTI_SFPLOADMACRO((1 + (ODD)) << 2 | (X & 3), FP16B, ADDR_MOD, X >> 2)
+
+inline void record() {
+    ckernel::load_replay_buf(0, WINDOW_LENGTH, [] {
+        FLAT_SILU_LOAD_T(0, 2);
+        TTI_SFPABS(0, 0, 0, 1);
+        TTI_SFPMAD(Q, M, 14, Q, 0);
+        FLAT_SILU_LOAD_X(1, ckernel::ADDR_MOD_6);
+        TTI_SFPMAD(E, Q, 10, Q, 0);
+        TTI_SFPNOP;
+        TTI_SFPMAD(0, 6, 7, E, 0);
+        TTI_SFPARECIP(0, Q, Q, 0);
+        TTI_SFPSHFT(9, E, E, 1);
+        TTI_SFPSETEXP(127, E, M, 1);
+        TTI_SFPMAD(M, 13, C1, Q, 0);
+        FLAT_SILU_LOAD_T(1, 2);
+        TTI_SFPABS(0, 1, 1, 1);
+        TTI_SFPMAD(Q, M, 14, Q, 0);
+        FLAT_SILU_LOAD_X(0, ckernel::ADDR_MOD_6);
+        TTI_SFPMAD(E, Q, 10, Q, 0);
+        TTI_SFPNOP;
+        TTI_SFPMAD(1, 6, 7, E, 0);
+        TTI_SFPARECIP(0, Q, Q, 0);
+        TTI_SFPSHFT(9, E, E, 1);
+        TTI_SFPSETEXP(127, E, M, 1);
+        TTI_SFPMAD(M, 13, C1, Q, 0);
+    });
+}
+
+// The first window of a face also ends the last row of the face before it.
+inline void run(uint32_t h, uint32_t w, int32_t halves, uint32_t rows) {
+    TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
+    bool started = false;
+    uint32_t skipped = 0;  // faces
+    const auto skip_faces = [](uint32_t faces) {
+        for (; faces; --faces) {
+            TTI_INCRWC(0, 8, 0, 0);
+            TTI_INCRWC(0, 8, 0, 0);
+        }
+    };
+    for (uint32_t row = 0; row < h * 32; row += 32) {
+        for (uint32_t column = 0; column < w * 2; column += 2) {
+            for (uint32_t face = 0; face < 4; ++face) {
+                if (static_cast<int32_t>(column + (face & 1)) >= halves || row + (face & 2) * 8 >= rows) {
+                    ++skipped;
+                    continue;
+                }
+                if (!started) {
+                    skip_faces(skipped);
+                    FLAT_SILU_LOAD_T(0, 0);
+                    TTI_REPLAY(1, 2, 0, 0);
+                    TTI_SFPNOP;
+                    TTI_REPLAY(4, WINDOW_LENGTH - 4, 0, 0);
+                    started = true;
+                } else if (skipped) {
+                    TT_SFPLOADMACRO(0, FP16B, ckernel::ADDR_MOD_7, 2 + 16 * skipped);
+                    TTI_REPLAY(1, 2, 0, 0);
+                    FLAT_SILU_LOAD_X(1, ckernel::ADDR_MOD_5);
+                    skip_faces(skipped - 1);
+                    TTI_REPLAY(4, WINDOW_LENGTH - 4, 0, 0);
+                } else {
+                    TTI_REPLAY(0, WINDOW_LENGTH, 0, 0);
+                }
+                skipped = 0;
+#pragma GCC unroll 3
+                for (uint32_t i = 0; i < 3; ++i) {
+                    TTI_REPLAY(0, WINDOW_LENGTH, 0, 0);
+                }
+            }
+        }
+    }
+    if (started) {
+        TTI_REPLAY(2, 6, 0, 0);  // up to the reciprocal
+        TTI_SFPNOP;              // for what it has scheduled
+        TTI_SFPNOP;
+        TTI_SFPNOP;
+        TTI_SFPNOP;
+    }
+}
+#undef FLAT_SILU_LOAD_T
+#undef FLAT_SILU_LOAD_X
+#endif
+#endif
 
 }  // namespace flat_silu
 #endif
