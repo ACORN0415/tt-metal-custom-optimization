@@ -653,6 +653,10 @@ void kernel_main() {
     if (!skip_compute) {
         reconfig_data_format(out_cb_id, FUSED_RESIDUAL_CB);
         pack_reconfig_data_format(FUSED_SUM_CB);
+        if constexpr (pack_relu) {
+            // The activation is of the output alone: the sum may be negative.
+            pack_relu_config(ReluConfig::none());
+        }
         add_init(out_cb_id, FUSED_RESIDUAL_CB);
         cb_wait_front(out_cb_id, FUSED_RESIDUAL_NTILES);
         cb_wait_front(FUSED_RESIDUAL_CB, FUSED_RESIDUAL_NTILES);

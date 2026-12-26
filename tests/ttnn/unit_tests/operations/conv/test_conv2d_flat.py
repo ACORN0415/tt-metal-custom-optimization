@@ -358,6 +358,19 @@ def test_flat_c2f_buffer_and_program_cache(device, c):
             assert _pcc(got[..., (2 + i) * c : (3 + i) * c], expected[..., (2 + i) * c : (3 + i) * c]) > 0.999
 
 
+@pytest.mark.parametrize("flat", ["0", "1"])
+@pytest.mark.parametrize("h, w, c, k, stride", [(20, 20, 80, 144, 1), (24, 24, 32, 64, 2)])
+def test_residual_is_added_behind_the_relu(device, monkeypatch, h, w, c, k, stride, flat):
+    torch.manual_seed(0)
+    monkeypatch.setenv("TT_CONV_FLAT", flat)
+    conv = Conv(device, h, w, c, k, stride, ttnn.UnaryWithParam(ttnn.UnaryOpType.RELU))
+    x = torch.randn(1, 1, h * w, c).bfloat16()
+    residual = torch.randn(1, 1, h * w // stride**2, k).bfloat16()
+    y = ttnn.to_torch(conv(_to_device(x, device), residual_tensor=_to_device(residual, device)))
+    assert conv.ran_flat() == (flat == "1")
+    assert _pcc(y, torch.relu(conv.golden(x)) + residual) > 0.999
+
+
 def test_flat_residual_is_the_output(device):
     # y += conv(x), three times on new buffers.
     torch.manual_seed(0)
