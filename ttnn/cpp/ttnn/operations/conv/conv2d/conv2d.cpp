@@ -1329,9 +1329,10 @@ std::vector<uint32_t> launch_flat_steps(
     while (true) {
         const uint32_t code = ttnn::prim::conv2d_flat_code(program.params, inputs);
         const size_t last = program.last_step();
-        // With as many different steps as one that did not fit it is as large.  Convs side by side as the only step
-        // have not been checked yet.
-        if (last > 0 ? code < failed_code : program.steps.size() == 1 || flat_steps_fit(program.params, inputs)) {
+        // With about as much code as one that did not fit it does not either.  Convs side by side as the only step have
+        // not been checked yet.
+        if (last > 0 ? code + code / 32 < failed_code
+                     : program.steps.size() == 1 || flat_steps_fit(program.params, inputs)) {
             try {
                 return launch(program);
             } catch (const std::exception& e) {

@@ -41,7 +41,7 @@ struct Reader {
 private:
     template <typename Cfg>
     __attribute__((noinline)) void run_step(uint32_t step, uint32_t src_wt, uint32_t res_wt) {
-        constexpr uint32_t Ct = Cfg::Ct;
+        const uint32_t Ct = Cfg::Ct;
         const FlatGeometry g = flat_geometry(step);
         if (g.nt == 0) {
             sit_out(step);
@@ -88,39 +88,32 @@ private:
         }
 
         // This kernel's share of the input, a few rows per DRAM round trip, never across the end of the CB.
-        constexpr uint32_t SRC_CB_ROWS = Cfg::template CB_TILES<CB_SRC> / Ct, READ_ROWS = 4;
-        if constexpr (Cfg::HOLDS_INPUT && SRC_CB_ROWS <= READ_ROWS) {
-            if (rows > 0) {
-                read_input_rows<Cfg>(in, rows, src, [&]() __attribute__((always_inline)) { wait(0); });
-                noc_async_read_barrier();
-                push_tiles(CB_SRC, rows * Ct);
-            }
-        } else {
-            for (uint32_t r = 0, cb_row = 0, batch = 0; r < rows; r += batch) {
-                batch = rows - r < READ_ROWS ? rows - r : READ_ROWS;
-                if (r > 0) {
-                    if constexpr (Cfg::KERNEL == 1 && RESIDUAL_CHUNKS<Cfg>) {
-                        // CB_SRC holds a chunk.
-                        if (cb_row == 0) {
-                            read_residual<Cfg>(step, res_wt, g, r);
-                            begin_read_tiles();
-                        }
-                    }
-                    in = input_rows(step, src_wt, r);
-                    if constexpr (Cfg::SKIP_FIRST_HALF || Cfg::SKIP_LAST_HALF) {
+        constexpr uint32_t READ_ROWS = 4;
+        const uint32_t src_cb_rows = Cfg::HOLDS_INPUT ? 0 : Cfg::template CB_TILES<CB_SRC> / Ct;
+        for (uint32_t r = 0, cb_row = 0, batch = 0; r < rows; r += batch) {
+            batch = rows - r < READ_ROWS ? rows - r : READ_ROWS;
+            if (r > 0) {
+                if constexpr (Cfg::KERNEL == 1 && RESIDUAL_CHUNKS<Cfg>) {
+                    // CB_SRC holds a chunk.
+                    if (cb_row == 0) {
+                        read_residual<Cfg>(step, res_wt, g, r);
                         begin_read_tiles();
                     }
                 }
-                if constexpr (!Cfg::HOLDS_INPUT) {
-                    batch = SRC_CB_ROWS - cb_row < batch ? SRC_CB_ROWS - cb_row : batch;
-                    cb_reserve_back(CB_SRC, batch * Ct);
+                in = input_rows(step, src_wt, r);
+                if constexpr (Cfg::SKIP_FIRST_HALF || Cfg::SKIP_LAST_HALF) {
+                    begin_read_tiles();
                 }
-                read_input_rows<Cfg>(
-                    in, batch, src + cb_row * Ct * TILE_BYTES, [&]() __attribute__((always_inline)) { wait(r); });
-                cb_row = !Cfg::HOLDS_INPUT && cb_row + batch == SRC_CB_ROWS ? 0 : cb_row + batch;
-                noc_async_read_barrier();
-                push_tiles(CB_SRC, batch * Ct);
             }
+            if constexpr (!Cfg::HOLDS_INPUT) {
+                batch = src_cb_rows - cb_row < batch ? src_cb_rows - cb_row : batch;
+                cb_reserve_back(CB_SRC, batch * Ct);
+            }
+            read_input_rows<Cfg>(
+                in, batch, src + cb_row * Ct * TILE_BYTES, [&]() __attribute__((always_inline)) { wait(r); });
+            cb_row = !Cfg::HOLDS_INPUT && cb_row + batch == src_cb_rows ? 0 : cb_row + batch;
+            noc_async_read_barrier();
+            push_tiles(CB_SRC, batch * Ct);
         }
         if (rows < g.nv) {
             // The writer put the other rows right behind (the CB holds all of them then).
@@ -253,7 +246,7 @@ private:
     // The tiles from output row r0 on: all of them, or those of the chunk, as soon as the last chunk has left CB_OUT.
     template <typename Cfg>
     FORCE_INLINE void read_residual(uint32_t step, uint32_t res_wt, const FlatGeometry& g, uint32_t r0) {
-        constexpr uint32_t KC = Cfg::KC, TILES = Cfg::template CB_TILES<CB_RESIDUAL>;
+        const uint32_t KC = Cfg::KC;
         uint32_t nt = g.nt - r0;
         if constexpr (RESIDUAL_CHUNKS<Cfg>) {
             if (nt > Cfg::CHUNK_ROWS) {
@@ -268,7 +261,7 @@ private:
         }
         const uint32_t address = step_arg(step, ARG_RES_ADDR);
         const uint32_t half0 = step_arg(step, ARG_RES_HALF0), k0 = step_arg(step, ARG_K0);
-        constexpr uint32_t ROW = KC * TILE_BYTES;
+        const uint32_t ROW = KC * TILE_BYTES;
         const uint32_t begin = region.at<Cfg, Cfg::RESIDUAL_IN_OUTPUT ? CB_OUT : CB_RESIDUAL>(), end = begin + nt * ROW;
         const bool whole_tiles = half0 % 2 == 0;
         if (whole_tiles) {
@@ -313,7 +306,7 @@ private:
             zero_chunks(first + 2 * FACE_BYTES, end, ROW, FACE_BYTES);
         }
         noc_async_read_barrier();
-        push_tiles(CB_RESIDUAL, TILES);
+        push_tiles(CB_RESIDUAL, Cfg::template CB_TILES<CB_RESIDUAL>);
     }
 };
 

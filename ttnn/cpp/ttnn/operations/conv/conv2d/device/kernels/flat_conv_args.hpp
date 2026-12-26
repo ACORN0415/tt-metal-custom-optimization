@@ -9,9 +9,11 @@
 // cores.
 //
 // Compile time: a header, then the configuration index of every part, then the configurations: parts that differ
-// only in runtime arguments (addresses, channel offsets, the core's share of the work) share one, and its code.
-// Runtime: for the data-movement kernels some words of the program, then STEP_RT_ARGS words per step, about the core's
-// part of it.
+// only in runtime arguments (addresses, channel offsets, the core's share of the work) share one, and its code.  So do
+// parts of the same kind with other sizes: what they do not have in common is not a constant for them but comes from a
+// table (Word).  What is of the same kind differs between the threads of the compute kernel and the data-movement
+// kernels (SharedConfigs in conv2d_flat_program_factory.cpp). Runtime: for the data-movement kernels some words of the
+// program, then STEP_RT_ARGS words per step, about the core's part of it.  Common: the table.
 //
 // All steps use the same circular buffer ids over one L1 region; at the start of a step every RISC points its own
 // view of them at the places the step's configuration gives.  That is safe because no RISC of any core still uses the
@@ -22,15 +24,19 @@
 #include <utility>
 
 constexpr uint32_t NUM_STEPS = get_compile_time_arg_val(0);
-constexpr uint32_t NUM_CONFIGS = get_compile_time_arg_val(1);
-constexpr uint32_t NUM_CORES = get_compile_time_arg_val(2);          // of the program
-constexpr uint32_t WEIGHT_AREA_TILES = get_compile_time_arg_val(3);  // the most weights and bias of a step
-constexpr uint32_t ZERO_TILES = get_compile_time_arg_val(4);         // zeros at the end of the region
-constexpr uint32_t ACCESSOR_CT_ARGS = get_compile_time_arg_val(5);   // words of the (one) tensor accessor
-constexpr uint32_t NUM_PARTS = get_compile_time_arg_val(6);          // of all steps
-constexpr uint32_t ACCESSOR_CT_BASE = 7;                             // every tensor is a DRAM-interleaved bf16 TILE one
-constexpr uint32_t PART_CT_BASE = ACCESSOR_CT_BASE + ACCESSOR_CT_ARGS;
-constexpr uint32_t PART_CT_ARGS = 5;  // see Part
+constexpr uint32_t NUM_CORES = get_compile_time_arg_val(1);          // of the program
+constexpr uint32_t WEIGHT_AREA_TILES = get_compile_time_arg_val(2);  // the most weights and bias of a step
+constexpr uint32_t ZERO_TILES = get_compile_time_arg_val(3);         // zeros at the end of the region
+constexpr uint32_t ACCESSOR_CT_ARGS = get_compile_time_arg_val(4);   // words of the (one) tensor accessor
+constexpr uint32_t NUM_PARTS = get_compile_time_arg_val(5);          // of all steps
+// Where the parts are, and behind them their configurations: each thread of the compute kernel has its own.
+#ifdef COMPILE_FOR_TRISC
+constexpr uint32_t PART_CT_BASE = get_compile_time_arg_val(6 + COMPILE_FOR_TRISC);
+#else
+constexpr uint32_t PART_CT_BASE = get_compile_time_arg_val(6);
+#endif
+constexpr uint32_t ACCESSOR_CT_BASE = 9;  // every tensor is a DRAM-interleaved bf16 TILE one
+constexpr uint32_t PART_CT_ARGS = 6;      // see Part
 constexpr uint32_t CONFIG_CT_BASE = PART_CT_BASE + NUM_PARTS * PART_CT_ARGS;
 constexpr uint32_t FLAT_UPSAMPLE = 2;  // the KERNEL of an upsample step
 // Weights and bias of a step arrive while the step before it still runs: consecutive steps keep them in two areas in
@@ -52,32 +58,62 @@ enum FlatCb : uint32_t {
     NUM_FLAT_CBS
 };
 
-// Must match FlatConfig in conv2d_flat_program_factory.cpp.
+// Of the part that the kernel is busy with: the words of its configuration that it does not share.
+static const uint16_t* part_words;
+
+// A word of a configuration, in units of SCALE, that is not the same for all parts with this code: the SLOT-th such
+// one.
+template <uint32_t SLOT, uint32_t SCALE>
+struct Word {
+    FORCE_INLINE operator uint32_t() const { return part_words[SLOT] * SCALE; }
+};
+// Something that follows from such words: worked out where it is used, by the compiler if it can be.
+template <typename F>
+struct Derived {
+    F f;
+    FORCE_INLINE constexpr operator uint32_t() const { return f(); }
+};
+template <typename F>
+Derived(F) -> Derived<F>;
+
+// Must match config_of() in conv2d_flat_program_factory.cpp.
 template <uint32_t C>
 struct Config {
-    static constexpr uint32_t WORDS = 18 + NUM_FLAT_CBS;
+    static constexpr uint32_t WORDS = 18 + NUM_FLAT_CBS + 4, BASE = CONFIG_CT_BASE + C * (1 + WORDS);
+    // Bit i: the parts that share this configuration have different words i.
+    static constexpr uint32_t IN_TABLE = get_compile_time_arg_val(BASE);
+    // A word that decides what code there is.
     template <uint32_t I>
-    static constexpr uint32_t arg = get_compile_time_arg_val(CONFIG_CT_BASE + C * WORDS + I);
+    static constexpr uint32_t arg = get_compile_time_arg_val(BASE + 1 + I);
+    // One that is a number to it.
+    template <uint32_t I, uint32_t SCALE = 1>
+    static constexpr auto number() {
+        if constexpr ((IN_TABLE >> I & 1) != 0) {
+            return Word<__builtin_popcount(IN_TABLE & ((1u << I) - 1)), SCALE>{};
+        } else {
+            return arg<I> * SCALE;
+        }
+    }
 
     static constexpr uint32_t KERNEL = arg<0>;  // 1 or 3; FLAT_UPSAMPLE: no conv, but a nearest upsample
     static constexpr uint32_t STRIDE = arg<1>;  // FLAT_UPSAMPLE: rows written per row read
-    static constexpr uint32_t Ct = arg<2>;      // activation stick width in tiles
-    static constexpr uint32_t H = arg<3>;
-    static constexpr uint32_t W = arg<4>;
-    static constexpr uint32_t F_BYTES = arg<5>;  // stride 2: bytes of F, in front of the images
-    static constexpr uint32_t FACE_ROWS =
-        arg<5>;  // instead, stride 2 and IN_PLANES: most output rows of faces of a core
-    static constexpr uint32_t IMG_BYTES = arg<6>;  // bytes of one image; IN_PLANES: of all planes that are multiplied
+    static constexpr auto Ct = number<2>();     // activation stick width in tiles
+    static constexpr auto H = number<3>();
+    static constexpr auto W = number<4>();
+    static constexpr auto F_BYTES = number<5, 64>();  // stride 2: bytes of F, in front of the images
+    static constexpr auto FACE_ROWS =
+        number<5>();  // instead, stride 2 and IN_PLANES: most output rows of faces of a core
+    static constexpr auto PLANE_BYTES = number<6, 64>();  // of a plane that is multiplied, or of an image
     // The channel window starts / ends in the middle of a tile: the other half belongs to someone else, read zeros.
     static constexpr bool SKIP_FIRST_HALF = (arg<7> & 1) != 0;
     static constexpr bool SKIP_LAST_HALF = (arg<7> & 2) != 0;
-    static constexpr uint32_t OUT_HALVES = arg<8>;  // output channels / 16, rounded up
-    static constexpr uint32_t KT = arg<9>;          // output (and weight) width in tiles
-    static constexpr uint32_t KC = arg<10>;         // output tile columns per core
-    static constexpr uint32_t SUBBLOCK_W = arg<11>;
-    static constexpr uint32_t SUBBLOCK_H = arg<12>;
-    static constexpr uint32_t CHUNK_ROWS = arg<13>;  // tile rows tilized before they are multiplied
-    static constexpr uint32_t SLICES = arg<14>;      // weight slices; semaphore ids 0..
+    static constexpr auto OUT_HALVES = number<8>();  // output channels / 16, rounded up
+    static constexpr auto KT = number<9>();          // output (and weight) width in tiles
+    static constexpr auto KC = number<10>();         // output tile columns per core
+    static constexpr auto SUBBLOCK_W = number<11>();
+    static constexpr auto SUBBLOCK_H = number<12>();
+    static constexpr auto CHUNK_ROWS = number<13>();  // tile rows tilized before they are multiplied
+    static constexpr auto SLICES = number<14>();      // weight slices; semaphore ids 0..
     static constexpr bool HAS_BIAS = (arg<15> & 1) != 0;
     static constexpr bool HAS_ACTIVATION = (arg<15> & 2) != 0;
     // Whether CB_SRC / CB_OUT has room for all input / output tiles of a core.
@@ -90,33 +126,40 @@ struct Config {
     static constexpr bool IN_PLANES = (arg<15> & 16) != 0;
     // The output of some cores begins or ends with half a row of tiles: FlatGeometry::from_lower_half().
     static constexpr bool HALF_ROWS = (arg<15> & 32) != 0;
+    // Of the last output tile there may be only the first half.
+    static constexpr bool ODD_HALVES = (arg<15> & 64) != 0;
+    // The activation matrix is so wide that the unpacker's counters do not reach its next row (flat_conv_planes.hpp).
+    static constexpr bool WIDE = (arg<15> & 128) != 0;
     static constexpr uint32_t SCALE_W = arg<16>;  // FLAT_UPSAMPLE: pixels written per pixel read
     static constexpr bool HAS_RESIDUAL = arg<17> != 0;
     // The reader puts it into CB_OUT, where the packer adds the output to it.  CB_RESIDUAL carries a token per chunk.
     static constexpr bool RESIDUAL_IN_OUTPUT = arg<17> == 2;
     template <uint32_t CB>
-    static constexpr uint32_t CB_TILES = arg<18 + CB>;
-    // Place of a circular buffer, in tiles from the end of the weight areas: in the order of FlatCb, except that
-    // weights and bias are in the areas.
+    static constexpr auto CB_TILES = number<18 + CB>();
+    // Place of a circular buffer, in tiles from the end of the weight areas, where weights and bias are.  CB_SRC comes
+    // first.
     template <uint32_t CB>
-    static constexpr uint32_t cb_start() {
-        if constexpr (CB == 0) {
-            return 0;
+    static constexpr auto cb_start() {
+        static_assert(CB == CB_SRC || CB == CB_F || CB == CB_ACT || CB == CB_RESIDUAL || CB == CB_OUT);
+        if constexpr (CB == CB_SRC) {
+            return uint32_t{0};
         } else {
-            constexpr uint32_t before = CB - 1;
-            return cb_start<before>() + (before == CB_WEIGHTS || before == CB_BIAS ? 0 : CB_TILES<before>);
+            return number<18 + NUM_FLAT_CBS + (CB == CB_F ? 0 : CB == CB_ACT ? 1 : CB == CB_RESIDUAL ? 2 : 3)>();
         }
     }
 
-    static constexpr uint32_t WEIGHT_ROWS = KERNEL * KERNEL * Ct;
-    static constexpr uint32_t SB = Ct * 64;  // stick bytes
-    static constexpr uint32_t PLANES = IN_PLANES ? 2 * Ct : 1;
-    static constexpr uint32_t PLANE_BYTES = IMG_BYTES / PLANES, PIXEL_BYTES = SB / PLANES;  // stride 1, IN_PLANES
+    static constexpr Derived WEIGHT_ROWS{[]() constexpr { return KERNEL * KERNEL * Ct; }};
+    static constexpr Derived SB{[]() constexpr { return Ct * 64; }};  // stick bytes
+    static constexpr Derived PLANES{[]() constexpr { return IN_PLANES ? 2 * Ct : uint32_t{1}; }};
+    static constexpr Derived IMG_BYTES{[]() constexpr { return PLANES * PLANE_BYTES; }};  // of one image, all planes
+    static constexpr Derived PIXEL_BYTES{[]() constexpr { return IN_PLANES ? uint32_t{32} : Ct * 64; }};
     // Of a conv.
-    static constexpr uint32_t OUT_PIXELS = ((H + STRIDE - 1) / STRIDE) * ((W + STRIDE - 1) / STRIDE);
+    static constexpr Derived OUT_PIXELS{
+        []() constexpr { return ((H + STRIDE - 1) / STRIDE) * ((W + STRIDE - 1) / STRIDE); }};
 };
 
 constexpr uint32_t TILE_BYTES = 2048;
+constexpr uint32_t MOST_SUBBLOCK_TILES = 8;  // that fit in half of DST
 // Words of the program, for the reader and for the writer.
 enum FlatReaderArg : uint32_t {
     ARG_IS_FIRST_CORE,
@@ -236,7 +279,7 @@ private:
     static constexpr bool ANY_ORDER = Cfg::HOLDS_OUTPUT && Cfg::IN_PLANES;
     // Of n > 0 rows.  A constant if it can be one: the products are made for it.
     static FORCE_INLINE uint32_t at_most(uint32_t n) {
-        constexpr uint32_t H = Cfg::SUBBLOCK_H;
+        const uint32_t H = Cfg::SUBBLOCK_H;
         return H == 1 || n > H ? H : n;
     }
 };
@@ -319,6 +362,13 @@ struct Part {
     static constexpr uint32_t SRC_WT = get_compile_time_arg_val(BASE + 2);
     static constexpr uint32_t RES_WT = get_compile_time_arg_val(BASE + 3);
     static constexpr uint32_t DST_WT = get_compile_time_arg_val(BASE + 4);
+    // Where its words are in the table.
+    static constexpr uint32_t WORDS = get_compile_time_arg_val(BASE + 5);
+    static FORCE_INLINE void select() {
+        if constexpr (Cfg::IN_TABLE != 0) {
+            part_words = reinterpret_cast<const uint16_t*>(get_common_arg_addr(0)) + WORDS;
+        }
+    }
 };
 // The number of parts of the steps before STEP.
 template <uint32_t STEP>
@@ -328,16 +378,20 @@ constexpr uint32_t parts_before() {
     }(std::make_integer_sequence<uint32_t, NUM_PARTS>{});
 }
 
-// f<Part<p>>() for the part p of the step that this core has.
+// f<Part<p>>() for the part p of the step that this core has, which is the one that Word goes by from then on.
 template <uint32_t STEP, typename F>
 FORCE_INLINE void with_part(F&& f) {
     constexpr uint32_t FIRST = parts_before<STEP>(), PARTS = parts_before<STEP + 1>() - FIRST;
+    const auto run = [&]<typename P>() __attribute__((always_inline)) {
+        P::select();
+        f.template operator()<P>();
+    };
     if constexpr (PARTS == 1) {
-        f.template operator()<Part<FIRST>>();
+        run.template operator()<Part<FIRST>>();
     } else {
         const uint32_t part = step_arg(STEP, ARG_PART);
         [&]<uint32_t... P>(std::integer_sequence<uint32_t, P...>) {
-            ((part == P ? f.template operator()<Part<FIRST + P>>() : void()), ...);
+            ((part == P ? run.template operator()<Part<FIRST + P>>() : void()), ...);
         }(std::make_integer_sequence<uint32_t, PARTS>{});
     }
 }

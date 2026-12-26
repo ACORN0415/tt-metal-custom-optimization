@@ -137,7 +137,8 @@ def test_flat_is_bit_identical_to_the_sharded_conv(device, monkeypatch, h, c, k,
 
 
 # Those of the LLK, unlike our SiLU, use all of the replay buffer, where the kernel keeps its MVMULs.
-@pytest.mark.parametrize("h, c, k, kernel", [(40, 64, 128, 1), (20, 64, 256, 3)])  # several subblocks per core
+# Some go through DST by an address mode that the MVMULs use, too.
+@pytest.mark.parametrize("h, c, k, kernel", [(40, 64, 128, 1), (20, 64, 256, 3), (40, 64, 64, 3)])
 @pytest.mark.parametrize(
     "activation",
     [
@@ -145,6 +146,9 @@ def test_flat_is_bit_identical_to_the_sharded_conv(device, monkeypatch, h, c, k,
         ttnn.UnaryWithParam(ttnn.UnaryOpType.GELU, 0.0),
         ttnn.UnaryWithParam(ttnn.UnaryOpType.TANH, 0.0),
         ttnn.UnaryWithParam(ttnn.UnaryOpType.EXP, 1.0),
+        ttnn.UnaryWithParam(ttnn.UnaryOpType.EXP, 0.0),
+        ttnn.UnaryWithParam(ttnn.UnaryOpType.RECIP),
+        ttnn.UnaryWithParam(ttnn.UnaryOpType.GTZ),
     ],
 )
 def test_flat_activation_is_bit_identical_to_the_unary_op(device, monkeypatch, h, c, k, kernel, activation):
@@ -803,8 +807,8 @@ def test_sequence_of_different_convs(device):
     torch.manual_seed(0)
     convs = [
         Conv(device, 40, 40, 32, 64, 2),
-        Conv(device, 20, 20, 64, 64),
-        Conv(device, 20, 20, 64, 128, 2),
+        *(Conv(device, 20, 20, 64, 64, 1, a, b, k) for k in (3, 1) for a in (SILU, None) for b in (True, False)),
+        Conv(device, 20, 20, 64, 128, 2, None),
         Conv(device, 10, 10, 128, 128, 1, None),
         Conv(device, 10, 10, 128, 256, kernel=1, bias=True),
         Conv(device, 10, 10, 256, 80, 1, SILU, False),
@@ -825,6 +829,23 @@ def test_sequence_of_different_convs(device):
         with ttnn.conv2d_sequence():
             outputs, ops = _operations(lambda: [run(x), ttnn.to_torch(x)][0])
         assert 1 < _flat_programs(ops) < len(convs)
+        for a, b in zip(alone, outputs):
+            assert torch.equal(a, ttnn.to_torch(b))
+
+
+def test_sequence_of_one_kind(device):
+    # Convs that share their code but have other sizes; the last 16 of the input channels, or the first ones, are alone in
+    # a tile.
+    torch.manual_seed(0)
+    x = torch.randn(1, 1, 400, 192).bfloat16()
+    t = _to_device(x, device)
+    for kernel, offset, sizes in ((1, 0, ((48, 32), (80, 64), (16, 96))), (3, 16, ((16, 32), (48, 48), (80, 64)))):
+        convs = [Conv(device, 20, 20, c, k, kernel=kernel) for c, k in sizes]
+        run = lambda: [conv(t, input_channel_offset=offset) for conv in convs]
+        alone = [ttnn.to_torch(y) for y in run()]
+        with ttnn.conv2d_sequence():
+            outputs, ops = _operations(lambda: [run(), ttnn.to_torch(t)][0])
+        assert _flat_programs(ops) == 1
         for a, b in zip(alone, outputs):
             assert torch.equal(a, ttnn.to_torch(b))
 
@@ -984,20 +1005,24 @@ def test_sequence_is_dropped_on_an_exception(device):
 
 
 def run_sequence_of_large_kernels(device, activation, recorded_before=False):
-    # 3x3 convs with nothing in common, each with the most code.  Returns the number of programs they run as.
+    # 3x3 convs of different kinds, by strides, channel windows and biases: none shares its code with another one.
+    # Returns the number of programs they run as.
     torch.manual_seed(0)
     convs, tensors = [], []
-    for i in range(10):
+    offsets = []
+    for i in range(12):
         h, stride = 20 + 4 * i, 1 + i % 2
-        convs.append(Conv(device, h, h, 48, 48, stride, activation))
+        offset, c = ((16, 48), (0, 48), (16, 32))[i // 2 % 3]
+        offsets.append(offset)
+        convs.append(Conv(device, h, h, c, 48, stride, activation, i < 6))
         x = _to_device(torch.randn(1, 1, h * h, 96), device)
         r = _to_device(torch.randn(1, 1, (h // stride) ** 2, 96), device)
         tensors.append((x, r, _to_device(torch.zeros(1, 1, (h // stride) ** 2, 48), device)))
 
     def run():
         return [
-            conv(x, input_channel_offset=16, residual_tensor=r, residual_channel_offset=16, output_tensor=y)
-            for conv, (x, r, y) in zip(convs, tensors)
+            conv(x, input_channel_offset=offset, residual_tensor=r, residual_channel_offset=16, output_tensor=y)
+            for conv, offset, (x, r, y) in zip(convs, offsets, tensors)
         ]
 
     alone = [ttnn.to_torch(y) for y in run()]

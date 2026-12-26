@@ -75,11 +75,10 @@ struct Conv2dFlatInputs {
 };
 
 // Limits of a program: runtime arguments (24 words per step; a kernel may have 4096, and they take room in the kernel
-// config buffer, too), and kernels that fit in that buffer.  Steps that differ only in tensors, their widths, channel
-// offsets of whole tiles and the like share their code; every other one adds up to 13 KB (3x3) or 6 KB (1x1), usually
-// less: here 2 units or 1.  A YOLO C2f block takes 6, or 4 without a residual.  11 units are tried in the usual 69 KB;
-// a device opened with a smaller worker_l1_size has a larger buffer.  If the kernels do not fit after all, ttnn::conv2d
-// leaves steps to the next program.
+// config buffer, too), and kernels that fit in that buffer: 69 KB, or more on a device opened with a smaller
+// worker_l1_size.  Steps of the same kind (kernel, stride, bias, activation, residual, ...) share their code whatever
+// their sizes are (SharedConfigs); every other kind adds to it.  Both functions are in bytes.  How many it will be is
+// only estimated: if the kernels do not fit after all, ttnn::conv2d leaves steps to the next program.
 constexpr uint32_t CONV2D_FLAT_MAX_STEPS = 48;
 uint32_t conv2d_flat_max_code(tt::tt_metal::distributed::MeshDevice* device);
 uint32_t conv2d_flat_code(const Conv2dFlatParams& params, const Conv2dFlatInputs& tensors);

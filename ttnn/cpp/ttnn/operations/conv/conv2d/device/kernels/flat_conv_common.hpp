@@ -258,7 +258,7 @@ FORCE_INLINE InputRows input_rows(uint32_t step, uint32_t src_wt, uint32_t r) {
 // After begin_read_tiles: issue the reads of the first n rows, as soon as wait() returns.
 template <typename Cfg, typename Wait>
 FORCE_INLINE void read_input_rows(const InputRows& in, uint32_t n, uint32_t dst, Wait wait) {
-    constexpr uint32_t Ct = Cfg::Ct, ROW_BYTES = Ct * TILE_BYTES;
+    const uint32_t Ct = Cfg::Ct, ROW_BYTES = Ct * TILE_BYTES;
     read_pages(in.at, in.address, in.page, in.src_wt, n, Ct, dst, wait);
     // Faces 0 and 2 hold the first half of the channels of a tile, 1 and 3 the second one.
     auto zero_half = [&](uint32_t tile, uint32_t half) {
@@ -300,7 +300,7 @@ struct FlatSpan {
 };
 template <typename Cfg>
 FORCE_INLINE FlatSpan flat_span(const FlatGeometry& g) {
-    constexpr uint32_t W = Cfg::W, HW = Cfg::H * Cfg::W;
+    const uint32_t W = Cfg::W, HW = Cfg::H * W;
     const uint32_t first_read = g.v0 * (Cfg::IN_PLANES ? 16 : 32),
                    lead = static_cast<uint32_t>(static_cast<int32_t>(first_read) - g.f0);
     const uint32_t output = static_cast<uint32_t>(static_cast<int32_t>(g.first * 16) - g.f0);  // first output pixel
@@ -312,8 +312,8 @@ FORCE_INLINE FlatSpan flat_span(const FlatGeometry& g) {
 // The pixels [first, end) of F, in all planes.
 template <typename Cfg>
 FORCE_INLINE void clear_pixels(uint32_t first, uint32_t end, uint32_t f) {
-    constexpr uint32_t PIXEL = Cfg::PIXEL_BYTES;
-    if constexpr (Cfg::PLANES > 1) {
+    const uint32_t PIXEL = Cfg::PIXEL_BYTES;
+    if constexpr (Cfg::IN_PLANES) {
         zero_every(f + first * PIXEL, f + Cfg::IMG_BYTES, Cfg::PLANE_BYTES, (end - first) * PIXEL);
     } else {
         zero(f + first * PIXEL, (end - first) * PIXEL);
@@ -444,7 +444,7 @@ FORCE_INLINE void begin_read_planes() { noc_async_read_one_packet_set_state(0, F
 // Waits for the step, but not before everything else is done.
 template <typename Cfg>
 FORCE_INLINE void read_planes(const FacesToRead& from, uint32_t step) {
-    constexpr uint32_t PIXELS = Cfg::H * Cfg::W;
+    const uint32_t PIXELS = Cfg::H * Cfg::W;
     if (from.row == from.end) {
         wait_for_step(step);
         return;
@@ -513,7 +513,7 @@ struct PairSpan {
 template <typename Cfg>
 FORCE_INLINE PairSpan pair_span(const FlatGeometry& g, uint32_t f) {
     using S = Split<Cfg>;
-    constexpr uint32_t PIXEL = Cfg::PIXEL_BYTES;
+    const uint32_t PIXEL = Cfg::PIXEL_BYTES;
     const uint32_t first = g.first * 16, end = g.end * 16;
     // In front of the first output pixel of a row there is nothing.
     const uint32_t even = 2 * first - (first % S::OW != 0);
@@ -557,7 +557,7 @@ constexpr uint32_t ALL_PIXELS = 0xffffffff;  // `end` of the last share
 // (LAST_PIXEL, column -1) or the first (column +1).  The reader makes the latter, and clears F around the image first.
 template <typename Cfg, bool LAST_PIXEL>
 inline void make_image_stride1(const FlatGeometry& g, uint32_t step, uint32_t f, uint32_t image) {
-    constexpr uint32_t W = Cfg::W, PIXEL = Cfg::PIXEL_BYTES;
+    const uint32_t W = Cfg::W, PIXEL = Cfg::PIXEL_BYTES;
     const FlatSpan s = flat_span<Cfg>(g);
     volatile tt_l1_ptr uint32_t* border = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_BORDER));
     cb_wait_front(CB_F, g.nv * Cfg::Ct);
@@ -584,8 +584,8 @@ inline void make_image_stride1(const FlatGeometry& g, uint32_t step, uint32_t f,
 // last pixel pair of every row zeroed into `image_prev`.
 template <typename Cfg, uint32_t ODD>
 inline void make_images_stride2(const FlatGeometry& g, uint32_t f, uint32_t image, uint32_t image_prev) {
-    constexpr uint32_t H = Cfg::H, W = Cfg::W, SB = Cfg::SB;
-    constexpr uint32_t ROW_BYTES = W * SB, OH = H / 2, OW = W / 2;
+    const uint32_t H = Cfg::H, W = Cfg::W, SB = Cfg::SB;
+    const uint32_t ROW_BYTES = W * SB, OH = H / 2, OW = W / 2;
     const uint32_t above = g.i0 < 0 ? static_cast<uint32_t>(-g.i0) : 0;  // rows of zeros
     const uint32_t r0 = g.i0 < 0 ? 0 : g.i0;
     const uint32_t end_row = static_cast<uint32_t>(g.i0 + static_cast<int32_t>(g.in));
@@ -620,8 +620,9 @@ inline void make_images_stride2(const FlatGeometry& g, uint32_t f, uint32_t imag
 // first tile row's).  Every input row repeats STRIDE times, every pixel of it SCALE_W times.
 template <typename Cfg>
 inline void upsample_pixels(const FlatGeometry& g, uint32_t begin, uint32_t end, uint32_t f, uint32_t image) {
-    constexpr uint32_t W = Cfg::W, SB = Cfg::SB, SH = Cfg::STRIDE, SW = Cfg::SCALE_W, OW = W * SW;
-    static_assert(SB <= NOC_MAX_BURST_SIZE);
+    constexpr uint32_t SH = Cfg::STRIDE, SW = Cfg::SCALE_W;
+    const uint32_t W = Cfg::W, SB = Cfg::SB, OW = W * SW;
+    ASSERT(SB <= NOC_MAX_BURST_SIZE);
     const uint32_t first = g.t0 * 32, total = Cfg::H * SH * OW - first;  // output pixels from this core's first on
     const uint32_t valid = end < total ? end : total;
     if (valid < end) {

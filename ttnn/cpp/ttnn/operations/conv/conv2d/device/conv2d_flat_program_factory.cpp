@@ -142,14 +142,14 @@ uint64_t order_subblocks(
 int32_t floor_div(int32_t a, int32_t b) { return a >= 0 ? a / b : -((-a + b - 1) / b); }
 int32_t ceil_div(int32_t a, int32_t b) { return -floor_div(-a, b); }
 
-// The counters of an unpacker go up to 255.  It reaches the next plane in up to 3 equal steps of up to 255 faces, and
-// what is behind all planes in up to 255 such steps (flat_planes::Steps).
-constexpr uint32_t MOST_COUNTED = 255, MOST_STEPS = 3;
+// The counters of an unpacker go up to 255.  It reaches the next plane in up to 3 equal steps of so many faces that it
+// can count on for the rows of a subblock, and what is behind all planes in up to 255 such steps (flat_planes::Steps).
+constexpr uint32_t MOST_COUNTED = 255, MOST_STEP_FACES = MOST_COUNTED - 2 * 8, MOST_STEPS = 3;
 bool can_count(uint32_t faces, uint32_t planes) {
-    const uint32_t steps = tt::div_up(faces, MOST_COUNTED);
+    const uint32_t steps = tt::div_up(faces, MOST_STEP_FACES);
     return steps <= MOST_STEPS && planes * steps < MOST_COUNTED;
 }
-uint32_t round_up_to_steps(uint32_t faces) { return tt::round_up(faces, tt::div_up(faces, MOST_COUNTED)); }
+uint32_t round_up_to_steps(uint32_t faces) { return tt::round_up(faces, tt::div_up(faces, MOST_STEP_FACES)); }
 
 // Stride 2: the sizes of F and of the images made from it, Split in kernels/flat_conv_split.hpp.
 bool set_split_planes(Conv2dFlatLayout& l, uint32_t out_width) {
@@ -344,7 +344,10 @@ Conv2dFlatLayout conv2d_flat_layout(CoreCoord grid, const Conv2dFlatStep& step, 
     }
     if (upsample) {
         l.subblock_h = 1;
-        l.subblock_w = l.cols;
+        l.subblock_w = std::min(l.cols, FLAT_DST_TILES);  // of the writer
+        while (l.cols % l.subblock_w != 0) {
+            --l.subblock_w;
+        }
         l.cb_act_tiles = l.rows * l.ct;
     } else {
         if (!l.in_planes) {
@@ -534,7 +537,12 @@ uint32_t weight_slices(const Conv2dFlatStep& step, const Conv2dFlatLayout& l) {
     return std::min({l.group_cores, step.kernel * step.kernel * l.ct, FLAT_MAX_WEIGHT_SLICES});
 }
 
-// The compile-time words of a step: Config in kernels/flat_conv_args.hpp.
+// The words of a step's configuration: Config in kernels/flat_conv_args.hpp.
+constexpr uint32_t FLAT_BYTES_UNIT = 64;  // of the numbers of bytes among them
+constexpr size_t KERNEL_WORD = 0, STRIDE_WORD = 1, CHANNEL_WINDOW_WORD = 7, SUBBLOCK_W_WORD = 11, SUBBLOCK_H_WORD = 12,
+                 FLAGS_WORD = 15, SCALE_W_WORD = 16, RESIDUAL_WORD = 17, FIRST_CB_WORD = 18;
+constexpr uint32_t FLAG_BIAS = 1, FLAG_ACTIVATION = 2, FLAG_HOLDS_INPUT = 4, FLAG_HOLDS_OUTPUT = 8, FLAG_IN_PLANES = 16,
+                   FLAG_HALF_ROWS = 32, FLAG_ODD_HALVES = 64, FLAG_WIDE = 128;
 std::vector<uint32_t> config_of(const Conv2dFlatStep& step, const Conv2dFlatLayout& l) {
     constexpr uint32_t TW = tt::constants::TILE_WIDTH;
     const uint32_t first_half = step.input_channel_offset % TW;
@@ -542,24 +550,32 @@ std::vector<uint32_t> config_of(const Conv2dFlatStep& step, const Conv2dFlatLayo
         std::all_of(l.cores.begin(), l.cores.end(), [&](const auto& core) { return core.nv * l.ct <= l.cb_src_tiles; });
     const bool half_rows = std::any_of(
         l.cores.begin(), l.cores.end(), [](const auto& core) { return core.first % 2 != 0 || core.end % 2 != 0; });
+    // Where the circular buffers start, in the order of FlatCb.  Weights and bias have a place of their own.
+    const uint32_t cb_act = l.cb_src_tiles + l.cb_f_tiles + 2 * l.cb_ready_tiles;
+    const uint32_t out_halves = tt::div_up(step.out_channels, 16);
+    // Of the activation matrix, if there is one, in tiles.
+    const uint32_t act_width = l.ct * (step.kernel != 3 ? 1 : step.stride == 1 ? 9 : 12);
+    const uint32_t cb_residual = cb_act + l.cb_act_tiles, cb_out = cb_residual + l.cb_residual_tiles;
     return {
         step.kernel,
         step.stride,
         l.ct,
         step.input_height,
         step.input_width,
-        l.in_planes && step.stride == 2 ? l.face_rows : l.f_bytes,
-        l.image_bytes,
+        l.in_planes && step.stride == 2 ? l.face_rows : l.f_bytes / FLAT_BYTES_UNIT,
+        l.image_bytes / (l.in_planes ? 2 * l.ct : 1) / FLAT_BYTES_UNIT,
         (first_half != 0 ? 1u : 0u) | ((first_half + step.in_channels) % TW != 0 ? 2u : 0u),
-        tt::div_up(step.out_channels, 16),
+        out_halves,
         l.groups * l.cols,
         l.cols,
         l.subblock_w,
         l.subblock_h,
         l.chunk_rows,
         weight_slices(step, l),
-        (step.bias.has_value() ? 1u : 0u) | (step.activation.has_value() ? 2u : 0u) | (holds_input ? 4u : 0u) |
-            (l.chunk_rows == l.rows ? 8u : 0u) | (l.in_planes ? 16u : 0u) | (half_rows ? 32u : 0u),
+        (step.bias.has_value() ? FLAG_BIAS : 0u) | (step.activation.has_value() ? FLAG_ACTIVATION : 0u) |
+            (holds_input ? FLAG_HOLDS_INPUT : 0u) | (l.chunk_rows == l.rows ? FLAG_HOLDS_OUTPUT : 0u) |
+            (l.in_planes ? FLAG_IN_PLANES : 0u) | (half_rows ? FLAG_HALF_ROWS : 0u) |
+            (out_halves % 2 != 0 ? FLAG_ODD_HALVES : 0u) | (!l.in_planes && act_width > 255 ? FLAG_WIDE : 0u),
         step.scale_w,
         !step.residual.has_value() ? 0u
         : l.residual_in_output     ? 2u
@@ -572,17 +588,131 @@ std::vector<uint32_t> config_of(const Conv2dFlatStep& step, const Conv2dFlatLayo
         l.cb_weights_tiles,
         l.cb_bias_tiles,
         l.cb_residual_tiles,
-        l.cb_out_tiles};
+        l.cb_out_tiles,
+        l.cb_src_tiles,
+        cb_act,
+        cb_residual,
+        cb_out};
 }
+
+// Who has code of its own: the data-movement kernels, and the three threads of the compute kernel.
+enum class FlatRisc { DATA_MOVEMENT, UNPACK, MATH, PACK };
+
+// Configurations as a kernel is compiled for them.  Those of the same kind share one, and its code: words that they do
+// not have in common are in a table then, 16 bits each.
+struct SharedConfigs {
+    // Of the part_configs that they are made from: which one, and where its words start in the table.
+    std::vector<uint32_t> index, table_offset;
+    std::vector<uint32_t> compile_time_args;  // of all: a bit for every word that is in the table, and the words
+    std::vector<uint32_t> firsts;             // of every kind: the first of the part_configs that has it
+    std::vector<uint32_t> table;              // two words each
+
+    SharedConfigs(std::vector<std::vector<uint32_t>> part_configs, FlatRisc risc) {
+        for (auto& config : part_configs) {
+            drop_unused(config, risc);
+        }
+        std::vector<std::vector<size_t>> groups;
+        for (size_t i = 0; i < part_configs.size(); ++i) {
+            const auto group = std::find_if(groups.begin(), groups.end(), [&](const auto& g) {
+                return same_kind(part_configs[g.front()], part_configs[i], risc);
+            });
+            if (group == groups.end()) {
+                groups.push_back({i});
+            } else {
+                group->push_back(i);
+            }
+        }
+        index.resize(part_configs.size());
+        table_offset.resize(part_configs.size());
+        std::vector<uint32_t> words;
+        for (uint32_t g = 0; g < groups.size(); ++g) {
+            firsts.push_back(groups[g].front());
+            auto common = part_configs[groups[g].front()];
+            uint32_t in_table = 0;
+            for (const size_t i : groups[g]) {
+                common[FLAGS_WORD] |= part_configs[i][FLAGS_WORD];
+                for (size_t w = 0; w < common.size(); ++w) {
+                    in_table |= uint32_t{w != FLAGS_WORD && part_configs[i][w] != common[w]} << w;
+                }
+            }
+            compile_time_args.push_back(in_table);
+            for (size_t w = 0; w < common.size(); ++w) {
+                compile_time_args.push_back((in_table >> w & 1) != 0 ? 0 : common[w]);
+            }
+            for (const size_t i : groups[g]) {
+                index[i] = g;
+                table_offset[i] = words.size();
+                for (size_t w = 0; w < common.size(); ++w) {
+                    if ((in_table >> w & 1) != 0) {
+                        words.push_back(part_configs[i][w]);
+                    }
+                }
+            }
+        }
+        for (size_t i = 0; i < words.size(); i += 2) {
+            table.push_back(words[i] | (i + 1 < words.size() ? words[i + 1] << 16 : 0));
+        }
+    }
+
+private:
+    // What there is no use for.
+    static void drop_unused(std::vector<uint32_t>& config, FlatRisc risc) {
+        const auto drop = [&](uint32_t flags, std::initializer_list<uint32_t> cbs) {
+            config[FLAGS_WORD] &= ~flags;
+            for (const uint32_t cb : cbs) {
+                config[FIRST_CB_WORD + cb] = 0;
+            }
+        };
+        switch (risc) {
+            // Not the tiles of CB_F, of the two CBs that only count, of weights and bias.
+            case FlatRisc::DATA_MOVEMENT: drop(FLAG_ACTIVATION | FLAG_ODD_HALVES | FLAG_WIDE, {1, 2, 3, 5, 6}); break;
+            case FlatRisc::UNPACK: drop(FLAG_ACTIVATION | FLAG_ODD_HALVES, {}); break;
+            case FlatRisc::MATH:
+                drop(FLAG_HOLDS_INPUT | FLAG_WIDE, {});
+                std::fill(config.begin() + FIRST_CB_WORD, config.end(), 0);
+                break;
+            case FlatRisc::PACK: drop(FLAG_BIAS | FLAG_HOLDS_INPUT | FLAG_WIDE, {2, 3, 5, 6}); break;
+        }
+    }
+    static bool same_kind(const std::vector<uint32_t>& a, const std::vector<uint32_t>& b, FlatRisc risc) {
+        // Words that decide what code there is.
+        for (const size_t word : {KERNEL_WORD, STRIDE_WORD, CHANNEL_WINDOW_WORD, SCALE_W_WORD, RESIDUAL_WORD}) {
+            if (a[word] != b[word]) {
+                return false;
+            }
+        }
+        // Products are unpacked by other code if no subblock has more than one row.
+        if (risc == FlatRisc::UNPACK && (a[SUBBLOCK_H_WORD] == 1) != (b[SUBBLOCK_H_WORD] == 1)) {
+            return false;
+        }
+        // The LLK's tilizer and untilizer are compiled for the width of a block.
+        if (risc != FlatRisc::DATA_MOVEMENT && (a[KERNEL_WORD] == CONV2D_FLAT_UPSAMPLE ||
+                                                (a[KERNEL_WORD] == 3 && (a[FLAGS_WORD] & FLAG_IN_PLANES) == 0))) {
+            return false;
+        }
+        const auto fits = [](uint32_t word) { return word <= std::numeric_limits<uint16_t>::max(); };
+        // Code for half rows, or half tiles, does for a step without them, too.
+        constexpr uint32_t MERGED = FLAG_HALF_ROWS | FLAG_ODD_HALVES;
+        return (a[FLAGS_WORD] | MERGED) == (b[FLAGS_WORD] | MERGED) && std::all_of(a.begin(), a.end(), fits) &&
+               std::all_of(b.begin(), b.end(), fits);
+    }
+};
 }  // namespace
 
 namespace {
-uint32_t code_of(const std::vector<std::vector<uint32_t>>& configs) {
-    uint32_t units = 0;
-    for (const auto& config : configs) {
-        units += config[0] == 3 ? 2 : 1;  // the kernel size
+// Bytes in the kernel config buffer of a program of `steps` steps, about: fitted to the programs of 3 to 39 steps that
+// YOLOv8n makes with buffers of 50 to 200 KB; 10 KB more or less.
+uint32_t code_of(const std::vector<std::vector<uint32_t>>& configs, size_t steps) {
+    uint32_t bytes = 10000 + 300 * steps;  // what the steps have in common; arguments
+    for (const uint32_t config : SharedConfigs(configs, FlatRisc::UNPACK).firsts) {
+        const uint32_t kernel = configs[config][KERNEL_WORD];
+        bytes += kernel == 1 ? 3300 : kernel == 3 ? 9500 : 5400;
     }
-    return units;
+    // The other threads have as many kinds of configurations as the data-movement kernels, or a few more.
+    for (const uint32_t config : SharedConfigs(configs, FlatRisc::DATA_MOVEMENT).firsts) {
+        bytes += configs[config][KERNEL_WORD] == 3 ? 1300 : 4300;
+    }
+    return bytes;
 }
 }  // namespace
 
@@ -623,18 +753,15 @@ uint64_t conv2d_flat_l1_bytes(const Conv2dFlatParams& params, const Conv2dFlatIn
     return region_size(params.steps, layouts).bytes;
 }
 
-// Rather low: a program that turns out too large is launched again without its last steps (launch_flat_steps), but one
-// that could have held more is not noticed.
-constexpr uint32_t FLAT_CODE_UNIT_BYTES = 3840;
-
 uint32_t conv2d_flat_max_code(tt::tt_metal::distributed::MeshDevice* device) {
     // From the start of the kernel config buffer to that of the L1 the allocator has.
     const uint64_t buffer =
         device->allocator()->get_base_allocator_addr(HalMemType::L1) +
         tt::tt_metal::experimental::get_device_properties(*device).max_worker_node_local_mem_unreserved_size() -
         device->l1_size_per_core();
-    constexpr uint64_t SHARED = 19 * 1024;  // what the steps have in common, and the runtime arguments of 14 steps
-    return buffer < SHARED + 2 * FLAT_CODE_UNIT_BYTES ? 2 : (buffer - SHARED) / FLAT_CODE_UNIT_BYTES;
+    // A program that turns out too large is launched again without its last steps (launch_flat_steps), but one that
+    // could have held more is not noticed: so code_of() is no upper bound.  A single step always has to do.
+    return std::max<uint64_t>(buffer, 24 * 1024);
 }
 
 uint32_t conv2d_flat_code(const Conv2dFlatParams& params, const Conv2dFlatInputs& tensors) {
@@ -645,7 +772,7 @@ uint32_t conv2d_flat_code(const Conv2dFlatParams& params, const Conv2dFlatInputs
             configs.push_back(std::move(config));
         }
     }
-    return code_of(configs);
+    return code_of(configs, params.steps.size());
 }
 
 ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
@@ -676,10 +803,10 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
         }
     }
     TT_FATAL(
-        code_of(configs) <= conv2d_flat_max_code(device),
-        "conv2d_flat: {} different steps take {} units of kernel code, but a program holds {}",
+        code_of(configs, args.steps.size()) <= conv2d_flat_max_code(device),
+        "conv2d_flat: {} different steps take about {} bytes of kernel code, but a program holds {}",
         configs.size(),
-        code_of(configs),
+        code_of(configs, args.steps.size()),
         conv2d_flat_max_code(device));
     const auto region = region_size(args.steps, layouts);
     const uint32_t num_cores = grid.x * grid_rows;
@@ -704,27 +831,42 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
 
     std::vector<uint32_t> accessor;
     TensorAccessorArgs(*tensors[0].buffer()).append_to(accessor);  // the same for every DRAM-interleaved tensor
-    std::vector<uint32_t> compile_time_args = {
-        static_cast<uint32_t>(kernel_steps.size()),
-        static_cast<uint32_t>(configs.size()),
-        num_cores,
-        region.weight_area_tiles,
-        region.zero_tiles,
-        static_cast<uint32_t>(accessor.size()),
-        static_cast<uint32_t>(args.steps.size())};
-    compile_time_args.insert(compile_time_args.end(), accessor.begin(), accessor.end());
     auto width = [&](uint32_t tensor) -> uint32_t { return tensors[tensor].padded_shape()[-1] / TW; };
-    for (uint32_t k = 0; k < kernel_steps.size(); ++k) {
-        for (size_t s = kernel_steps[k].first; s < kernel_steps[k].second; ++s) {  // Part in kernels/flat_conv_args.hpp
-            const auto& step = args.steps[s];
-            compile_time_args.insert(
-                compile_time_args.end(),
-                {k, config_index[s], width(step.input), step.residual ? width(*step.residual) : 0, width(step.output)});
+    // For every RISC with code of its own in the kernel, one after the other: the parts and the configurations.
+    const auto set_up_configs = [&](KernelDescriptor& kernel, std::initializer_list<FlatRisc> riscs) {
+        constexpr size_t MOST_RISCS = 3, FIRST_PARTS = 6;
+        auto& args_ct = kernel.compile_time_args;
+        args_ct = {
+            static_cast<uint32_t>(kernel_steps.size()),
+            num_cores,
+            region.weight_area_tiles,
+            region.zero_tiles,
+            static_cast<uint32_t>(accessor.size()),
+            static_cast<uint32_t>(args.steps.size())};
+        args_ct.resize(FIRST_PARTS + MOST_RISCS);  // where the parts for each of them are
+        args_ct.insert(args_ct.end(), accessor.begin(), accessor.end());
+        for (const FlatRisc* risc = riscs.begin(); risc != riscs.end(); ++risc) {
+            const SharedConfigs shared(configs, *risc);
+            args_ct[FIRST_PARTS + (risc - riscs.begin())] = args_ct.size();
+            const uint32_t table = 2 * kernel.common_runtime_args.size();
+            for (uint32_t k = 0; k < kernel_steps.size(); ++k) {
+                for (size_t s = kernel_steps[k].first; s < kernel_steps[k].second; ++s) {  // Part in flat_conv_args.hpp
+                    const auto& step = args.steps[s];
+                    args_ct.insert(
+                        args_ct.end(),
+                        {k,
+                         shared.index[config_index[s]],
+                         width(step.input),
+                         step.residual ? width(*step.residual) : 0,
+                         width(step.output),
+                         table + shared.table_offset[config_index[s]]});
+                }
+            }
+            args_ct.insert(args_ct.end(), shared.compile_time_args.begin(), shared.compile_time_args.end());
+            kernel.common_runtime_args.insert(
+                kernel.common_runtime_args.end(), shared.table.begin(), shared.table.end());
         }
-    }
-    for (const auto& config : configs) {
-        compile_time_args.insert(compile_time_args.end(), config.begin(), config.end());
-    }
+    };
 
     const std::string dir = "ttnn/cpp/ttnn/operations/conv/conv2d/device/kernels/";
     const NOC reader_noc = tt::tt_metal::detail::preferred_noc_for_dram_read(device->arch());
@@ -756,9 +898,11 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
     for (const auto& [name, value] : defines) {
         compute.defines.emplace_back(name, value);
     }
+    set_up_configs(reader, {FlatRisc::DATA_MOVEMENT});
+    set_up_configs(writer, {FlatRisc::DATA_MOVEMENT});
+    set_up_configs(compute, {FlatRisc::UNPACK, FlatRisc::MATH, FlatRisc::PACK});
     for (auto* kernel : {&reader, &writer, &compute}) {
         kernel->core_ranges = all_cores;
-        kernel->compile_time_args = compile_time_args;
     }
 
     // Multicast rectangle of logical rows [y0, y0 + rows) in the direction the NoC runs.

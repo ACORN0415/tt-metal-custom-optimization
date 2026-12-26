@@ -180,7 +180,7 @@ private:
     // Subblocks in the order the compute kernel packs them.
     template <typename Cfg>
     FORCE_INLINE void write_output(uint32_t step, uint32_t dst_wt, const FlatGeometry& g) {
-        constexpr uint32_t KC = Cfg::KC, SUBBLOCK_H = Cfg::SUBBLOCK_H, SUBBLOCK_W = Cfg::SUBBLOCK_W;
+        const uint32_t KC = Cfg::KC, SUBBLOCK_H = Cfg::SUBBLOCK_H, SUBBLOCK_W = Cfg::SUBBLOCK_W;
         const uint32_t out = step_arg(step, ARG_OUT_ADDR);
         noc_async_write_one_packet_set_state(0, TILE_BYTES);
         const uint32_t first_page = g.t0 * dst_wt + step_arg(step, ARG_OUT_C0) + step_arg(step, ARG_K0);
@@ -246,10 +246,10 @@ private:
         Wait wait) {
         struct {
             uint32_t coordinate, dram, l1, bytes;
-        } writes[Cfg::SUBBLOCK_H * Cfg::SUBBLOCK_W], *end = writes;
+        } writes[MOST_SUBBLOCK_TILES], *end = writes;
         // Behind the last pixel of the tensor the tile is whole: nobody else writes the padding.
         const bool to_upper_half = Cfg::HALF_ROWS && g.to_upper_half() && 16 * g.end < Cfg::OUT_PIXELS;
-        const uint32_t first = src;
+        const uint32_t first = src, subblock_w = Cfg::SUBBLOCK_W;
         for (const uint32_t rows_end = r + h; r < rows_end; ++r, page += dst_wt) {
             TilePage at = find_page(out, page);
             uint32_t bytes = TILE_BYTES;
@@ -259,7 +259,7 @@ private:
             } else if (to_upper_half && r + 1 == g.nt) {
                 bytes = TILE_BYTES / 2;
             }
-            for (uint32_t c = 0; c < Cfg::SUBBLOCK_W; ++c, src += TILE_BYTES) {
+            for (uint32_t c = subblock_w; c > 0; --c, src += TILE_BYTES) {
                 *end++ = {*at.xy, at.bank_address + *at.offset, src, bytes};
                 at.next();
             }
