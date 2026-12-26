@@ -32,35 +32,37 @@ constexpr uint32_t C1 = 5;
 constexpr uint32_t C1 = 11;  // -1 for everyone else: see restore_constants()
 #endif
 
-template <uint32_t LREG>
-inline void load_constant(float value) {
-    const uint32_t bits = __builtin_bit_cast(uint32_t, value);
-    TT_SFPLOADI(LREG, 10 /* low half */, bits & 0xffff);
-    TT_SFPLOADI(LREG, 8 /* high half */, bits >> 16);
+template <uint32_t LREG, float VALUE>
+inline void load_constant() {
+    constexpr uint32_t BITS = __builtin_bit_cast(uint32_t, VALUE);
+    TTI_SFPLOADI(LREG, 10 /* low half */, BITS & 0xffff);
+    TTI_SFPLOADI(LREG, 8 /* high half */, BITS >> 16);
 }
 
 // The constants, kept in the SFPU's registers: once, on one thread, before the first use on any.
 inline void load_constants() {
-    load_constant<0>(87.0f);
+    // LaneConfig as every LLK init leaves it: a program before may have ended with another one.
+    TTI_SFPCONFIG(0, 15, 1);
+    load_constant<0, 87.0f>();
     TTI_SFPCONFIG(0, 12, 0);
-    load_constant<0>(0.23417161f);  // 2^f / m = (C2 * m + C1) * m + C0, m = 1 + f
+    load_constant<0, 0.23417161f>();  // 2^f / m = (C2 * m + C1) * m + C0, m = 1 + f
     TTI_SFPCONFIG(0, 13, 0);
-    load_constant<0>(1.45473593f);
+    load_constant<0, 1.45473593f>();
     TTI_SFPCONFIG(0, 14, 0);
-    load_constant<6>(1.4426950408889634f);  // 1 / ln2
-    load_constant<7>(639.0f);
+    load_constant<6, 1.4426950408889634f>();  // 1 / ln2
+    load_constant<7, 639.0f>();
 #ifdef DISABLE_SFPLOADMACRO
-    load_constant<C1>(-0.69363870f);
+    load_constant<C1, -0.69363870f>();
 #else
-    load_constant<0>(-0.69363870f);
+    load_constant<0, -0.69363870f>();
     TTI_SFPCONFIG(0, C1, 0);
 #endif
 }
 
-// At the end of the kernel, on the thread that uses the SFPU last.
+// At the end of the kernel, on the thread that has used the SFPU last.
 inline void restore_constants() {
 #ifndef DISABLE_SFPLOADMACRO
-    load_constant<0>(-1.0f);
+    load_constant<0, -1.0f>();
     TTI_SFPCONFIG(0, 11, 0);
 #endif
 }

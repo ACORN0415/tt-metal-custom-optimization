@@ -57,7 +57,8 @@ Conv2dResultWithOptions conv2d(
 // Between begin and end, consecutive conv2d calls of this thread that ttnn::prim::conv2d_flat covers are collected and
 // run as one program (as few as its limits allow), which saves most of the launch cost per conv; those that do not
 // depend on each other may run at the same time.  Results are the same: any other operation, and any access to a device
-// tensor, first runs what was collected.  run = false drops it.
+// tensor, first runs what was collected.  (Not if another thread does: it must not use the tensors before the end.)
+// run = false drops it.
 void begin_conv2d_sequence();
 void end_conv2d_sequence(bool run = true);
 

@@ -122,7 +122,7 @@ struct Writer {
         }
         noc_async_read_barrier();
         const uint32_t arrived = weight_semaphore(step, slice / 4) + slice % 4;
-        *reinterpret_cast<volatile tt_l1_ptr uint8_t*>(arrived) = step + 1;
+        store_before_sending<uint8_t>(arrived, step + 1);
         if (others > 0) {
             const uint64_t group = get_noc_multicast_addr(
                 step_arg(step, ARG_X0), step_arg(step, ARG_Y0), step_arg(step, ARG_X1), step_arg(step, ARG_Y1), 0);
@@ -275,7 +275,7 @@ private:
             return;
         }
         noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(finished), (NUM_CORES - 1) * (step + 1));
-        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(released) = step + 1;
+        store_before_sending<uint32_t>(released, step + 1);
         if constexpr (NUM_CORES > 1) {
             if (step == 0) {
                 const uint64_t all = get_noc_multicast_addr(

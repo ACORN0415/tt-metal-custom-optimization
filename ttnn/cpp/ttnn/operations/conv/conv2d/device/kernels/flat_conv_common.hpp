@@ -55,6 +55,17 @@ FORCE_INLINE void wait_for_step(uint32_t step) {
     }
 }
 
+// Stores a value that the NoC is to send from L1 next.  It does not wait for a store that is still on its way there, so
+// read it back.
+template <typename T>
+FORCE_INLINE void store_before_sending(uint32_t address, T value) {
+    volatile tt_l1_ptr T* const word = reinterpret_cast<volatile tt_l1_ptr T*>(address);
+    *word = value;
+    do {
+        invalidate_l1_cache();
+    } while (*word != value);
+}
+
 FORCE_INLINE uint64_t self(uint32_t l1_addr) { return get_noc_addr(my_x[noc_index], my_y[noc_index], l1_addr); }
 
 // The data-movement kernels do not keep pointers of the circular buffers (FlatRegion has the addresses), so they only

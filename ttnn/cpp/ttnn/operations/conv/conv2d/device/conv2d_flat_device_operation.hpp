@@ -9,6 +9,7 @@
 #include <variant>
 #include <vector>
 
+#include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include "ttnn/device_operation.hpp"
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
@@ -133,6 +134,10 @@ struct Conv2dFlatLayout {
     uint32_t cb_src_tiles = 0, cb_f_tiles = 0, cb_ready_tiles = 0, cb_act_tiles = 0, cb_weights_tiles = 0;
     uint32_t cb_bias_tiles = 0, cb_residual_tiles = 0, cb_out_tiles = 0;
     uint64_t l1_bytes = 0;
+    // Of which for weights and bias.  Steps, and those side by side, share both parts, each as large as the largest.
+    uint64_t weights_bytes() const {
+        return uint64_t{cb_weights_tiles + cb_bias_tiles} * tt::constants::TILE_HW * sizeof(uint16_t);
+    }
 };
 // Of the step's tensors only whether there is a residual matters.  chunk_rows 0: all rows of a core.
 Conv2dFlatLayout conv2d_flat_layout(CoreCoord grid, const Conv2dFlatStep& step, Conv2dFlatFeatures features);

@@ -31,7 +31,7 @@ struct Compute {
     const uint32_t region = cb_region_start();
     // Of the step, from the core's first output tile on: tile halves with channels, and pixels.
     int32_t out_halves = 0;
-    uint32_t out_rows = 0;
+    uint32_t out_rows = 0;  // 0 as long as there has been no work with an activation
     uint32_t pack_run = 0;  // tiles per run of the packer's MOP; 0: not known
 
     template <typename Part>
@@ -893,6 +893,10 @@ void kernel_main() {
         with_part<STEP>([&]<typename Part>() __attribute__((always_inline)) { compute.run<Part>(STEP); });
     });
 #ifdef FLAT_SILU
-    PACK((flat_silu::restore_constants()));
+    if (compute.out_rows > 0) {
+        PACK((flat_silu::restore_constants()));
+    } else {
+        MATH((flat_silu::restore_constants()));  // the pack thread may not have waited for load_constants()
+    }
 #endif
 }

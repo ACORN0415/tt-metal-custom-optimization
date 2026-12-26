@@ -13,7 +13,7 @@ namespace ttnn::prim {
 using namespace tt::tt_metal;
 
 namespace {
-void validate_flat_conv_tensor(const Tensor& t, uint32_t rows, uint32_t channels_end, std::string_view name) {
+void validate_flat_conv_tiles(const Tensor& t, std::string_view name) {
     const auto& tile = t.tensor_spec().tile();
     TT_FATAL(
         t.layout() == Layout::TILE && t.dtype() == DataType::BFLOAT16 && t.memory_config().is_dram() &&
@@ -22,6 +22,9 @@ void validate_flat_conv_tensor(const Tensor& t, uint32_t rows, uint32_t channels
             !tile.get_transpose_of_faces() && !tile.get_transpose_within_face(),
         "conv2d_flat: the {} must be a DRAM-interleaved bf16 tensor of 32x32 tiles",
         name);
+}
+void validate_flat_conv_tensor(const Tensor& t, uint32_t rows, uint32_t channels_end, std::string_view name) {
+    validate_flat_conv_tiles(t, name);
     TT_FATAL(
         t.logical_shape().rank() == 4 && t.logical_shape()[0] == 1 && t.logical_shape()[1] == 1 &&
             t.logical_shape()[2] == rows && channels_end <= t.padded_shape()[-1],
@@ -85,10 +88,10 @@ void validate_flat_conv_step(const Conv2dFlatStep& args, const std::vector<Tenso
     validate_flat_conv_tensor(input, H * W, args.input_channel_offset + args.in_channels, "input");
     const auto weights_shape =
         conv2d_flat_weights_shape(args.kernel, args.in_channels, args.out_channels, args.input_channel_offset);
+    validate_flat_conv_tiles(weights, "weights");
     TT_FATAL(
-        weights.layout() == Layout::TILE && weights.dtype() == DataType::BFLOAT16 && weights.memory_config().is_dram() &&
-            !weights.memory_config().is_sharded() && weights.logical_shape() == weights_shape,
-        "conv2d_flat: the weights must be DRAM-interleaved bf16 TILE {}, got {}",
+        weights.logical_shape() == weights_shape,
+        "conv2d_flat: the weights must be {}, got {}",
         weights_shape,
         weights.logical_shape());
     if (args.bias.has_value()) {

@@ -614,7 +614,7 @@ FlatRegionSize region_size(const std::vector<Conv2dFlatStep>& steps, const std::
         const auto& l = layouts[s];
         const uint32_t w = l.cb_weights_tiles + l.cb_bias_tiles;
         size.weight_area_tiles = std::max(size.weight_area_tiles, w);
-        others = std::max(others, l.l1_bytes - uint64_t{w} * FLAT_TILE_BYTES);
+        others = std::max(others, l.l1_bytes - l.weights_bytes());
         if (!first_step && steps[s].kernel != 1) {
             // At most a row and two pixels at a time (flat_span, make_images_stride2); an upsample: under a tile row.
             const uint32_t sticks = steps[s].kernel == 3 ? steps[s].input_width + 2 : tt::constants::TILE_HEIGHT;

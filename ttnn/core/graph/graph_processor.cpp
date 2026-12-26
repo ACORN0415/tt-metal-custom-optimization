@@ -1384,10 +1384,10 @@ void remove_graph_capture(const std::shared_ptr<GraphProcessor>& capture) {
 }  // namespace
 
 nlohmann::json GraphProcessor::end_graph_capture() {
-    ttnn::run_deferred_work();  // part of the capture
     auto capture = innermost_graph_capture();
     // End the capture even if finalizing it throws; see end_graph_capture_to_file.
     auto remove_capture = ttnn::make_guard([capture]() { remove_graph_capture(capture); });
+    ttnn::run_deferred_work();  // part of the capture
     return capture->end_capture();
 }
 
@@ -1399,6 +1399,7 @@ nlohmann::json GraphProcessor::end_graph_capture_to_file(const std::filesystem::
     // recording the caller's later operations and nests the next begin_graph_capture inside itself. (The graph report
     // fixture's other ranks still wait for a rank whose write fails; see tenstorrent/ttnn-visualizer#2205.)
     auto remove_capture = ttnn::make_guard([capture]() { remove_graph_capture(capture); });
+    ttnn::run_deferred_work();  // part of the capture
 
     // Finalize the graph, then build the report via the shared get_report() path
     auto graph_json = processor.end_capture();

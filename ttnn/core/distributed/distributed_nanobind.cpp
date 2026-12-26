@@ -40,6 +40,7 @@
 #include <tt-metalium/memory/buffer/distributed_host_buffer.hpp>
 #include <internal/mesh_device.hpp>
 #include <tt_stl/assert.hpp>
+#include "ttnn/deferred_work.hpp"
 #include "ttnn/types.hpp"
 #include "ttnn/distributed/distributed_tensor.hpp"
 #include "ttnn/distributed/api.hpp"
@@ -491,7 +492,10 @@ void py_module(nb::module_& mod) {
            )doc")
         .def(
             "load_sub_device_manager",
-            &MeshDevice::load_sub_device_manager,
+            [](MeshDevice& self, SubDeviceManagerId sub_device_manager_id) {
+                ttnn::run_deferred_work();  // it was accepted for the one before
+                self.load_sub_device_manager(sub_device_manager_id);
+            },
             nb::arg("sub_device_manager_id"),
             R"doc(
                Loads the sub-device manager with the given ID.
@@ -502,7 +506,10 @@ void py_module(nb::module_& mod) {
            )doc")
         .def(
             "clear_loaded_sub_device_manager",
-            &MeshDevice::clear_loaded_sub_device_manager,
+            [](MeshDevice& self) {
+                ttnn::run_deferred_work();
+                self.clear_loaded_sub_device_manager();
+            },
             R"doc(
                Clears the loaded sub-device manager for the given mesh device.
            )doc")

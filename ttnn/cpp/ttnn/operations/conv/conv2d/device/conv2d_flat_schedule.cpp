@@ -146,6 +146,7 @@ private:
     struct Choice {
         uint32_t groups = 0, chunk_rows = 0;
         Conv2dFlatCycles cycles{.multiply = FOREVER};
+        uint64_t weights_bytes = 0, other_bytes = 0;  // of L1
     };
     struct Split {
         std::vector<uint32_t> rows;  // of the grid, for each part
@@ -240,7 +241,12 @@ private:
             Conv2dFlatStep step = steps_[i];
             step.grid_rows = rows;
             if (const auto l = conv2d_flat_choose_layout(device_, step, l1_size_, l1_free_)) {
-                *c = {step.groups, step.chunk_rows, conv2d_flat_cycles(*l, device_->arch())};
+                *c = {
+                    step.groups,
+                    step.chunk_rows,
+                    conv2d_flat_cycles(*l, device_->arch()),
+                    l->weights_bytes(),
+                    l->l1_bytes - l->weights_bytes()};
             }
         }
         return *c;
@@ -267,9 +273,16 @@ private:
             s.rows[slowest] += more;
             left -= more;
         }
-        uint64_t dram = 0;  // they read at the same time
+        uint64_t dram = 0;                           // they read at the same time
+        uint64_t weights_bytes = 0, other_bytes = 0;  // every core has room for any of them
         for (size_t p = 0; p < parts.size(); ++p) {
-            dram += choice(parts[p], s.rows[p]).cycles.dram;
+            const Choice& c = choice(parts[p], s.rows[p]);
+            dram += c.cycles.dram;
+            weights_bytes = std::max(weights_bytes, c.weights_bytes);
+            other_bytes = std::max(other_bytes, c.other_bytes);
+        }
+        if (weights_bytes + other_bytes > l1_free_) {
+            return s;  // FOREVER
         }
         s.cycles = 0;
         for (size_t p = 0; p < parts.size(); ++p) {

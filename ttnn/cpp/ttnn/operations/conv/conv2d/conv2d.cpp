@@ -1222,6 +1222,14 @@ struct FlatSequence {
 thread_local FlatSequence g_flat_sequence;
 
 // The index of a tensor among those of the sequence, where it is added if it is new.
+// 32x32 tiles with everything in its usual place, as the kernels read and write them.
+bool has_flat_tiles(const ttnn::Tensor& t) {
+    const auto& tile = t.tensor_spec().tile();
+    return t.layout() == Layout::TILE && tile.get_height() == tt::constants::TILE_HEIGHT &&
+           tile.get_width() == tt::constants::TILE_WIDTH && !tile.get_transpose_of_faces() &&
+           !tile.get_transpose_within_face();
+}
+
 uint32_t flat_tensor_index(const ttnn::Tensor& tensor) {
     auto& tensors = g_flat_sequence.inputs.tensors;
     const auto it = std::find_if(tensors.begin(), tensors.end(), [&](const ttnn::Tensor& known) {
@@ -1285,13 +1293,21 @@ std::vector<uint32_t> launch_flat_steps(
     const auto grid = device->compute_with_storage_grid_size();
     const std::uint64_t key = ttsl::hash::hash_objects_with_default_seed(
         params, specs, conflicts, static_cast<uint32_t>(device->arch()), grid.x, grid.y, l1_free);
+    const auto launch = [&](const FlatProgram& program) {
+        ttnn::prim::conv2d_flat(program.params, inputs);
+        // A graph capture without dispatch does not compile the kernels: they may yet turn out not to fit.
+        if (!ttnn::device_operation::detail::graph_capture_blocks_dispatch()) {
+            const std::lock_guard lock(mutex);
+            known.emplace(key, program);
+        }
+        return program.steps;
+    };
     {
         std::unique_lock lock(mutex);
         if (const auto it = known.find(key); it != known.end()) {
             const FlatProgram program = it->second;
             lock.unlock();
-            ttnn::prim::conv2d_flat(program.params, inputs);
-            return program.steps;
+            return launch(program);
         }
     }
 
@@ -1313,13 +1329,11 @@ std::vector<uint32_t> launch_flat_steps(
     while (true) {
         const uint32_t code = ttnn::prim::conv2d_flat_code(program.params, inputs);
         const size_t last = program.last_step();
-        // With as many different steps as one that did not fit it is as large.
-        if (last == 0 || code < failed_code) {
+        // With as many different steps as one that did not fit it is as large.  Convs side by side as the only step
+        // have not been checked yet.
+        if (last > 0 ? code < failed_code : program.steps.size() == 1 || flat_steps_fit(program.params, inputs)) {
             try {
-                ttnn::prim::conv2d_flat(program.params, inputs);
-                const std::lock_guard lock(mutex);
-                known.emplace(key, program);
-                return program.steps;
+                return launch(program);
             } catch (const std::exception& e) {
                 if (program.steps.size() == 1) {
                     throw;
@@ -1480,12 +1494,10 @@ bool try_upsample_flat(
     uint32_t output_channel_offset) {
     constexpr uint32_t T = tt::constants::TILE_WIDTH;
     auto flat_tensor = [](const ttnn::Tensor& t) {
-        const auto& tile = t.tensor_spec().tile();
         return is_device_tensor(t) && t.device_storage().is_uniform_storage() &&  // the output is on every device
-               t.layout() == Layout::TILE && t.dtype() == DataType::BFLOAT16 &&
-               t.memory_config().is_dram() && !t.memory_config().is_sharded() && t.logical_shape().rank() == 4 &&
-               t.logical_shape()[0] == 1 && t.logical_shape()[1] == 1 && tile.get_height() == T &&
-               tile.get_width() == T && !tile.get_transpose_of_faces() && !tile.get_transpose_within_face();
+               has_flat_tiles(t) && t.dtype() == DataType::BFLOAT16 && t.memory_config().is_dram() &&
+               !t.memory_config().is_sharded() && t.logical_shape().rank() == 4 && t.logical_shape()[0] == 1 &&
+               t.logical_shape()[1] == 1;
     };
     if (!flat_tensor(input) || !flat_tensor(output) || channels == 0 || channels % T != 0 ||
         input_channel_offset % T != 0 || output_channel_offset % T != 0 ||
@@ -1578,12 +1590,9 @@ std::optional<FlatConvResult> try_conv2d_flat(
     auto flat_tensor = [](const ttnn::Tensor& t, uint32_t rows, uint32_t channels_end) {
         const auto& s = t.logical_shape();
         return is_device_tensor(t) && t.device_storage().is_uniform_storage() &&  // the output is on every device
-               t.layout() == Layout::TILE && t.dtype() == DataType::BFLOAT16 &&
-               t.memory_config().is_dram() && !t.memory_config().is_sharded() && s.rank() == 4 && s[0] == 1 &&
-               s[1] == 1 && s[2] == rows && channels_end <= s[3] &&
-               t.tensor_spec().tile().get_height() == tt::constants::TILE_HEIGHT &&
-               t.tensor_spec().tile().get_width() == tt::constants::TILE_WIDTH &&
-               !t.tensor_spec().tile().get_transpose_of_faces() && !t.tensor_spec().tile().get_transpose_within_face();
+               has_flat_tiles(t) && t.dtype() == DataType::BFLOAT16 && t.memory_config().is_dram() &&
+               !t.memory_config().is_sharded() && s.rank() == 4 && s[0] == 1 && s[1] == 1 && s[2] == rows &&
+               channels_end <= s[3];
     };
     const uint32_t s = stride[0];
     const auto pad = sliding_window::get_pair_n4_padding(padding);
@@ -1632,10 +1641,9 @@ std::optional<FlatConvResult> try_conv2d_flat(
         return std::nullopt;
     }
     const auto flat_shape = ttnn::prim::conv2d_flat_weights_shape(k, in_channels, out_channels, input_channel_offset);
-    const bool prepared = is_device_tensor(weights) && weights.layout() == Layout::TILE &&
-                          weights.logical_shape() == flat_shape &&
-                          weights.dtype() == DataType::BFLOAT16 && weights.memory_config().is_dram() &&
-                          !weights.memory_config().is_sharded();
+    const bool prepared = is_device_tensor(weights) && has_flat_tiles(weights) &&
+                          weights.logical_shape() == flat_shape && weights.dtype() == DataType::BFLOAT16 &&
+                          weights.memory_config().is_dram() && !weights.memory_config().is_sharded();
     auto host_values = [&](const ttnn::Tensor& t) {
         return !is_device_tensor(t) && t.layout() == Layout::ROW_MAJOR &&
                (t.dtype() == DataType::BFLOAT16 ||

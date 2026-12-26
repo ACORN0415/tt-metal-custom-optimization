@@ -5,6 +5,9 @@
 # ttnn.conv2d running as ttnn::prim::conv2d_flat (1x1, or 3x3 with padding 1 and stride 1 or 2; DRAM-interleaved TILE
 # in and out).
 
+import os
+from contextlib import nullcontext
+
 import pytest
 import torch
 import ttnn
@@ -380,6 +383,21 @@ def test_flat_silu_of_every_bfloat16(device, monkeypatch, residual):
     assert error.max() <= (1 if ttnn.device.is_wormhole_b0(device) else 2)
 
 
+@pytest.mark.parametrize("operation", ["min", "topk", "sort"])
+def test_flat_silu_after_other_operations(device, operation):
+    # These end with another LaneConfig in the SFPU of the cores they ran on.
+    torch.manual_seed(0)
+    conv = Conv(device, 40, 40, 64, 64)
+    x = _to_device(torch.randn(1, 1, 1600, 64), device)
+    expected = ttnn.to_torch(conv(x))
+    grid = device.compute_with_storage_grid_size()
+    other = _to_device(torch.randn(1, 1, 32 * grid.x * grid.y, 64), device)
+    {"min": lambda: ttnn.min(other, dim=-1), "topk": lambda: ttnn.topk(other, 32), "sort": lambda: ttnn.sort(other)}[
+        operation
+    ]()
+    assert torch.equal(ttnn.to_torch(conv(x)), expected)
+
+
 @pytest.mark.parametrize("c, offset", [(32, 0), (32, 64), (64, 32), (16, 0), (16, 16), (48, 16), (48, 80), (96, 16)])
 @pytest.mark.parametrize("stride", [1, 2])
 def test_flat_input_window(device, c, offset, stride):
@@ -551,6 +569,25 @@ def test_flat_weights_fall_back(device, monkeypatch):
         monkeypatch.delenv("TT_CONV_FLAT")
         assert not conv.ran_flat()
         assert _pcc(flat, sharded) > 0.9999
+
+
+@pytest.mark.parametrize("tile", [ttnn.Tile((32, 16)), ttnn.Tile((32, 32), transpose_tile=True)])
+def test_flat_weights_of_other_tiles(device, tile):
+    # The matrix of a 1x1 conv as a matmul takes it, but not in the tiles that the flat conv reads.
+    torch.manual_seed(0)
+    conv = Conv(device, 32, 32, 64, 64, kernel=1, bias=False, activation=None)
+    x = torch.randn(1, 1, 1024, 64).bfloat16()
+    conv.tt_weight = ttnn.from_torch(
+        conv.weight.reshape(64, 64).T.reshape(1, 1, 64, 64).contiguous(),
+        ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        tile=tile,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    y, ops = _operations(lambda: conv(_to_device(x, device)))
+    assert _flat_programs(ops) == 0
+    assert _pcc(ttnn.to_torch(y), conv.golden(x)) > 0.999
 
 
 def test_windows_on_the_other_paths(device):
@@ -948,24 +985,29 @@ def test_sequence_is_dropped_on_an_exception(device):
             pass
 
 
-def run_sequence_of_large_kernels(device):
+def run_sequence_of_large_kernels(device, activation, recorded_before=False):
     # 3x3 convs with nothing in common, each with the most code.  Returns the number of programs they run as.
     torch.manual_seed(0)
     convs, tensors = [], []
     for i in range(10):
         h, stride = 20 + 4 * i, 1 + i % 2
-        convs.append(Conv(device, h, h, 48, 48, stride))
+        convs.append(Conv(device, h, h, 48, 48, stride, activation))
         x = _to_device(torch.randn(1, 1, h * h, 96), device)
         r = _to_device(torch.randn(1, 1, (h // stride) ** 2, 96), device)
-        tensors.append((x, r))
+        tensors.append((x, r, _to_device(torch.zeros(1, 1, (h // stride) ** 2, 48), device)))
 
     def run():
         return [
-            conv(x, input_channel_offset=16, residual_tensor=r, residual_channel_offset=16)
-            for conv, (x, r) in zip(convs, tensors)
+            conv(x, input_channel_offset=16, residual_tensor=r, residual_channel_offset=16, output_tensor=y)
+            for conv, (x, r, y) in zip(convs, tensors)
         ]
 
     alone = [ttnn.to_torch(y) for y in run()]
+    if recorded_before:
+        ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NO_DISPATCH)
+        with ttnn.conv2d_sequence():
+            run()
+        ttnn.graph.end_graph_capture()
     for _ in range(2):
         with ttnn.conv2d_sequence():
             together, ops = _operations(lambda: [run(), ttnn.synchronize_device(device)][0])
@@ -974,13 +1016,47 @@ def run_sequence_of_large_kernels(device):
     return _flat_programs(ops)
 
 
-def test_sequence_of_large_kernels(device):
+GELU = ttnn.UnaryWithParam(ttnn.UnaryOpType.GELU)  # with more code than expected
+
+
+@pytest.mark.parametrize("activation", [SILU, GELU])
+def test_sequence_of_large_kernels(device, activation):
     # More than the kernel config buffer holds: smaller programs, the second time without trying the large ones again.
-    assert 2 <= run_sequence_of_large_kernels(device) <= 5
+    assert 2 <= run_sequence_of_large_kernels(device, activation) <= 5
 
 
-@pytest.mark.parametrize("what", ["synchronize", "allocate_l1", "graph_capture", "command_queue"])
-def test_sequence_is_not_observable(device, what):
+def test_sequence_of_large_kernels_after_a_capture(device):
+    # Without dispatch nothing is compiled: that a program could be recorded does not mean that it fits.
+    assert 2 <= run_sequence_of_large_kernels(device, GELU, recorded_before=True) <= 5
+
+
+def test_sequence_side_by_side_leaves_l1_small_alone(device):
+    # Two convs that fit in L1 each, but the weights of the one and the buffers of the other do not fit together, and all
+    # cores have the same buffers.
+    torch.manual_seed(0)
+    grid = device.compute_with_storage_grid_size()
+    cores = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))})
+    width = 28 * 1024 // 2  # of the 32 KB
+    shard = ttnn.ShardSpec(cores, [1, width], ttnn.ShardOrientation.ROW_MAJOR)
+    l1_small = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1_SMALL, shard)
+    values = torch.randn(1, 1, grid.x * grid.y, width).bfloat16()
+    kept = ttnn.from_torch(values, ttnn.bfloat16, device=device, memory_config=l1_small)
+    shapes = [(20, 512, 256, 1), (28, 512, 128, 1)] if grid.y == 4 else [(160, 128, 256, 2), (20, 256, 512, 2)]
+    convs = [Conv(device, h, h, c, k, stride, activation=None) for h, c, k, stride in shapes]
+    inputs = [_to_device(torch.randn(1, 1, conv.h**2, conv.c), device) for conv in convs]
+    alone = [ttnn.to_torch(conv(x)) for conv, x in zip(convs, inputs)]
+    with ttnn.conv2d_sequence():
+        together = [conv(x) for conv, x in zip(convs, inputs)]
+    for a, b in zip(alone, together):
+        assert torch.equal(a, ttnn.to_torch(b))
+    assert torch.equal(ttnn.to_torch(kept), values)
+
+
+@pytest.mark.parametrize(
+    "what",
+    ["synchronize", "allocate_l1", "graph_capture", "graph_capture_to_file", "command_queue", "sub_device_manager"],
+)
+def test_sequence_is_not_observable(device, what, tmp_path):
     # Things that are no operation on the convs' tensors, but must not overtake them.
     torch.manual_seed(0)
     conv = Conv(device, 40, 40, 64, 64)
@@ -1007,6 +1083,22 @@ def test_sequence_is_not_observable(device, what):
             ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NO_DISPATCH)
             conv(x)
             ttnn.graph.end_graph_capture()
+        elif what == "graph_capture_to_file":
+            ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NO_DISPATCH)
+            conv(x)
+            ttnn.graph.end_graph_capture_to_file(tmp_path / "report.json")
+            assert "Conv2dFlat" in (tmp_path / "report.json").read_text()
+        elif what == "sub_device_manager":
+            left, right = [
+                ttnn.SubDevice([ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(*a), ttnn.CoreCoord(*b))})])
+                for a, b in [((0, 0), (0, grid.y - 1)), ((1, 0), (grid.x - 1, grid.y - 1))]
+            ]
+            manager = device.create_sub_device_manager([left, right], 0)
+            slow_dispatch = os.environ.get("TT_METAL_SLOW_DISPATCH_MODE")  # which has none, but that comes after the convs
+            with pytest.raises(RuntimeError, match="slow dispatch") if slow_dispatch else nullcontext():
+                device.load_sub_device_manager(manager)
+                device.clear_loaded_sub_device_manager()
+            device.remove_sub_device_manager(manager)
         else:
             with ttnn.command_queue(0):
                 ttnn.to_torch(x)
