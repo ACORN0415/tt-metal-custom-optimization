@@ -37,6 +37,15 @@ struct Steps {
 
 // An instruction that is not known at compile time.
 FORCE_INLINE void issue(uint32_t instruction) { ckernel::instrn_buffer[0] = instruction; }
+// TT_REPLAY only for constants: otherwise sfpi 8.5.0 can compile it to code that takes a part of the instruction from a
+// stack slot that was not written on the way there.
+FORCE_INLINE void issue_replay(uint32_t start, uint32_t length) {
+    if (__builtin_constant_p(start) && __builtin_constant_p(length)) {
+        TT_REPLAY(start, length, 0, 0);
+    } else {
+        issue(TT_OP_REPLAY(start, length, 0, 0));
+    }
+}
 // Those that set a counter of SrcB's unpacker, or W of SrcA's: to be added to the value.
 constexpr uint32_t SET_Y = TT_OP_SETADC(p_setadc::UNP_B, p_setadc::CH_0, p_setadc::SET_Y, 0);
 constexpr uint32_t SET_Z = TT_OP_SETADC(p_setadc::UNP_B, p_setadc::CH_0, p_setadc::SET_Z, 0);
@@ -279,14 +288,14 @@ FORCE_INLINE void unpack_planes(
         }
         if (!HAS_ROW_ENDS || row_end >= pixels) {
             if (whole) [[likely]] {
-                TT_REPLAY(ACT_TILE, ACT_TILE_LENGTH + weights_length + 1, 0, 0);
+                issue_replay(ACT_TILE, ACT_TILE_LENGTH + weights_length + 1);
             } else {
-                TT_REPLAY(ACT_TILE + 1, ACT_TILE_LENGTH - 1 + weights_length + 1, 0, 0);
+                issue_replay(ACT_TILE + 1, ACT_TILE_LENGTH - 1 + weights_length + 1);
             }
         } else {
             open_tile(row_end, pixels);
             issue(set_y);
-            TT_REPLAY(WEIGHT_TILES, weights_length + 1, 0, 0);
+            issue_replay(WEIGHT_TILES, weights_length + 1);
         }
     } else {
         uint32_t end = row_end;
@@ -314,7 +323,7 @@ FORCE_INLINE void unpack_planes(
         if (w >= h) {
             for (uint32_t r = 0; r < h; ++r) {
                 act_tile(r);
-                TT_REPLAY(WEIGHT_TILES, weights_length + (r + 1 == h), 0, 0);
+                issue_replay(WEIGHT_TILES, weights_length + (r + 1 == h));
             }
             issue(set_y);
         } else {
@@ -325,7 +334,7 @@ FORCE_INLINE void unpack_planes(
                 }
                 issue(set_y);
             }
-            TT_REPLAY(WEIGHT_TILES + w, rewind_length(w) + 1, 0, 0);
+            issue_replay(WEIGHT_TILES + w, rewind_length(w) + 1);
         }
     }
     if (!whole) {
@@ -348,7 +357,7 @@ FORCE_INLINE void unpack_tiles(uint32_t h, uint32_t w, HalfRows half_rows, bool 
             issue(set_pixels(32));
             issue(SET_Y + (r == 0 && lower_half ? 2 : 0));
         }
-        TT_REPLAY(WHOLE_ACT_TILE, act_length + more, 0, 0);
+        issue_replay(WHOLE_ACT_TILE, act_length + more);
         if (half) {
             issue(SET_Y);
             issue(set_pixels(64));
@@ -360,13 +369,13 @@ FORCE_INLINE void unpack_tiles(uint32_t h, uint32_t w, HalfRows half_rows, bool 
         }
     } else {
         for (uint32_t c = 0; c < w; ++c) {
-            TT_REPLAY(weights, 1, 0, 0);
+            issue_replay(weights, 1);
             for (uint32_t r = 0; r < h; ++r) {
                 act_tile(r, 0);
             }
             TTI_SETADCZW(p_setadc::UNP_B, 0, 0, 0, 0, 0b0010);
         }
-        TT_REPLAY(weights + w, weights_length - w + next_length, 0, 0);
+        issue_replay(weights + w, weights_length - w + next_length);
     }
     if (!whole_input) {
         set_weight_faces(Channels::BOTH);
