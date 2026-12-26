@@ -88,6 +88,8 @@ struct Conv2dFlatFeatures {
     bool planes = false;
     // Where only half of a tile's channels are in use, multiply just those, kernels/flat_conv_math.hpp.
     bool half_tiles = false;
+    // Split the output between the cores in units of 16 pixels: half a row of tiles.
+    bool half_rows = false;
 };
 Conv2dFlatFeatures conv2d_flat_features(
     tt::ARCH arch, const std::optional<ttnn::operations::unary::UnaryWithParam>& activation);
@@ -99,15 +101,18 @@ struct Conv2dFlatLayout {
         uint32_t group = 0;     // output tile columns [group * cols, + cols)
         uint32_t index = 0;     // within the group
         int32_t f0 = 0;         // the FlatGeometry of flat_conv_common.hpp
-        uint32_t v0 = 0, nv = 0, t0 = 0, nt = 0;
+        uint32_t v0 = 0, nv = 0, first = 0, end = 0;
         int32_t i0 = 0;
         uint32_t in = 0;
+        // The output tile rows [first / 2, end / 2 rounded up).
+        uint32_t tile_rows() const { return (end + 1) / 2 - first / 2; }
     };
     std::vector<Core> cores;
     uint32_t groups = 1, group_grid_rows = 1, group_cores = 1;
     uint32_t ct = 0;             // activation width in tiles, over the whole (tile-aligned) input window
     uint32_t cols = 0;           // output tile columns per core
-    uint32_t rows = 0;           // most output tile rows per core
+    uint32_t face_rows = 0;      // most output rows of faces (16 pixels) per core
+    uint32_t rows = 0;           // most output tile rows per core, whole or half ones
     uint32_t chunk_rows = 0;
     uint32_t subblock_h = 1, subblock_w = 1;  // output tiles that are multiplied, then packed, together
     bool residual_in_output = false;          // the residual is read into CB_OUT, and the packer adds the output to it

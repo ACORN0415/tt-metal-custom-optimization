@@ -202,30 +202,51 @@ private:
         const uint32_t address = step_arg(step, ARG_RES_ADDR);
         const uint32_t half0 = step_arg(step, ARG_RES_HALF0), k0 = step_arg(step, ARG_K0);
         uint32_t dst = region.at<Cfg, Cfg::RESIDUAL_IN_OUTPUT ? CB_OUT : CB_RESIDUAL>();
+        const bool from_lower_half = Cfg::HALF_ROWS && r0 == 0 && g.from_lower_half();
         if (half0 % 2 == 0 && 2 * (k0 + KC) <= Cfg::OUT_HALVES) {  // whole tiles
+            uint32_t page = (g.t0 + r0) * res_wt + half0 / 2 + k0;
             begin_read_tiles();
-            read_tiles(address, (g.t0 + r0) * res_wt + half0 / 2 + k0, res_wt, nt, KC, dst);
+            if (from_lower_half) {
+                move_half_tiles<false>(find_page(address, page), true, KC, dst);
+                page += res_wt;
+                dst += KC * TILE_BYTES;
+                --nt;
+            }
+            if (!Cfg::HALF_ROWS || nt > 0) {
+                read_tiles(address, page, res_wt, nt, KC, dst);
+            }
             noc_async_read_barrier();
             push_tiles(CB_RESIDUAL, TILES);
             return;
         }
         const auto res = TensorAccessor(accessor_args, address, TILE_BYTES);
-        for (uint32_t r = 0; r < nt; ++r) {
-            const uint32_t row_page = (g.t0 + r0 + r) * res_wt;
+        const auto read_row = [&]<bool LOWER_ROWS>(uint32_t row_page) {
             for (uint32_t c = 0; c < KC; ++c, dst += TILE_BYTES) {
                 const uint32_t out_half = 2 * (k0 + c), res_half = half0 + out_half;
                 const bool has_second = out_half + 1 < Cfg::OUT_HALVES;
                 if (half0 % 2 == 0 && has_second) {
-                    noc_async_read_one_packet(res.get_noc_addr(row_page + res_half / 2), dst, TILE_BYTES);
+                    constexpr uint32_t SKIPPED = LOWER_ROWS ? TILE_BYTES / 2 : 0;
+                    noc_async_read_one_packet(
+                        res.get_noc_addr(row_page + res_half / 2, SKIPPED), dst, TILE_BYTES - SKIPPED);
                     continue;
                 }
-                read_half_tile(res, row_page + res_half / 2, res_half % 2, dst, 0);
+                read_half_tile<LOWER_ROWS>(res, row_page + res_half / 2, res_half % 2, dst, 0);
                 if (has_second) {
-                    read_half_tile(res, row_page + (res_half + 1) / 2, (res_half + 1) % 2, dst, 1);
+                    read_half_tile<LOWER_ROWS>(res, row_page + (res_half + 1) / 2, (res_half + 1) % 2, dst, 1);
                 } else {
                     zero_half_tile(dst, 1);
                 }
             }
+        };
+        for (uint32_t r = 0; r < nt; ++r) {
+            const uint32_t row_page = (g.t0 + r0 + r) * res_wt;
+            if constexpr (Cfg::HALF_ROWS) {
+                if (r == 0 && from_lower_half) {
+                    read_row.template operator()<true>(row_page);
+                    continue;
+                }
+            }
+            read_row.template operator()<false>(row_page);
         }
         noc_async_read_barrier();
         push_tiles(CB_RESIDUAL, TILES);

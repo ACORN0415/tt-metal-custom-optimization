@@ -59,8 +59,9 @@ struct Config {
     static constexpr uint32_t Ct = arg<2>;      // activation stick width in tiles
     static constexpr uint32_t H = arg<3>;
     static constexpr uint32_t W = arg<4>;
-    static constexpr uint32_t F_BYTES = arg<5>;    // stride 2: bytes of F, in front of the images
-    static constexpr uint32_t ROWS = arg<5>;       // instead, stride 2 and IN_PLANES: most output tile rows of a core
+    static constexpr uint32_t F_BYTES = arg<5>;  // stride 2: bytes of F, in front of the images
+    static constexpr uint32_t FACE_ROWS =
+        arg<5>;  // instead, stride 2 and IN_PLANES: most output rows of faces of a core
     static constexpr uint32_t IMG_BYTES = arg<6>;  // bytes of one image; IN_PLANES: of all planes that are multiplied
     // The channel window starts / ends in the middle of a tile: the other half belongs to someone else, read zeros.
     static constexpr bool SKIP_FIRST_HALF = (arg<7> & 1) != 0;
@@ -82,6 +83,8 @@ struct Config {
     // (flat_conv_split.hpp).  Otherwise a single plane has all channels, and the activation matrix is tilized from it
     // and copies of it.
     static constexpr bool IN_PLANES = (arg<15> & 16) != 0;
+    // The output of some cores begins or ends with half a row of tiles: FlatGeometry::from_lower_half().
+    static constexpr bool HALF_ROWS = (arg<15> & 32) != 0;
     static constexpr uint32_t SCALE_W = arg<16>;  // FLAT_UPSAMPLE: pixels written per pixel read
     static constexpr bool HAS_RESIDUAL = arg<17> != 0;
     // The reader puts it into CB_OUT, where the packer adds the output to it.  CB_RESIDUAL carries a token per chunk.
@@ -125,8 +128,8 @@ enum FlatStepArg : uint32_t {
     ARG_F0,  // first pixel of F (stride 1: may be negative, for zero rows above the image)
     ARG_V0,  // input tile rows [v0, v0 + nv) are read; IN_PLANES: rows of faces, 16 pixels
     ARG_NV,
-    ARG_T0,  // output tile rows [t0, t0 + nt)
-    ARG_NT,
+    ARG_FIRST,  // output rows of faces [first, end)
+    ARG_END,
     ARG_I0,  // stride 2: the images hold output rows [i0, i0 + in)
     ARG_IN,
     ARG_K0,           // first output tile column of this core
@@ -155,19 +158,29 @@ FORCE_INLINE T step_arg(uint32_t step, uint32_t i) {
 
 struct FlatGeometry {
     int32_t f0;
-    uint32_t v0, nv, t0, nt;
+    uint32_t v0, nv;
+    uint32_t first, end;  // the core's output: rows of faces, 16 pixels.  None: both 0
     int32_t i0;
     uint32_t in;
+    uint32_t t0, nt;  // the tile rows they are in
+
+    // Only the lower half of tile row t0, the upper half of the last one: the other one belongs to another core.  In L1
+    // and in DST the core's half is the upper one, and in the lower one there is nothing.  Only with Config::HALF_ROWS.
+    bool from_lower_half() const { return first % 2 != 0; }
+    bool to_upper_half() const { return end % 2 != 0; }
 };
 FORCE_INLINE FlatGeometry flat_geometry(uint32_t step) {
+    const uint32_t first = step_arg(step, ARG_FIRST), end = step_arg(step, ARG_END), t0 = first / 2;
     return {
         step_arg<int32_t>(step, ARG_F0),
         step_arg(step, ARG_V0),
         step_arg(step, ARG_NV),
-        step_arg(step, ARG_T0),
-        step_arg(step, ARG_NT),
+        first,
+        end,
         step_arg<int32_t>(step, ARG_I0),
-        step_arg(step, ARG_IN)};
+        step_arg(step, ARG_IN),
+        t0,
+        (end + 1) / 2 - t0};
 }
 
 // The compute kernel's view of the circular buffers for a step.  (The data-movement kernels only use their counters and

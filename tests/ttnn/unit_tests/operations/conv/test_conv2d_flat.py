@@ -245,6 +245,55 @@ def test_flat_half_tiles(device, h, c, offset, k, stride, kernel, config):
     assert torch.equal(z[..., :k], y) and torch.all(z[..., k:] == 0)
 
 
+# The output is split between the cores by 16 pixels: the first or the last tile of a core may be half of one.
+@pytest.mark.parametrize(
+    "h, w, c, offset, k, stride, kernel",
+    [
+        (80, 40, 32, 0, 32, 1, 3),
+        (40, 40, 64, 16, 80, 1, 3),
+        (36, 30, 48, 0, 16, 1, 3),
+        (20, 20, 80, 0, 64, 1, 3),
+        (12, 7, 64, 32, 32, 1, 3),
+        (3, 90, 32, 0, 128, 1, 3),
+        (80, 80, 32, 0, 64, 2, 3),
+        (40, 40, 48, 16, 128, 2, 3),
+        (24, 18, 64, 0, 48, 2, 3),
+        (40, 40, 96, 0, 64, 1, 1),
+        (20, 20, 48, 0, 128, 1, 1),
+        (31, 11, 64, 32, 80, 1, 1),
+    ],
+)
+@pytest.mark.parametrize("residual_offset", [None, 0, 16])
+@pytest.mark.parametrize(
+    "activation, bias, fidelity",
+    [
+        (SILU, True, ttnn.MathFidelity.LoFi),
+        (ttnn.UnaryWithParam(ttnn.UnaryOpType.RELU), False, ttnn.MathFidelity.HiFi2),
+    ],
+)
+def test_flat_half_rows(
+    device, monkeypatch, h, w, c, offset, k, stride, kernel, residual_offset, activation, bias, fidelity
+):
+    torch.manual_seed(0)
+    x = _to_device(torch.randn(1, 1, h * w, 128).bfloat16(), device)
+    kwargs = {"compute_config": ttnn.init_device_compute_kernel_config(device.arch(), math_fidelity=fidelity)}
+    pixels = (h // stride) * (w // stride)
+    if residual_offset is not None:
+        kwargs["residual_tensor"] = _to_device(torch.randn(1, 1, pixels, k + residual_offset).bfloat16(), device)
+        kwargs["residual_channel_offset"] = residual_offset
+    conv = Conv(device, h, w, c, k, stride, activation, bias, kernel)
+    results = []
+    for half_rows in "10":
+        monkeypatch.setenv("TT_CONV_FLAT_HALF_ROWS", half_rows)
+        device.clear_program_cache()
+        # Whatever a core leaves in the other half of a tile would be seen.
+        out = _to_device(torch.full((1, 1, pixels, k), 7.0), device)
+        conv(x, input_channel_offset=offset, output_tensor=out, **kwargs)
+        assert (kernel == 1 and not bias) or conv.ran_flat()
+        results.append(ttnn.to_torch(out))
+    assert torch.equal(*results)
+
+
 @pytest.mark.parametrize("activation", [None, SILU, ttnn.UnaryWithParam(ttnn.UnaryOpType.RELU)])
 @pytest.mark.parametrize("bias", [False, True])
 def test_flat_activation_and_bias(device, activation, bias):

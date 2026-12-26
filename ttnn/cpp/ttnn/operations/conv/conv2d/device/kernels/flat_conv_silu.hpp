@@ -74,6 +74,16 @@ inline void init_addr_mods() {
 #endif
 }
 
+// run() goes over h x w DST tiles from the thread's DST base on.  Only `halves` tile halves (16 channels) of a row of
+// tiles and `rows` rows of a column are in use, and of the first row of tiles maybe only the upper half: faces with
+// nothing in them are left alone.
+FORCE_INLINE bool is_used(
+    uint32_t row, uint32_t column, uint32_t face, int32_t halves, uint32_t rows, bool upper_half_of_first) {
+    const uint32_t lower = face & 2;
+    return static_cast<int32_t>(column + (face & 1)) < halves && row + lower * 8 < rows &&
+           !(upper_half_of_first && row + lower == 2);
+}
+
 #if defined(DISABLE_SFPLOADMACRO) || !defined(TRISC_PACK)
 // Whenever something else has used the replay buffer.
 inline void record() {
@@ -95,14 +105,12 @@ inline void record() {
     });
 }
 
-// h x w DST tiles from the thread's DST base on.  Only `halves` tile halves (16 channels) of a row of tiles and `rows`
-// rows of a column are in use: faces with nothing in them are left alone.
-inline void run(uint32_t h, uint32_t w, int32_t halves, uint32_t rows) {
+inline void run(uint32_t h, uint32_t w, int32_t halves, uint32_t rows, bool upper_half_of_first) {
     TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
     for (uint32_t row = 0; row < h * 32; row += 32) {
         for (uint32_t column = 0; column < w * 2; column += 2) {
             for (uint32_t face = 0; face < 4; ++face) {
-                if (static_cast<int32_t>(column + (face & 1)) < halves && row + (face & 2) * 8 < rows) {
+                if (is_used(row, column, face, halves, rows, upper_half_of_first)) {
 #pragma GCC unroll 8
                     for (uint32_t i = 0; i < 8; ++i) {
                         TTI_REPLAY(0, ROW_LENGTH, 0, 0);
@@ -197,7 +205,7 @@ inline void record() {
 }
 
 // The first window of a face also ends the last row of the face before it.
-inline void run(uint32_t h, uint32_t w, int32_t halves, uint32_t rows) {
+inline void run(uint32_t h, uint32_t w, int32_t halves, uint32_t rows, bool upper_half_of_first) {
     TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
     bool started = false;
     uint32_t skipped = 0;  // faces
@@ -210,7 +218,7 @@ inline void run(uint32_t h, uint32_t w, int32_t halves, uint32_t rows) {
     for (uint32_t row = 0; row < h * 32; row += 32) {
         for (uint32_t column = 0; column < w * 2; column += 2) {
             for (uint32_t face = 0; face < 4; ++face) {
-                if (static_cast<int32_t>(column + (face & 1)) >= halves || row + (face & 2) * 8 >= rows) {
+                if (!is_used(row, column, face, halves, rows, upper_half_of_first)) {
                     ++skipped;
                     continue;
                 }

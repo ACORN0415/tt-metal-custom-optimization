@@ -94,7 +94,7 @@ FORCE_INLINE TilePage find_page(uint32_t address, uint32_t page) {
 // transfer finds the page before that.  Compared with
 // noc_async_read_one_packet(accessor.get_noc_addr(page), ...) the bank of a page follows from that of the one before,
 // and only the NoC registers that change from page to page are written.
-template <bool WRITE>
+template <bool WRITE, uint32_t BYTES = TILE_BYTES>
 FORCE_INLINE void move_tiles(
     TilePage at, uint32_t address, uint32_t page, uint32_t pitch, uint32_t rows, uint32_t n, uint32_t l1) {
     static_assert(noc_mode == DM_DEDICATED_NOC);  // of the counters below
@@ -121,12 +121,12 @@ FORCE_INLINE void move_tiles(
             while (!noc_cmd_buf_ready(noc_index, CMD_BUF)) {
             }
             if constexpr (WRITE) {
-                DEBUG_SANITIZE_NOC_WRITE_TRANSACTION(noc_index, get_noc_addr_helper(coordinate, dram), l1, TILE_BYTES);
+                DEBUG_SANITIZE_NOC_WRITE_TRANSACTION(noc_index, get_noc_addr_helper(coordinate, dram), l1, BYTES);
                 NOC_CMD_BUF_WRITE_REG(noc_index, CMD_BUF, NOC_RET_ADDR_COORDINATE, coordinate);
                 NOC_CMD_BUF_WRITE_REG(noc_index, CMD_BUF, NOC_RET_ADDR_LO, dram);
                 NOC_CMD_BUF_WRITE_REG(noc_index, CMD_BUF, NOC_TARG_ADDR_LO, l1);
             } else {
-                DEBUG_SANITIZE_NOC_READ_TRANSACTION(noc_index, get_noc_addr_helper(coordinate, dram), l1, TILE_BYTES);
+                DEBUG_SANITIZE_NOC_READ_TRANSACTION(noc_index, get_noc_addr_helper(coordinate, dram), l1, BYTES);
                 NOC_CMD_BUF_WRITE_REG(noc_index, CMD_BUF, NOC_TARG_ADDR_COORDINATE, coordinate);
                 NOC_CMD_BUF_WRITE_REG(noc_index, CMD_BUF, NOC_TARG_ADDR_LO, dram);
                 NOC_CMD_BUF_WRITE_REG(noc_index, CMD_BUF, NOC_RET_ADDR_LO, l1);
@@ -153,6 +153,21 @@ FORCE_INLINE void begin_read_tiles() { noc_async_read_one_packet_set_state(0, TI
 FORCE_INLINE void begin_write_tiles() { noc_async_write_one_packet_set_state(0, TILE_BYTES); }
 FORCE_INLINE void read_tiles(uint32_t address, uint32_t page, uint32_t pitch, uint32_t rows, uint32_t n, uint32_t dst) {
     move_tiles<false>(find_page(address, page), address, page, pitch, rows, n, dst);
+}
+// After begin_read_tiles / begin_write_tiles, which it leaves in force: one row of n half tiles, the upper halves of
+// tiles in L1 and the upper or the lower ones of the pages.
+template <bool WRITE>
+inline void move_half_tiles(TilePage at, bool lower_half, uint32_t n, uint32_t l1) {
+    constexpr uint32_t CMD_BUF = WRITE ? write_cmd_buf : read_cmd_buf, HALF = TILE_BYTES / 2;
+    const auto set_length = [](uint32_t bytes) __attribute__((always_inline)) {
+        while (!noc_cmd_buf_ready(noc_index, CMD_BUF)) {
+        }
+        NOC_CMD_BUF_WRITE_REG(noc_index, CMD_BUF, NOC_AT_LEN_BE, bytes);
+    };
+    set_length(HALF);
+    at.bank_address += lower_half * HALF;
+    move_tiles<WRITE, HALF>(at, 0, 0, n, 1, n, l1);
+    set_length(TILE_BYTES);
 }
 
 // Zero n bytes (at most as many as there are at `zeros`) at every `pitch` bytes of [dst, end).
@@ -199,14 +214,17 @@ inline void zero(uint32_t dst, uint32_t bytes) {
     }
 }
 
-// Channels 16 * src_half .. + 16 of a tile page into channels 16 * dst_half .. + 16 of the tile at dst.
-template <typename Accessor>
+// Channels 16 * src_half .. + 16 of a tile page into channels 16 * dst_half .. + 16 of the tile at dst.  LOWER_ROWS:
+// only the lower half of the page, into the upper one of the tile.
+template <bool LOWER_ROWS, typename Accessor>
 FORCE_INLINE void read_half_tile(
     const Accessor& src, uint32_t page, uint32_t src_half, uint32_t dst, uint32_t dst_half) {
-    const uint64_t from = src.get_noc_addr(page, src_half * FACE_BYTES);
+    const uint64_t from = src.get_noc_addr(page, (src_half + 2 * LOWER_ROWS) * FACE_BYTES);
     dst += dst_half * FACE_BYTES;
     noc_async_read_one_packet(from, dst, FACE_BYTES);
-    noc_async_read_one_packet(from + 2 * FACE_BYTES, dst + 2 * FACE_BYTES, FACE_BYTES);
+    if constexpr (!LOWER_ROWS) {
+        noc_async_read_one_packet(from + 2 * FACE_BYTES, dst + 2 * FACE_BYTES, FACE_BYTES);
+    }
 }
 FORCE_INLINE void zero_half_tile(uint32_t dst, uint32_t half) {
     zero(dst + half * FACE_BYTES, FACE_BYTES);
@@ -272,10 +290,10 @@ FORCE_INLINE FlatSpan flat_span(const FlatGeometry& g) {
     constexpr uint32_t W = Cfg::W, HW = Cfg::H * Cfg::W;
     const uint32_t first_read = g.v0 * (Cfg::IN_PLANES ? 16 : 32),
                    lead = static_cast<uint32_t>(static_cast<int32_t>(first_read) - g.f0);
-    const uint32_t output = static_cast<uint32_t>(static_cast<int32_t>(g.t0 * 32) - g.f0);  // first output pixel
-    const uint32_t below = lead + HW - first_read, tiles_end = output + g.nt * 32;
+    const uint32_t output = static_cast<uint32_t>(static_cast<int32_t>(g.first * 16) - g.f0);  // first output pixel
+    const uint32_t below = lead + HW - first_read, output_end = output + (g.end - g.first) * 16;
     const uint32_t read = Cfg::IN_PLANES ? below : lead + g.nv * 32;
-    const uint32_t end = (tiles_end < below ? tiles_end : below) + W + 1;
+    const uint32_t end = (output_end < below ? output_end : below) + W + 1;
     return {output - W - 1, lead, below < end ? below : end, read, end};
 }
 // The pixels [first, end) of F, in all planes.
@@ -462,13 +480,13 @@ template <typename Cfg>
 FORCE_INLINE PairSpan pair_span(const FlatGeometry& g, uint32_t f) {
     using S = Split<Cfg>;
     constexpr uint32_t PIXEL = Cfg::PIXEL_BYTES;
-    const uint32_t first = g.t0 * 32, tiles_end = (g.t0 + g.nt) * 32;
+    const uint32_t first = g.first * 16, end = g.end * 16;
     // In front of the first output pixel of a row there is nothing.
     const uint32_t even = 2 * first - (first % S::OW != 0);
     return {
         static_cast<int32_t>(even - Cfg::W),
         even,
-        2 * (tiles_end < Cfg::OUT_PIXELS ? tiles_end : Cfg::OUT_PIXELS),
+        2 * (end < Cfg::OUT_PIXELS ? end : Cfg::OUT_PIXELS),
         f + S::ODD_ROWS * S::PAIR - (2 * (first - 1) - Cfg::W) * PIXEL,
         f - 2 * (first - 1) * PIXEL};
 }

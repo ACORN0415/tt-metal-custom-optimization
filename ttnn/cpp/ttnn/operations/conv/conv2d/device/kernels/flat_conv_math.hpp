@@ -112,10 +112,41 @@ FORCE_INLINE void multiply_tile(bool throttled) {
     }(std::make_integer_sequence<uint32_t, PHASES>{});
 }
 
+// The same for an activation tile with only 16 pixels, rows 0-15 of DST's tile.  By the same address modes: RIGHT_FACE
+// takes DST from the end of a whole tile's face back to the top, here 32 rows too far.
+template <bool WHOLE_INPUT, bool WHOLE_OUTPUT, uint32_t RELEASE>
+__attribute__((noinline)) void multiply_upper_half(bool throttled) {
+    const auto mvmul = [&]<uint32_t THEN, uint32_t DST, uint32_t FREE>() __attribute__((always_inline)) {
+        if (throttled) [[unlikely]] {
+            TTI_NOP;
+            TTI_NOP;
+        }
+        TTI_MVMUL(FREE, 0, THEN, DST);
+    };
+    const auto channels = [&]<uint32_t THEN, uint32_t FREE>() __attribute__((always_inline)) {
+        mvmul.template operator()<NEXT_ROWS, 0, p_setrwc::CLR_NONE>();
+        if constexpr (WHOLE_OUTPUT) {
+            mvmul.template operator()<RIGHT_FACE, 0, p_setrwc::CLR_NONE>();
+            mvmul.template operator()<NEXT_ROWS, 32, p_setrwc::CLR_NONE>();
+        }
+        mvmul.template operator()<THEN, WHOLE_OUTPUT ? 32 : 0, FREE>();
+    };
+    const auto phase = [&]<uint32_t P>() __attribute__((always_inline)) {
+        constexpr bool LAST = P + 1 == PHASES;
+        if constexpr (WHOLE_INPUT) {
+            channels.template operator()<RIGHT_CHANNELS, p_setrwc::CLR_NONE>();
+        }
+        channels.template operator()<LAST ? NEXT_TILE : NEXT_PHASE, LAST ? RELEASE : p_setrwc::CLR_NONE>();
+    };
+    [&]<uint32_t... P>(std::integer_sequence<uint32_t, P...>) __attribute__((always_inline)) {
+        (phase.template operator()<P>(), ...);
+    }(std::make_integer_sequence<uint32_t, PHASES>{});
+}
+
 FORCE_INLINE void set_dst_tile(uint32_t i) {
     math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(i);
 }
-// Calls tile<C, RELEASE>() for the h x W tiles of DST, in the order in which llk_unpack_AB_matmul gives the operands:
+// Calls tile<C, RELEASE>(r) for the h x W tiles of DST, in the order in which llk_unpack_AB_matmul gives the operands:
 // one tile of the operand that has fewer of them, all of the other one, the next tile, ...: row by row if W >= h, else
 // column by column.  RELEASE: the source registers to give back, IN_ROW / IN_COLUMN or at its END.  Then AT_END.
 template <
@@ -135,7 +166,7 @@ FORCE_INLINE void for_each_tile(uint32_t h, Tile tile) {
     if (W >= h) {
         for (uint32_t r = 0; r < h; ++r) {
             columns([&]<uint32_t C>() __attribute__((always_inline)) {
-                tile.template operator()<C, C + 1 == W ? ROW_END : IN_ROW>();
+                tile.template operator()<C, C + 1 == W ? ROW_END : IN_ROW>(r);
             });
         }
         TTI_SETRWC(AT_END, 0, 0, 0, 0, p_setrwc::SET_D);
@@ -145,9 +176,9 @@ FORCE_INLINE void for_each_tile(uint32_t h, Tile tile) {
                 set_dst_tile(C);
             }
             for (uint32_t r = 1; r < h; ++r) {
-                tile.template operator()<C, IN_COLUMN>();
+                tile.template operator()<C, IN_COLUMN>(r - 1);
             }
-            tile.template operator()<C, COLUMN_END>();
+            tile.template operator()<C, COLUMN_END>(h - 1);
             TTI_SETRWC(C + 1 == W ? AT_END : p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
         });
         if (W > 1) {
@@ -158,33 +189,42 @@ FORCE_INLINE void for_each_tile(uint32_t h, Tile tile) {
 
 // Before the first product of a subblock.
 FORCE_INLINE void start_subblock() { set_dst_tile(0); }
-// Adds a product of h x 1 activation tiles by 1 x W weight tiles to DST.
-template <uint32_t W, bool WHOLE_INPUT, bool CAN_BE_HALF>
-FORCE_INLINE void multiply(uint32_t h, bool half_of_last_column) {
+// Adds a product of h x 1 activation tiles by 1 x W weight tiles to DST.  HALF_ROWS: some of the former, those with
+// their bit in `half_rows`, have 16 pixels.
+template <uint32_t W, bool WHOLE_INPUT, bool CAN_BE_HALF, bool HALF_ROWS>
+FORCE_INLINE void multiply(uint32_t h, bool half_of_last_column, uint32_t half_rows) {
     const bool throttled = is_throttled();
     for_each_tile<W, p_setrwc::CLR_A, p_setrwc::CLR_AB, p_setrwc::CLR_B, p_setrwc::CLR_AB, p_setrwc::CLR_NONE>(
-        h, [&]<uint32_t C, uint32_t RELEASE>() __attribute__((always_inline)) {
+        h, [&]<uint32_t C, uint32_t RELEASE>(uint32_t r) __attribute__((always_inline)) {
+            const auto multiply_by = [&]<bool WHOLE_OUTPUT>() __attribute__((always_inline)) {
+                if (HALF_ROWS && (half_rows >> r & 1)) {
+                    multiply_upper_half<WHOLE_INPUT, WHOLE_OUTPUT, RELEASE>(throttled);
+                } else {
+                    multiply_tile<WHOLE_INPUT, WHOLE_OUTPUT, RELEASE>(throttled);
+                }
+            };
             if (CAN_BE_HALF && C + 1 == W && half_of_last_column) {
-                multiply_tile<WHOLE_INPUT, false, RELEASE>(throttled);
+                multiply_by.template operator()<false>();
             } else {
-                multiply_tile<WHOLE_INPUT, true, RELEASE>(throttled);
+                multiply_by.template operator()<true>();
             }
         });
 }
 
 // DST = DST + bias, by way of SrcB: DST += bias would round some sums the other way.  All rows of a bias tile are the
 // same, so SrcA only has to move on for the right half, by the address modes of the products.
+template <uint32_t ROW, uint32_t TO>  // a face of DST to rows TO.. of SrcB
+FORCE_INLINE void move_face() {
+    TTI_MOVD2B(0, p_movd2b::SRC_ZERO_OFFSET + TO, STAY, p_movd2b::MOV_4_ROWS, ROW);
+    TTI_MOVD2B(0, p_movd2b::SRC_ZERO_OFFSET + TO + 4, STAY, p_movd2b::MOV_4_ROWS, ROW + 4);
+    TTI_MOVD2B(0, p_movd2b::SRC_ZERO_OFFSET + TO + 8, STAY, p_movd2b::MOV_4_ROWS, ROW + 8);
+    TTI_MOVD2B(0, p_movd2b::SRC_ZERO_OFFSET + TO + 12, STAY, p_movd2b::MOV_4_ROWS, ROW + 12);
+}
 template <bool PLANES, uint32_t RELEASE, bool WHOLE>
 FORCE_INLINE void add_bias_tile() {
     constexpr auto add_half = []<uint32_t THEN, uint32_t FREE>() __attribute__((always_inline)) {
-        constexpr auto move_face = []<uint32_t ROW, uint32_t TO>() __attribute__((always_inline)) {
-            TTI_MOVD2B(0, p_movd2b::SRC_ZERO_OFFSET + TO, STAY, p_movd2b::MOV_4_ROWS, ROW);
-            TTI_MOVD2B(0, p_movd2b::SRC_ZERO_OFFSET + TO + 4, STAY, p_movd2b::MOV_4_ROWS, ROW + 4);
-            TTI_MOVD2B(0, p_movd2b::SRC_ZERO_OFFSET + TO + 8, STAY, p_movd2b::MOV_4_ROWS, ROW + 8);
-            TTI_MOVD2B(0, p_movd2b::SRC_ZERO_OFFSET + TO + 12, STAY, p_movd2b::MOV_4_ROWS, ROW + 12);
-        };
-        move_face.template operator()<0, 0>();
-        move_face.template operator()<32, PLANES ? 16 : 32>();  // where LOWER_FACE goes
+        move_face<0, 0>();
+        move_face<32, PLANES ? 16 : 32>();  // where LOWER_FACE goes
         TTI_ELWADD(p_setrwc::CLR_NONE, 0, p_elwise::SRCB_NO_BCAST, NEXT_ROWS, 0);
         TTI_ELWADD(p_setrwc::CLR_NONE, 0, p_elwise::SRCB_NO_BCAST, LOWER_FACE, 0);
         TTI_ELWADD(p_setrwc::CLR_NONE, 0, p_elwise::SRCB_NO_BCAST, NEXT_ROWS, 0);
@@ -195,15 +235,36 @@ FORCE_INLINE void add_bias_tile() {
     }
     add_half.template operator()<NEXT_TILE, RELEASE>();
 }
-template <uint32_t W, bool PLANES, bool CAN_BE_HALF>
-__attribute__((noinline)) void add_bias(uint32_t h, bool half_of_last_column) {
+// Only the upper faces.
+template <uint32_t RELEASE, bool WHOLE>
+FORCE_INLINE void add_bias_upper_half() {
+    move_face<0, 0>();
+    if constexpr (WHOLE) {
+        move_face<16, 16>();
+        TTI_ELWADD(p_setrwc::CLR_NONE, 0, p_elwise::SRCB_NO_BCAST, NEXT_ROWS, 0);
+        TTI_ELWADD(p_setrwc::CLR_NONE, 0, p_elwise::SRCB_NO_BCAST, NEXT_ROWS, 0);
+        TTI_INCRWC(0, 0, 0, 8);  // SrcA, to the right face
+        TTI_INCRWC(0, 0, 0, 8);
+    }
+    TTI_ELWADD(p_setrwc::CLR_NONE, 0, p_elwise::SRCB_NO_BCAST, NEXT_ROWS, 0);
+    TTI_ELWADD(RELEASE, 0, p_elwise::SRCB_NO_BCAST, NEXT_TILE, 0);
+}
+template <uint32_t W, bool PLANES, bool CAN_BE_HALF, bool HALF_ROWS>
+__attribute__((noinline)) void add_bias(uint32_t h, bool half_of_last_column, uint32_t half_rows) {
     TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::MATH | p_stall::SRCB_VLD);  // MOVD2B does not wait for the bank
     for_each_tile<W, p_setrwc::CLR_A, p_setrwc::CLR_A, p_setrwc::CLR_NONE, p_setrwc::CLR_A, p_setrwc::CLR_B>(
-        h, [&]<uint32_t C, uint32_t RELEASE>() __attribute__((always_inline)) {
+        h, [&]<uint32_t C, uint32_t RELEASE>(uint32_t r) __attribute__((always_inline)) {
+            const auto add = [&]<bool WHOLE>() __attribute__((always_inline)) {
+                if (HALF_ROWS && (half_rows >> r & 1)) {
+                    add_bias_upper_half<RELEASE, WHOLE>();
+                } else {
+                    add_bias_tile<PLANES, RELEASE, WHOLE>();
+                }
+            };
             if (CAN_BE_HALF && C + 1 == W && half_of_last_column) {
-                add_bias_tile<PLANES, RELEASE, false>();
+                add.template operator()<false>();
             } else {
-                add_bias_tile<PLANES, RELEASE, true>();
+                add.template operator()<true>();
             }
         });
 }

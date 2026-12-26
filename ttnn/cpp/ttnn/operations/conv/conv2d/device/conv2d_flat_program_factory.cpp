@@ -30,7 +30,8 @@ constexpr uint32_t FLAT_TILE_BYTES = 2048;
 constexpr uint32_t FLAT_DST_TILES = 8;
 constexpr uint32_t FLAT_FACE_BYTES = 512;
 constexpr uint32_t FLAT_MAX_WEIGHT_SLICES = 8;  // MAX_WEIGHT_SLICES in kernels/flat_conv_common.hpp
-constexpr uint32_t FLAT_STEP_RT_ARGS = 23;  // FlatStepArg in kernels/flat_conv_args.hpp
+constexpr uint32_t FLAT_STEP_RT_ARGS = 23;      // FlatStepArg in kernels/flat_conv_args.hpp
+constexpr uint32_t FLAT_MOST_TILE_PITCH = 255;  // MOST_PITCH in kernels/flat_conv_planes.hpp
 
 // kernels/flat_conv_silu.hpp instead of the LLK's SiLU.  TT_CONV_FLAT_SILU=0 turns it off.
 bool own_silu(tt::ARCH arch) {
@@ -57,14 +58,21 @@ bool accumulate_residual(tt::ARCH arch) {
     return arch == tt::ARCH::BLACKHOLE && (env == nullptr || std::string(env) != "0");
 }
 
-// Clocks of a core on silicon to multiply, activate and pack rows x cols output tiles, h x w at a time (h less at the
-// end of a chunk).  DST is double-buffered: while the math engine multiplies a subblock, the pack thread works on the
-// one before it.  So small subblocks keep both of them busy sooner, but the unpackers have more to do: a tile of one
-// operand for every product, and one of the other for every max(h, w).  They read 64 bytes of L1 per clock together. In
-// tile halves (16 channels): in_halves of activations for every output tile, out_halves per output row, and
-// activation_halves of those for the pack thread to activate.
+// TT_CONV_FLAT_HALF_ROWS=0 turns it off.
+bool split_tile_rows(tt::ARCH arch) {
+    const char* env = std::getenv("TT_CONV_FLAT_HALF_ROWS");
+    return arch == tt::ARCH::BLACKHOLE && (env == nullptr || std::string(env) != "0");
+}
+
+// Clocks of a core on silicon to multiply, activate and pack its output: `cols` tiles wide, `face_rows` rows of 16
+// pixels in rows of tiles of which the first or the last one may be a half, h x w tiles at a time (h less at the end of
+// a chunk).  DST is double-buffered: while the math engine multiplies a subblock, the pack thread works on the one
+// before it.  So small subblocks keep both of them busy sooner, but the unpackers have more to do: a weight tile for
+// every output tile if w >= h, else one for every h of them, and an activation tile for every w output tiles or for
+// every one. They read 64 bytes of L1 per clock together.  In tile halves (16 channels): in_halves of activations for
+// every output tile, out_halves per output row, and activation_halves of those for the pack thread to activate.
 uint64_t multiply_clks(
-    uint32_t rows,
+    uint32_t face_rows,
     uint32_t chunk_rows,
     uint32_t cols,
     uint32_t h,
@@ -77,17 +85,19 @@ uint64_t multiply_clks(
     // Per subblock: on the math thread, the bias, and setting up the math engine for it and back; on the pack thread,
     // taking DST over and the output address.
     constexpr uint64_t SUBBLOCK_CLKS = 150, SUBBLOCK_PACK_CLKS = 40;
+    const uint32_t rows = tt::div_up(face_rows, 2);
     const uint64_t tiles = uint64_t{rows} * cols;
     const uint64_t subblocks =
         uint64_t{rows / chunk_rows * tt::div_up(chunk_rows, h) + tt::div_up(rows % chunk_rows, h)} * (cols / w);
-    // Of an output row: a product of two halves takes a quarter of the MVMULs of two tiles.
-    const uint64_t math = in_halves * std::max(
-                                          out_halves * PHASE_CLKS * fidelity_phases / 4,
-                                          cols * (UNPACK_CLKS + UNPACK_CLKS / std::max(h, w)) / 2);
-    const uint64_t pack = tiles * PACK_CLKS + uint64_t{rows} * activation_halves * silu_half_clks();
+    const uint64_t weights = tiles * (w >= h ? UNPACK_CLKS : UNPACK_CLKS / h);
+    const uint64_t activations = uint64_t{face_rows} * cols * (w >= h ? UNPACK_CLKS / w : UNPACK_CLKS) / 2;
+    // A product of two halves takes a quarter of the MVMULs of two tiles.
+    const uint64_t math =
+        in_halves * std::max(face_rows * out_halves * PHASE_CLKS * fidelity_phases / 8, (weights + activations) / 2);
+    const uint64_t pack = tiles * PACK_CLKS + uint64_t{face_rows} * activation_halves * silu_half_clks() / 2;
     return std::max(
-        rows * math + subblocks * SUBBLOCK_CLKS + pack / subblocks + SUBBLOCK_PACK_CLKS,
-        h * w * math / cols + SUBBLOCK_CLKS + pack + subblocks * SUBBLOCK_PACK_CLKS);
+        math + subblocks * SUBBLOCK_CLKS + pack / subblocks + SUBBLOCK_PACK_CLKS,
+        h * w * math / tiles + SUBBLOCK_CLKS + pack + subblocks * SUBBLOCK_PACK_CLKS);
 }
 
 int32_t floor_div(int32_t a, int32_t b) { return a >= 0 ? a / b : -((-a + b - 1) / b); }
@@ -104,8 +114,8 @@ uint32_t round_up_to_steps(uint32_t faces) { return tt::round_up(faces, tt::div_
 
 // Stride 2: the sizes of F and of the images made from it, Split in kernels/flat_conv_split.hpp.
 bool set_split_planes(Conv2dFlatLayout& l, uint32_t out_width) {
-    constexpr uint32_t F = tt::constants::FACE_HEIGHT, T = tt::constants::TILE_HEIGHT;
-    const uint32_t planes = 2 * l.ct, pixels = l.rows * T;
+    constexpr uint32_t F = tt::constants::FACE_HEIGHT;
+    const uint32_t planes = 2 * l.ct, pixels = l.face_rows * F;
     const uint32_t read_faces = tt::div_up((pixels + 1) + (out_width + pixels + 1), F / 2);
     const uint32_t faces = 4 * (pixels / F) + 1 + tt::div_up(out_width, F) + tt::div_up(out_width + 1, F);
     if (read_faces > MOST_COUNTED || !can_count(faces, planes)) {
@@ -125,9 +135,9 @@ struct PairsRead {
     uint32_t pixels() const { return end - odd + end - even; }
 };
 PairsRead pairs_read(const Conv2dFlatLayout::Core& c, uint32_t out_height, uint32_t out_width) {
-    constexpr uint32_t T = tt::constants::TILE_HEIGHT;
-    const uint32_t first = c.t0 * T, even = 2 * first - (first % out_width != 0 ? 1 : 0);
-    return {even - std::min(even, 2 * out_width), even, 2 * std::min((c.t0 + c.nt) * T, out_height * out_width)};
+    constexpr uint32_t F = tt::constants::FACE_HEIGHT;
+    const uint32_t first = c.first * F, even = 2 * first - (first % out_width != 0 ? 1 : 0);
+    return {even - std::min(even, 2 * out_width), even, 2 * std::min(c.end * F, out_height * out_width)};
 }
 }  // namespace
 
@@ -146,11 +156,11 @@ Conv2dFlatLayout conv2d_flat_layout(
     uint32_t chunk_rows,
     uint32_t fidelity_phases,
     Conv2dFlatFeatures features) {
-    constexpr int32_t T = tt::constants::TILE_HEIGHT;
+    constexpr int32_t T = tt::constants::TILE_HEIGHT, FACE = tt::constants::FACE_HEIGHT;
     const bool upsample = kernel == CONV2D_FLAT_UPSAMPLE;
     const int32_t H = input_height, W = input_width;
     const int32_t OH = upsample ? H * stride : H / stride, OW = upsample ? W * scale_w : W / stride;
-    const uint32_t in_tile_rows = tt::div_up(H * W, T), out_tile_rows = tt::div_up(OH * OW, T);
+    const uint32_t in_tile_rows = tt::div_up(H * W, T);
     const uint32_t kt = tt::div_up(out_channels, tt::constants::TILE_WIDTH);
 
     Conv2dFlatLayout l;
@@ -161,13 +171,22 @@ Conv2dFlatLayout conv2d_flat_layout(
     l.group_grid_rows = grid.y / groups;
     l.group_cores = l.group_grid_rows * grid.x;
     l.cols = kt / l.groups;
-    l.rows = tt::div_up(out_tile_rows, l.group_cores);
+    // Shares of half a tile row only where the kernels can take half a tile of activations.
+    uint32_t out_face_rows = tt::div_up(OH * OW, FACE);
+    l.face_rows = tt::div_up(out_face_rows, l.group_cores);
+    if (!features.half_rows || (kernel == 1 ? l.ct > FLAT_MOST_TILE_PITCH : kernel != 3 || !features.planes)) {
+        l.face_rows = tt::round_up(l.face_rows, 2);
+    }
+    if (l.face_rows % 2 == 0) {
+        out_face_rows = tt::round_up(out_face_rows, 2);
+    }
+    l.rows = tt::div_up(l.face_rows, 2);
     l.chunk_rows = chunk_rows == 0 ? l.rows : std::min(chunk_rows, l.rows);
     // The residual tiles of a chunk are read, row by row, to where the packer will write.
     l.residual_in_output = has_residual && features.packer_residual;
     const bool packer_activation = features.packer_activation && (!has_residual || l.residual_in_output);
-    // A 1x1 conv multiplies the rows as they arrive: a few subblocks per core, so that reading, multiplying and writing
-    // overlap.
+    // A 1x1 conv multiplies the rows as they arrive: if that is not all at once (READ_ROWS in the reader), a few
+    // subblocks per core, so that reading, multiplying and writing overlap.
     const uint32_t first_channel = input_channel_offset % tt::constants::TILE_WIDTH;
     const uint32_t out_halves = tt::div_up(out_channels, tt::constants::FACE_WIDTH);
     uint32_t in_halves = 2 * l.ct, core_out_halves = 2 * l.cols;
@@ -178,7 +197,8 @@ Conv2dFlatLayout conv2d_flat_layout(
         }
         core_out_halves = std::min(core_out_halves, out_halves);
     }
-    const uint32_t most_h = std::min(l.chunk_rows, kernel == 1 ? tt::div_up(l.rows, 4) : l.rows);
+    constexpr uint32_t READ_ROWS = 4;
+    const uint32_t most_h = std::min(l.chunk_rows, kernel == 1 && l.rows > READ_ROWS ? tt::div_up(l.rows, 4) : l.rows);
     l.multiply_clks = std::numeric_limits<uint64_t>::max();
     for (uint32_t w = 1; w <= std::min(l.cols, FLAT_DST_TILES); ++w) {
         for (uint32_t h = 1; l.cols % w == 0 && h <= std::min(FLAT_DST_TILES / w, most_h); ++h) {
@@ -186,7 +206,7 @@ Conv2dFlatLayout conv2d_flat_layout(
                 continue;  // the output tiles are not in the order of the residual tiles
             }
             const uint64_t clks = multiply_clks(
-                l.rows,
+                l.face_rows,
                 l.chunk_rows,
                 l.cols,
                 h,
@@ -210,13 +230,13 @@ Conv2dFlatLayout conv2d_flat_layout(
             c.coord = CoreCoord(i % grid.x, g * l.group_grid_rows + i / grid.x);
             c.group = g;
             c.index = i;
-            c.t0 = std::min(i * l.rows, out_tile_rows);
-            c.nt = std::min(l.rows, out_tile_rows - c.t0);
-            if (c.nt > 0) {
-                const int32_t p0 = c.t0 * T, p1 = (c.t0 + c.nt) * T;
+            if (i * l.face_rows < out_face_rows) {
+                c.first = i * l.face_rows;
+                c.end = std::min(c.first + l.face_rows, out_face_rows);
+                const int32_t p0 = c.first * FACE, p1 = c.end * FACE;
                 if (kernel == 1) {
-                    c.v0 = c.t0;
-                    c.nv = c.nt;
+                    c.v0 = c.first / 2;
+                    c.nv = c.tile_rows();
                 } else if (upsample) {
                     // Whole input image rows.
                     const int32_t first = p0 / OW / static_cast<int32_t>(stride);
@@ -258,10 +278,10 @@ Conv2dFlatLayout conv2d_flat_layout(
     } else if (upsample) {
         l.cb_f_tiles = f_rows * stick / FLAT_TILE_BYTES;
     } else if (stride == 1) {
-        const uint32_t faces = f_rows / tt::constants::FACE_HEIGHT;
+        const uint32_t faces = f_rows / FACE;
         l.in_planes = features.planes && can_count(faces, 2 * l.ct);
         if (l.in_planes) {
-            f_rows = round_up_to_steps(faces) * tt::constants::FACE_HEIGHT;
+            f_rows = round_up_to_steps(faces) * FACE;
         }
         // The planes and a face of zeros, or the image and two copies.
         l.image_bytes = f_rows * stick;
@@ -269,20 +289,19 @@ Conv2dFlatLayout conv2d_flat_layout(
                                    : tt::div_up(3 * l.image_bytes, FLAT_TILE_BYTES);
         if (l.in_planes) {
             // Read as faces, only those the windows touch, straight into F.
-            constexpr int32_t F = tt::constants::FACE_HEIGHT;
             for (auto& c : l.cores) {
-                if (c.nt > 0) {
-                    const int32_t p0 = c.t0 * T, p1 = (c.t0 + c.nt) * T;
-                    c.v0 = std::max(p0 - W - 1, 0) / F;
-                    c.nv = tt::div_up(std::min(p1 + W + 1, H * W), F) - c.v0;
+                if (c.end > 0) {
+                    const int32_t p0 = c.first * FACE, p1 = c.end * FACE;
+                    c.v0 = std::max(p0 - W - 1, 0) / FACE;
+                    c.nv = tt::div_up(std::min(p1 + W + 1, H * W), FACE) - c.v0;
                 }
             }
             l.cb_src_tiles = 0;
         }
     } else if (features.planes && set_split_planes(l, OW)) {
         for (auto& c : l.cores) {
-            if (c.nt > 0) {
-                c.nv = tt::div_up(pairs_read(c, OH, OW).pixels(), tt::constants::FACE_HEIGHT);
+            if (c.end > 0) {
+                c.nv = tt::div_up(pairs_read(c, OH, OW).pixels(), FACE);
             }
         }
     } else {
@@ -299,6 +318,25 @@ Conv2dFlatLayout conv2d_flat_layout(
             (kernel == 1 ? l.cb_src_tiles : l.cb_act_tiles) = l.chunk_rows * act_width;
         }
         l.cb_weights_tiles = kernel * kernel * l.ct * l.cols;
+    }
+    if (kernel == 3 && !l.in_planes && l.face_rows % 2 != 0) {
+        // Too much for the counters of the unpacker.  The tilizer makes whole tiles.
+        features.planes = false;
+        return conv2d_flat_layout(
+            grid,
+            input_height,
+            input_width,
+            kernel,
+            stride,
+            scale_w,
+            in_channels,
+            out_channels,
+            input_channel_offset,
+            has_residual,
+            groups,
+            chunk_rows,
+            fidelity_phases,
+            features);
     }
     l.cb_out_tiles = l.chunk_rows * l.cols;
     l.cb_ready_tiles = kernel == 1 ? 0 : 1;
@@ -328,7 +366,8 @@ Conv2dFlatFeatures conv2d_flat_features(
                              activation->op_type == ttnn::operations::unary::UnaryOpType::SILU && own_silu(arch),
         .packer_residual = accumulate_residual(arch),
         .planes = multiply_planes(arch),
-        .half_tiles = arch == tt::ARCH::BLACKHOLE};
+        .half_tiles = arch == tt::ARCH::BLACKHOLE,
+        .half_rows = split_tile_rows(arch)};
 }
 
 uint64_t conv2d_flat_cycles(const Conv2dFlatLayout& l, tt::ARCH arch) {
@@ -379,7 +418,7 @@ uint32_t planes_reader_rows(
     constexpr uint32_t ROW = 20, TILE = 12, FACE = 9, CLEAR = 40, PLANE = 9;
     const auto read = [&](uint32_t rows) { return tt::div_up(rows, 2) * (ROW + l.ct * TILE) + rows * 2 * l.ct * FACE; };
     const uint32_t clear = CLEAR + 2 * l.ct * PLANE, pixels = step.input_height * step.input_width;
-    const bool top = c.t0 * T<step.input_width + 1, bottom = (c.t0 + c.nt) * T + step.input_width + 1> pixels;
+    const bool top = c.first * F<step.input_width + 1, bottom = c.end * F + step.input_width + 1> pixels;
     const uint32_t others = clear + (top ? clear : 0) + (bottom ? clear : 0);
     uint32_t best = 0, least = std::numeric_limits<uint32_t>::max();
     for (uint32_t end = c.v0; end <= c.v0 + c.nv; end = std::max(end + 1, tt::div_up(end + 1, 2) * 2)) {
@@ -413,7 +452,7 @@ uint32_t pairs_reader_pixels(
             pieces.emplace_back(pixels, clks);
         }
     }
-    const uint32_t others = CLEAR + MATRIX + (c.t0 * T < w / 2 ? CLEAR + 2 * l.ct * PLANE : 0);
+    const uint32_t others = CLEAR + MATRIX + (c.first * F < w / 2 ? CLEAR + 2 * l.ct * PLANE : 0);
     uint32_t best = 0, least = std::max(others, writer_start + clks);
     for (const auto& [n, reader] : pieces) {
         const uint32_t most = std::max(reader + others, writer_start + clks - reader);
@@ -446,7 +485,7 @@ uint32_t reader_rows(
     if (step.kernel != 1) {
         return std::max(c.nv / 2, 1u);
     }
-    const uint32_t pages_read = c.nv * l.ct, pages_written = c.nt * l.cols;
+    const uint32_t pages_read = c.nv * l.ct, pages_written = c.tile_rows() * l.cols;
     return pages_read > pages_written ? c.nv - tt::div_up((pages_read - pages_written) / 2, l.ct) : c.nv;
 }
 
@@ -463,13 +502,15 @@ std::vector<uint32_t> config_of(const Conv2dFlatStep& step, const Conv2dFlatLayo
     const uint32_t first_half = step.input_channel_offset % TW;
     const bool holds_input =
         std::all_of(l.cores.begin(), l.cores.end(), [&](const auto& core) { return core.nv * l.ct <= l.cb_src_tiles; });
+    const bool half_rows = std::any_of(
+        l.cores.begin(), l.cores.end(), [](const auto& core) { return core.first % 2 != 0 || core.end % 2 != 0; });
     return {
         step.kernel,
         step.stride,
         l.ct,
         step.input_height,
         step.input_width,
-        l.in_planes && step.stride == 2 ? l.rows : l.f_bytes,
+        l.in_planes && step.stride == 2 ? l.face_rows : l.f_bytes,
         l.image_bytes,
         (first_half != 0 ? 1u : 0u) | ((first_half + step.in_channels) % TW != 0 ? 2u : 0u),
         tt::div_up(step.out_channels, 16),
@@ -480,7 +521,7 @@ std::vector<uint32_t> config_of(const Conv2dFlatStep& step, const Conv2dFlatLayo
         l.chunk_rows,
         weight_slices(step, l),
         (step.bias.has_value() ? 1u : 0u) | (step.activation.has_value() ? 2u : 0u) | (holds_input ? 4u : 0u) |
-            (l.chunk_rows == l.rows ? 8u : 0u) | (l.in_planes ? 16u : 0u),
+            (l.chunk_rows == l.rows ? 8u : 0u) | (l.in_planes ? 16u : 0u) | (half_rows ? 32u : 0u),
         step.scale_w,
         !step.residual.has_value() ? 0u
         : l.residual_in_output     ? 2u
@@ -707,8 +748,8 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
                 static_cast<uint32_t>(c.f0),
                 c.v0,
                 c.nv,
-                c.t0,
-                c.nt,
+                c.first,
+                c.end,
                 static_cast<uint32_t>(c.i0),
                 c.in,
                 c.group * l.cols,

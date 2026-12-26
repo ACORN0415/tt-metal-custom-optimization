@@ -166,7 +166,7 @@ private:
                     ready += h * SUBBLOCK_W;
                     while (static_cast<int16_t>(static_cast<uint16_t>(*received) - ready) < 0) {
                     }
-                    move_tiles<true>(at, out, page, dst_wt, h, SUBBLOCK_W, src);
+                    write_subblock<Cfg>(at, out, page, dst_wt, g, r, h, src);
                     src += h * SUBBLOCK_W * TILE_BYTES;
                 }
             }
@@ -184,7 +184,7 @@ private:
                     const uint32_t page = first_page + r * dst_wt + c;
                     const TilePage at = find_page(out, page);  // before waiting
                     cb_wait_front(CB_OUT, h * SUBBLOCK_W);
-                    move_tiles<true>(at, out, page, dst_wt, h, SUBBLOCK_W, src);
+                    write_subblock<Cfg>(at, out, page, dst_wt, g, r, h, src);
                     src += h * SUBBLOCK_W * TILE_BYTES;
                     noc_async_writes_flushed();
                     pop_tiles(CB_OUT, h * SUBBLOCK_W);
@@ -194,6 +194,41 @@ private:
                 }
             }
         }
+    }
+
+    // Rows [r, r + h) of the core's output, SUBBLOCK_W tiles from `page` on, which is at `at`.
+    template <typename Cfg>
+    FORCE_INLINE void write_subblock(
+        TilePage at,
+        uint32_t out,
+        uint32_t page,
+        uint32_t dst_wt,
+        const FlatGeometry& g,
+        uint32_t r,
+        uint32_t h,
+        uint32_t src) {
+        constexpr uint32_t W = Cfg::SUBBLOCK_W;
+        if constexpr (Cfg::HALF_ROWS) {
+            // Behind the last pixel of the tensor the tile is whole: nobody else writes the padding.
+            const bool to_upper_half = r + h == g.nt && g.to_upper_half() && 16 * g.end < Cfg::OUT_PIXELS;
+            if (r == 0 && g.from_lower_half()) {
+                move_half_tiles<true>(at, true, W, src);
+                if (--h == 0) {
+                    return;
+                }
+                page += dst_wt;
+                at = find_page(out, page);
+                src += W * TILE_BYTES;
+            }
+            if (to_upper_half) {
+                if (--h > 0) {
+                    move_tiles<true>(at, out, page, dst_wt, h, W, src);
+                }
+                move_half_tiles<true>(find_page(out, page + h * dst_wt), false, W, src + h * W * TILE_BYTES);
+                return;
+            }
+        }
+        move_tiles<true>(at, out, page, dst_wt, h, W, src);
     }
 
     // Tell the first core that this one is done with the step; it releases the next step once all are.  Both messages

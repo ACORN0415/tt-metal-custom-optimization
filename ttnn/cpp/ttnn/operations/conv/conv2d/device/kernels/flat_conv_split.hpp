@@ -24,8 +24,8 @@
 // Must match conv2d_flat_layout.
 template <typename Cfg>
 struct Split {
-    static constexpr uint32_t FACE = 512, PAIR = 64;                     // bytes; a pair of pixels of a plane
-    static constexpr uint32_t OW = Cfg::W / 2, PIXELS = 32 * Cfg::ROWS;  // of the output
+    static constexpr uint32_t FACE = 512, PAIR = 64;                          // bytes; a pair of pixels of a plane
+    static constexpr uint32_t OW = Cfg::W / 2, PIXELS = 16 * Cfg::FACE_ROWS;  // of the output
     // F, in pairs: the even rows from the pair of the pixel before the core's first output pixel on, the odd ones from
     // a row before that.
     static constexpr uint32_t ODD_ROWS = PIXELS + 1, PAIRS = ODD_ROWS + OW + PIXELS + 1;
