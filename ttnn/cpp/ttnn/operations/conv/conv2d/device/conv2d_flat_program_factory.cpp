@@ -28,6 +28,7 @@ using namespace tt::tt_metal;
 namespace {
 constexpr uint32_t FLAT_TILE_BYTES = 2048;
 constexpr uint32_t FLAT_DST_TILES = 8;
+constexpr uint32_t FLAT_FACE_BYTES = 512;
 constexpr uint32_t FLAT_MAX_WEIGHT_SLICES = 8;  // MAX_WEIGHT_SLICES in kernels/flat_conv_common.hpp
 constexpr uint32_t FLAT_STEP_RT_ARGS = 23;  // FlatStepArg in kernels/flat_conv_args.hpp
 
@@ -213,11 +214,18 @@ Conv2dFlatLayout conv2d_flat_layout(
     } else if (upsample) {
         l.cb_f_tiles = f_rows * stick / FLAT_TILE_BYTES;
     } else if (stride == 1) {
-        // The unpacker counts the distance between two planes in faces, up to 255.
-        l.in_planes = features.planes && 2 * f_rows / T + 1 <= 255;
-        // A face more per plane, or the image and two copies.
-        l.image_bytes = (f_rows + (l.in_planes ? tt::constants::FACE_HEIGHT : 0)) * stick;
-        l.cb_f_tiles = tt::div_up((l.in_planes ? 1 : 3) * l.image_bytes, FLAT_TILE_BYTES);
+        // The unpacker reaches the next plane in up to 3 equal steps of up to 255 faces, and the zeros behind all
+        // planes in up to 255 such steps (flat_planes::Steps).
+        constexpr uint32_t MOST_COUNTED = 255, MOST_STEPS = 3;
+        const uint32_t faces = f_rows / tt::constants::FACE_HEIGHT, steps = tt::div_up(faces, MOST_COUNTED);
+        l.in_planes = features.planes && steps <= MOST_STEPS && 2 * l.ct * steps <= MOST_COUNTED;
+        if (l.in_planes) {
+            f_rows = tt::round_up(faces, steps) * tt::constants::FACE_HEIGHT;
+        }
+        // The planes and a face of zeros, or the image and two copies.
+        l.image_bytes = f_rows * stick;
+        l.cb_f_tiles = l.in_planes ? tt::div_up(l.image_bytes + FLAT_FACE_BYTES, FLAT_TILE_BYTES)
+                                   : tt::div_up(3 * l.image_bytes, FLAT_TILE_BYTES);
         if (l.in_planes) {
             // Read as faces, only those the windows touch, straight into F.
             constexpr int32_t F = tt::constants::FACE_HEIGHT;

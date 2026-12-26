@@ -3,142 +3,144 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Activations as planes of 16 channels, Blackhole only: 32 bytes per pixel, pixels in raster order, one plane after the
-// other.  Half a face of a tile is 8 pixels of a plane, and any 32 consecutive ones, wherever they start, are the left
-// or the right half of an activation tile.  So the unpacker takes the activations of a 3x3 conv out of F
-// (flat_conv_common.hpp) by itself, a face at a time, and nobody has to untilize or tilize them.  Where the window
-// leaves the image at a row end, it overwrites the pixel in SrcB with zeros, from a pixel that is kept at the end of
-// every other plane for that: no copies of F either.
+// other.  Any 32 consecutive pixels of a plane, wherever they start, are the left or the right half of an activation
+// tile.  So the unpacker takes the activations of a 3x3 conv out of F (flat_conv_common.hpp) by itself, a plane of a
+// tile per instruction, and nobody has to untilize or tilize them.  Where the window leaves the image at a row end, it
+// overwrites the pixel in SrcB with zeros, which are kept behind the planes for that: no copies of F either.
+//
+// In SrcB the pixels of a tile are rows 0-31 for its first plane and rows 32-63 for the second one, unlike the faces of
+// a tile: flat_math::init<.., PLANES>.
 #pragma once
 #include <cstdint>
 
 namespace flat_planes {
 
-constexpr uint32_t PLANE_TILE_BYTES = 1024;  // 32 pixels of a plane
+constexpr uint32_t ROW_BYTES = 512;          // of 16 pixels of a plane
+constexpr uint32_t PLANE_TILE_BYTES = 1024;  // 32 of them
 
 #ifdef TRISC_UNPACK
-// The counters Y and Z of an unpacker each count faces of 512 bytes in L1.  Y moves SrcB's between the two planes of a
-// tile, Z along them.
-// UNPACR's address modes.
-constexpr uint32_t Z0_1 = 0b00'00'00'01, Z1_1 = 0b00'01'00'00, Z1_2 = 0b00'10'00'00, NEXT_TILE = 0b00'00'01'11;
-// In the replay buffer: a weight tile, an activation tile, the last face of one that is not complete yet, zeros over a
-// pixel of it, and over its last one; an activation tile of which only the left half is in use.
-constexpr uint32_t WEIGHT_TILE = 0, ACT_TILE = 1, ACT_TILE_LENGTH = 9, FIRST_FACES_LENGTH = 6;
-constexpr uint32_t LAST_FACE = ACT_TILE + ACT_TILE_LENGTH, LAST_FACE_LENGTH = 2;
-constexpr uint32_t ZERO_PIXEL = LAST_FACE + LAST_FACE_LENGTH, ZERO_PIXEL_LENGTH = 3;
-constexpr uint32_t LAST_ZERO_PIXEL = ZERO_PIXEL + ZERO_PIXEL_LENGTH, LAST_ZERO_PIXEL_LENGTH = 5;
-constexpr uint32_t HALF_ACT_TILE = LAST_ZERO_PIXEL + LAST_ZERO_PIXEL_LENGTH, HALF_ACT_TILE_LENGTH = 3;
-constexpr uint32_t REPLAY_LENGTH = HALF_ACT_TILE + HALF_ACT_TILE_LENGTH;
+// How the counters Y and Z of SrcB's unpacker reach a place in F: Y counts rows of 16 pixels, Z Y_DIM of those, and
+// both have 8 bits.  A plane is Z_PER_PLANE steps of Z (conv2d_flat_layout sees to it that it can be).
+template <uint32_t PLANE_BYTES>
+struct Steps {
+    static constexpr uint32_t ROWS = PLANE_BYTES / ROW_BYTES, Z_PER_PLANE = (ROWS + 254) / 255;
+    static constexpr uint32_t Y_DIM = ROWS / Z_PER_PLANE;
+    static_assert(PLANE_BYTES % ROW_BYTES == 0 && ROWS % Z_PER_PLANE == 0 && Z_PER_PLANE <= 3);
+};
+
+// UNPACR's address modes: what is added to a counter of channel 0 (L1) or 1 (the source register).  Z1 counts faces.
+constexpr uint32_t Z0_1 = 0b00'00'00'01, Y0_2 = 0b00'00'10'00, Z1_2 = 0b00'10'00'00;
+constexpr uint32_t NEXT_TILE = 0b00'00'01'11;  // of SrcA's unpacker: its Y and Z count faces
+// In the replay buffer: an activation tile; one that is not complete yet, zeros over a pixel of it, and over its last
+// one; behind them the weight tiles of a row.  Without their first instruction the others are for a tile with only its
+// first plane in use.
+constexpr uint32_t ACT_TILE = 0, ACT_TILE_LENGTH = 3;
+constexpr uint32_t OPEN_TILE = ACT_TILE + ACT_TILE_LENGTH, OPEN_TILE_LENGTH = 4;
+constexpr uint32_t ZERO_PIXEL = OPEN_TILE + OPEN_TILE_LENGTH, ZERO_PIXEL_LENGTH = 3;
+constexpr uint32_t LAST_ZERO_PIXEL = ZERO_PIXEL + ZERO_PIXEL_LENGTH, LAST_ZERO_PIXEL_LENGTH = 4;
+constexpr uint32_t WEIGHT_TILES = LAST_ZERO_PIXEL + LAST_ZERO_PIXEL_LENGTH;  // w, and back to the first one: w + 2
 
 // Once per step: W of SrcB's channel 1 counts rows (every kernel starts with 0, see llk_unpack_hw_configure).
-inline void init_rows() {
+inline void init_step() {
     TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::UNPACK);
     ckernel::cfg_reg_rmw_tensix<UNP1_ADDR_CTRL_ZW_REG_1_Wstride_RMW>(FACE_C_DIM * 2);
 }
+// Y_DIM is in SrcB's tile descriptor.  Before anything but products and biases uses that unpacker it has to be 1 again.
+inline void set_y_dim(uint32_t y_dim) {
+    TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::UNPACK);
+    ckernel::cfg_reg_rmw_tensix<THCON_SEC1_REG0_TileDescriptor_ADDR32 + 1, 0, 0xff>(y_dim);
+}
+inline void end_products() { set_y_dim(1); }
 
-// For blocks of h activation tiles by w weight tiles, instead of llk_unpack_AB_matmul_init.  The planes are
-// plane_bytes apart, at most 255 faces.
-inline void init_unpack(uint32_t h, uint32_t w, uint32_t plane_bytes) {
+// For blocks of h activation tiles by w weight tiles, instead of llk_unpack_AB_matmul_init.
+template <typename Steps>
+inline void init_unpack(uint32_t h, uint32_t w) {
     using namespace ckernel;
+    set_y_dim(Steps::Y_DIM);
     cfg_reg_rmw_tensix<THCON_SEC0_REG2_Haloize_mode_RMW>(0);
     TTI_SETADCXY(p_setadc::UNP_AB, 0, 0, 0, 0, 0b1111);
     TTI_SETADCZW(p_setadc::UNP_AB, 0, 0, 0, 0, 0b1111);
     TTI_SETADCXX(p_setadc::UNP_A, 4 * FACE_R_DIM * FACE_C_DIM - 1, 0);
-    TTI_SETADCXX(p_setadc::UNP_B, FACE_R_DIM * FACE_C_DIM - 1, 0);
-    const uint32_t plane = plane_bytes / 512;
-    load_replay_buf(WEIGHT_TILE, REPLAY_LENGTH, [plane] {
-        TTI_UNPACR(p_srcs::SrcA, NEXT_TILE, 0, 0, 0, 1, 1, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
-        TTI_UNPACR(p_srcs::SrcB, Z1_1, 0, 0, 0, 1, 0, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
-        TT_SETADC(p_setadc::UNP_B, p_setadc::CH_0, p_setadc::SET_Y, plane);
-        TTI_UNPACR(p_srcs::SrcB, Z0_1 | Z1_1, 0, 0, 0, 1, 0, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
-        TTI_SETADC(p_setadc::UNP_B, p_setadc::CH_0, p_setadc::SET_Y, 0);
-        TTI_UNPACR(p_srcs::SrcB, Z1_1, 0, 0, 0, 1, 0, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
-        TT_SETADC(p_setadc::UNP_B, p_setadc::CH_0, p_setadc::SET_Y, plane);
-        TTI_UNPACR(p_srcs::SrcB, Z0_1, 0, 0, 0, 1, 1, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
-        TTI_SETADC(p_setadc::UNP_B, p_setadc::CH_0, p_setadc::SET_Y, 0);
-        TTI_SETADCZW(p_setadc::UNP_B, 0, 0, 0, 0, 0b0100);
-        // LAST_FACE
-        TTI_UNPACR(p_srcs::SrcB, Z0_1, 0, 0, 0, 1, 0, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+    TTI_SETADCXX(p_setadc::UNP_B, 2 * FACE_R_DIM * FACE_C_DIM - 1, 0);
+    load_replay_buf(0, WEIGHT_TILES + w + 2, [h, w] {
+        constexpr auto unpack_b = []<uint32_t MODE, uint32_t DONE>() __attribute__((always_inline)) {
+            TTI_UNPACR(p_srcs::SrcB, MODE, 0, 0, 0, 1, DONE, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+        };
+        // ACT_TILE
+        unpack_b.template operator()<Z1_2 | Z0_1 * Steps::Z_PER_PLANE, 0>();
+        unpack_b.template operator()<Y0_2, 1>();
+        TTI_SETADCZW(p_setadc::UNP_B, 0, 0, 0, 0, 0b0101);
+        // OPEN_TILE
+        unpack_b.template operator()<Z1_2 | Z0_1 * Steps::Z_PER_PLANE, 0>();
+        unpack_b.template operator()<0, 0>();
+        TTI_SETADCXX(p_setadc::UNP_B, FACE_C_DIM - 1, 0);
         TTI_SETADCZW(p_setadc::UNP_B, 0, 0, 0, 0, 0b0100);
         // ZERO_PIXEL
-        TTI_UNPACR(p_srcs::SrcB, Z1_1, 0, 0, 0, 1, 0, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
-        TTI_UNPACR(p_srcs::SrcB, 0, 0, 0, 0, 1, 0, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+        unpack_b.template operator()<Z1_2, 0>();
+        unpack_b.template operator()<0, 0>();
         TTI_SETADCZW(p_setadc::UNP_B, 0, 0, 0, 0, 0b0100);
         // LAST_ZERO_PIXEL
-        TTI_UNPACR(p_srcs::SrcB, Z1_1, 0, 0, 0, 1, 0, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
-        TTI_UNPACR(p_srcs::SrcB, 0, 0, 0, 0, 1, 1, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
-        TTI_SETADCZW(p_setadc::UNP_B, 0, 0, 0, 0, 0b1100);
-        TTI_SETADC(p_setadc::UNP_B, p_setadc::CH_0, p_setadc::SET_Y, 0);
-        TTI_SETADCXX(p_setadc::UNP_B, FACE_R_DIM * FACE_C_DIM - 1, 0);
-        // HALF_ACT_TILE
-        TTI_UNPACR(p_srcs::SrcB, Z0_1 | Z1_2, 0, 0, 0, 1, 0, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
-        TTI_UNPACR(p_srcs::SrcB, Z0_1, 0, 0, 0, 1, 1, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
-        TTI_SETADCZW(p_setadc::UNP_B, 0, 0, 0, 0, 0b0100);
+        unpack_b.template operator()<Z1_2, 0>();
+        unpack_b.template operator()<0, 1>();
+        TTI_SETADCZW(p_setadc::UNP_B, 0, 0, 0, 0, 0b1101);
+        TTI_SETADCXX(p_setadc::UNP_B, 2 * FACE_R_DIM * FACE_C_DIM - 1, 0);
+        // WEIGHT_TILES
+        for (uint32_t c = 0; c < w; ++c) {
+            TTI_UNPACR(p_srcs::SrcA, NEXT_TILE, 0, 0, 0, 1, 1, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+        }
+        TT_SETADCXY(h == 1 ? p_setadc::UNP_AB : p_setadc::UNP_A, 0, 0, 0, 0, 0b0010);
+        TTI_SETADCZW(p_setadc::UNP_A, 0, 0, 0, 0, 0b0001);
     });
-    // The operand that changes with every product (llk_math_matmul keeps the other one for a row or a column).  The
-    // MOP's mask bit is for the activation tiles that are half in use.
-    ckernel_unpack_template mop(
-        false,
-        false,
-        w >= h ? TT_OP_REPLAY(WEIGHT_TILE, 1, 0, 0) : TT_OP_REPLAY(ACT_TILE, ACT_TILE_LENGTH, 0, 0),
-        TT_OP_NOP,
-        TT_OP_NOP,
-        TT_OP_NOP,
-        w >= h ? TT_OP_REPLAY(WEIGHT_TILE, 1, 0, 0) : TT_OP_REPLAY(HALF_ACT_TILE, HALF_ACT_TILE_LENGTH, 0, 0),
-        TT_OP_NOP,
-        TT_OP_NOP);
-    mop.program();
 }
 
+// The pixels of the activation tiles of a product that are zero: `first` (counted from the start of the first tile) and
+// every W-th one after it.  Counters for where zeros are, from there.
+struct RowEnds {
+    uint32_t first, y, z;
+};
+// An activation tile of a product, tile r of h.  WHOLE: otherwise only its first plane.
 template <bool WHOLE>
 FORCE_INLINE void unpack_act_tile() {
-    if constexpr (WHOLE) {
-        TTI_REPLAY(ACT_TILE, ACT_TILE_LENGTH, 0, 0);
-    } else {
-        TTI_REPLAY(HALF_ACT_TILE, HALF_ACT_TILE_LENGTH, 0, 0);
-    }
-}
-
-// The pixels of the activation tiles of a matmul_block that are zero: `first` (counted from the start of the first
-// tile) and every W-th one after it.  Where the zeros are, from there: `face` faces and `datum` datums on.
-struct RowEnds {
-    uint32_t first, face, datum;
-};
-template <uint32_t W, bool WHOLE>
-FORCE_INLINE void unpack_with_zeros(RowEnds& z) {
     using namespace ckernel;
-    z.face -= 2;  // Z counts on
-    if (z.first >= 32) {
+    TTI_REPLAY(ACT_TILE + !WHOLE, ACT_TILE_LENGTH - !WHOLE, 0, 0);
+}
+template <uint32_t W, bool WHOLE>
+FORCE_INLINE void unpack_with_zeros(uint32_t r, uint32_t h, uint32_t& first, const RowEnds& ends) {
+    using namespace ckernel;
+    if (first >= 32) {
         unpack_act_tile<WHOLE>();
-        z.first -= 32;
+        first -= 32;
         return;
     }
-    if constexpr (WHOLE) {
-        TTI_REPLAY(ACT_TILE, FIRST_FACES_LENGTH, 0, 0);
-    } else {
-        TTI_REPLAY(HALF_ACT_TILE, 1, 0, 0);
+    TTI_REPLAY(OPEN_TILE + !WHOLE, OPEN_TILE_LENGTH - !WHOLE, 0, 0);
+    TT_SETADC(p_setadc::UNP_B, p_setadc::CH_0, p_setadc::SET_Y, ends.y);
+    TT_SETADC(p_setadc::UNP_B, p_setadc::CH_0, p_setadc::SET_Z, ends.z);
+    for (; first + W < 32; first += W) {
+        TT_SETADC(p_setadc::UNP_B, p_setadc::CH_1, p_setadc::SET_W, first);
+        TTI_REPLAY(ZERO_PIXEL + !WHOLE, ZERO_PIXEL_LENGTH - !WHOLE, 0, 0);
     }
-    TTI_REPLAY(LAST_FACE, LAST_FACE_LENGTH, 0, 0);
-    TT_SETADCXX(p_setadc::UNP_B, z.datum + FACE_C_DIM - 1, z.datum);
-    TT_SETADC(p_setadc::UNP_B, p_setadc::CH_0, p_setadc::SET_Y, z.face);
-    const auto set_row = [](uint32_t pixel) __attribute__((always_inline)) {
-        TT_SETADC(p_setadc::UNP_B, p_setadc::CH_1, p_setadc::SET_W, pixel + (pixel & 16));  // rows 16-31: 2nd plane
-    };
-    for (; z.first + W < 32; z.first += W) {
-        set_row(z.first);
-        TTI_REPLAY(ZERO_PIXEL, ZERO_PIXEL_LENGTH, 0, 0);
+    TT_SETADC(p_setadc::UNP_B, p_setadc::CH_1, p_setadc::SET_W, first);
+    TTI_REPLAY(LAST_ZERO_PIXEL + !WHOLE, LAST_ZERO_PIXEL_LENGTH - !WHOLE, 0, 0);
+    if (r + 1 < h) {
+        TT_SETADC(p_setadc::UNP_B, p_setadc::CH_0, p_setadc::SET_Y, 2 * (r + 1));
     }
-    set_row(z.first);
-    TTI_REPLAY(LAST_ZERO_PIXEL, LAST_ZERO_PIXEL_LENGTH, 0, 0);
-    z.first += W - 32;
+    first += W - 32;
 }
 
-// The operands of a matmul_block: h activation tiles, 32 pixels apart, whose first plane starts at `act`, and w
-// consecutive weight tiles from `weights` on (addresses in 16-byte units).  WHOLE: otherwise only the plane at `act`
-// and the upper half of the weight tiles, for the left half of SrcB and the upper one of SrcA.
+// The operands of a product: h activation tiles, 32 pixels apart, whose first plane starts at `act`, and w consecutive
+// weight tiles from `weights` on (addresses in 16-byte units).  WHOLE: otherwise only the plane at `act` and the upper
+// half of the weight tiles, for the upper half of both source registers.
 template <uint32_t W, bool HAS_ROW_ENDS, bool WHOLE>
-FORCE_INLINE void unpack(uint32_t act, uint32_t weights, uint32_t h, uint32_t w, RowEnds ends) {
+FORCE_INLINE void unpack(uint32_t act, uint32_t weights, uint32_t h, uint32_t w, const RowEnds& ends) {
     using namespace ckernel;
     using namespace ckernel::unpacker;
+    const auto unpack_tile = [&](uint32_t r, uint32_t& first) __attribute__((always_inline)) {
+        if constexpr (HAS_ROW_ENDS) {
+            unpack_with_zeros<W, WHOLE>(r, h, first, ends);
+        } else {
+            unpack_act_tile<WHOLE>();
+        }
+    };
     volatile uint32_t tt_reg_ptr* cfg = get_cfg_pointer();
     wait_for_next_context(2);
     _llk_unpack_configure_addresses_(weights - 1, act - 1, cfg);
@@ -147,35 +149,24 @@ FORCE_INLINE void unpack(uint32_t act, uint32_t weights, uint32_t h, uint32_t w,
     if constexpr (!WHOLE) {
         TTI_SETADCXX(p_setadc::UNP_A, 2 * FACE_R_DIM * FACE_C_DIM - 1, 0);
     }
+    uint32_t first = ends.first;
     if (w >= h) {
         for (uint32_t r = 0; r < h; ++r) {
-            if constexpr (HAS_ROW_ENDS) {
-                unpack_with_zeros<W, WHOLE>(ends);
-            } else {
-                unpack_act_tile<WHOLE>();
-            }
-            TT_MOP(0, w - 1, 0);
-            TTI_SETADCXY(p_setadc::UNP_A, 0, 0, 0, 0, 0b0010);
-            TTI_SETADCZW(p_setadc::UNP_A, 0, 0, 0, 0, 0b0001);
+            unpack_tile(r, first);
+            TT_REPLAY(WEIGHT_TILES, w + 2, 0, 0);
+        }
+        if (h > 1) {
+            TTI_SETADCXY(p_setadc::UNP_B, 0, 0, 0, 0, 0b0010);
         }
     } else {
-        for (uint32_t c = 0; c < w; ++c) {
-            TTI_REPLAY(WEIGHT_TILE, 1, 0, 0);
-            if constexpr (HAS_ROW_ENDS) {
-                RowEnds e = ends;
-                for (uint32_t r = 0; r < h; ++r) {
-                    unpack_with_zeros<W, WHOLE>(e);
-                }
-            } else {
-                TT_MOP(0, h - 1, WHOLE ? 0 : 0xffff);
+        for (uint32_t c = 0; c < w; ++c, first = ends.first) {
+            TTI_REPLAY(WEIGHT_TILES, 1, 0, 0);
+            for (uint32_t r = 0; r < h; ++r) {
+                unpack_tile(r, first);
             }
-            TTI_SETADCZW(p_setadc::UNP_B, 0, 0, 0, 0, 0b0001);
+            TTI_SETADCXY(p_setadc::UNP_B, 0, 0, 0, 0, 0b0010);
         }
-        TTI_SETADCXY(p_setadc::UNP_A, 0, 0, 0, 0, 0b0010);
-        TTI_SETADCZW(p_setadc::UNP_A, 0, 0, 0, 0, 0b0001);
-    }
-    if (w >= h) {
-        TTI_SETADCZW(p_setadc::UNP_B, 0, 0, 0, 0, 0b0001);
+        TT_REPLAY(WEIGHT_TILES + w, 2, 0, 0);
     }
     if constexpr (!WHOLE) {
         TTI_SETADCXX(p_setadc::UNP_A, 4 * FACE_R_DIM * FACE_C_DIM - 1, 0);

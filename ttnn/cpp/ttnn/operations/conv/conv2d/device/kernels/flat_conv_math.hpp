@@ -48,17 +48,18 @@ inline void record() {
     });
 }
 
-// Whenever something else has used the address modes, for blocks of h x W tiles.
-template <uint32_t W>
+// Whenever something else has used the address modes, for blocks of h x W tiles.  PLANES: the lower faces of SrcB come
+// right behind the upper ones (flat_conv_planes.hpp), B0 B2 B1 B3.
+template <uint32_t W, bool PLANES>
 inline void init(uint32_t h) {
     using Src = addr_mod_t::addr_mod_src_t;
     constexpr Src CLEAR{.incr = 0, .clr = 1, .cr = 1};
     addr_mod_t{.srcb = {.incr = 8}, .dest = {.incr = 8}}.set(NEXT_ROWS);
-    addr_mod_t{.srcb = {.incr = 24}, .dest = {.incr = 24}}.set(LOWER_FACE);
+    addr_mod_t{.srcb = {.incr = PLANES ? 8 : 24}, .dest = {.incr = 24}}.set(LOWER_FACE);
     addr_mod_t{.srca = {.incr = 16}, .srcb = {.incr = 0, .clr = 0, .cr = 1}, .dest = {.incr = -24}}.set(RIGHT_FACE);
     addr_mod_t{
         .srca = {.incr = 32, .clr = 0, .cr = 1},
-        .srcb = {.incr = 16, .clr = 0, .cr = 1},
+        .srcb = {.incr = PLANES ? 32 : 16, .clr = 0, .cr = 1},
         .dest = {.incr = 0, .clr = 0, .cr = 1}}
         .set(RIGHT_CHANNELS);
     addr_mod_t{.srca = CLEAR, .srcb = CLEAR, .dest = {.incr = 0, .clr = 0, .cr = 1}, .fidelity = {.incr = 1}}.set(
@@ -173,17 +174,17 @@ FORCE_INLINE void multiply(uint32_t h, bool half_of_last_column) {
 
 // DST = DST + bias, by way of SrcB: DST += bias would round some sums the other way.  All rows of a bias tile are the
 // same, so SrcA only has to move on for the right half, by the address modes of the products.
-template <uint32_t RELEASE, bool WHOLE>
+template <bool PLANES, uint32_t RELEASE, bool WHOLE>
 FORCE_INLINE void add_bias_tile() {
     constexpr auto add_half = []<uint32_t THEN, uint32_t FREE>() __attribute__((always_inline)) {
-        constexpr auto move_face = []<uint32_t ROW>() __attribute__((always_inline)) {
-            TTI_MOVD2B(0, p_movd2b::SRC_ZERO_OFFSET + ROW, STAY, p_movd2b::MOV_4_ROWS, ROW);
-            TTI_MOVD2B(0, p_movd2b::SRC_ZERO_OFFSET + ROW + 4, STAY, p_movd2b::MOV_4_ROWS, ROW + 4);
-            TTI_MOVD2B(0, p_movd2b::SRC_ZERO_OFFSET + ROW + 8, STAY, p_movd2b::MOV_4_ROWS, ROW + 8);
-            TTI_MOVD2B(0, p_movd2b::SRC_ZERO_OFFSET + ROW + 12, STAY, p_movd2b::MOV_4_ROWS, ROW + 12);
+        constexpr auto move_face = []<uint32_t ROW, uint32_t TO>() __attribute__((always_inline)) {
+            TTI_MOVD2B(0, p_movd2b::SRC_ZERO_OFFSET + TO, STAY, p_movd2b::MOV_4_ROWS, ROW);
+            TTI_MOVD2B(0, p_movd2b::SRC_ZERO_OFFSET + TO + 4, STAY, p_movd2b::MOV_4_ROWS, ROW + 4);
+            TTI_MOVD2B(0, p_movd2b::SRC_ZERO_OFFSET + TO + 8, STAY, p_movd2b::MOV_4_ROWS, ROW + 8);
+            TTI_MOVD2B(0, p_movd2b::SRC_ZERO_OFFSET + TO + 12, STAY, p_movd2b::MOV_4_ROWS, ROW + 12);
         };
-        move_face.template operator()<0>();
-        move_face.template operator()<32>();
+        move_face.template operator()<0, 0>();
+        move_face.template operator()<32, PLANES ? 16 : 32>();  // where LOWER_FACE goes
         TTI_ELWADD(p_setrwc::CLR_NONE, 0, p_elwise::SRCB_NO_BCAST, NEXT_ROWS, 0);
         TTI_ELWADD(p_setrwc::CLR_NONE, 0, p_elwise::SRCB_NO_BCAST, LOWER_FACE, 0);
         TTI_ELWADD(p_setrwc::CLR_NONE, 0, p_elwise::SRCB_NO_BCAST, NEXT_ROWS, 0);
@@ -194,15 +195,15 @@ FORCE_INLINE void add_bias_tile() {
     }
     add_half.template operator()<NEXT_TILE, RELEASE>();
 }
-template <uint32_t W, bool CAN_BE_HALF>
+template <uint32_t W, bool PLANES, bool CAN_BE_HALF>
 __attribute__((noinline)) void add_bias(uint32_t h, bool half_of_last_column) {
     TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::MATH | p_stall::SRCB_VLD);  // MOVD2B does not wait for the bank
     for_each_tile<W, p_setrwc::CLR_A, p_setrwc::CLR_A, p_setrwc::CLR_NONE, p_setrwc::CLR_A, p_setrwc::CLR_B>(
         h, [&]<uint32_t C, uint32_t RELEASE>() __attribute__((always_inline)) {
             if (CAN_BE_HALF && C + 1 == W && half_of_last_column) {
-                add_bias_tile<RELEASE, false>();
+                add_bias_tile<PLANES, RELEASE, false>();
             } else {
-                add_bias_tile<RELEASE, true>();
+                add_bias_tile<PLANES, RELEASE, true>();
             }
         });
 }

@@ -71,7 +71,7 @@ private:
         }
         uint32_t base = 0;
         if constexpr (Cfg::IN_PLANES) {
-            UNPACK((flat_planes::init_rows()));
+            UNPACK((flat_planes::init_step()));
             UNPACK((base = cb_start(CB_F) + static_cast<uint32_t>(static_cast<int32_t>(g.t0 * 32) - g.f0) * 2));
         } else if constexpr (KERNEL == 3) {
             base = untilize_input<Cfg>(g);
@@ -147,7 +147,14 @@ private:
         if constexpr (ADDS_RESIDUAL<Cfg>) {
             cb_pop_front(CB_RESIDUAL, RESIDUAL_TILES);
         }
+        if constexpr (Cfg::IN_PLANES) {
+            UNPACK((flat_planes::end_products()));
+        }
     }
+#if defined(TRISC_UNPACK) && defined(ARCH_BLACKHOLE)
+    template <typename Cfg>
+    using PlaneSteps = flat_planes::Steps<Cfg::PLANE_BYTES>;
+#endif
 
     // One activation tile row: 3 window rows of 3 blocks of Ct tiles (stride 1), or of 2 blocks of 2 * Ct (stride 2:
     // pixel pairs; the first Ct tiles of a window row are window column -2 and are never multiplied).
@@ -446,9 +453,9 @@ private:
     static FORCE_INLINE void init_multiply(uint32_t h) {
         constexpr uint32_t ACT = Cfg::KERNEL == 1 ? CB_SRC : CB_ACT;
 #ifdef ARCH_BLACKHOLE
-        MATH((flat_math::init<Cfg::SUBBLOCK_W>(h)));
+        MATH((flat_math::init<Cfg::SUBBLOCK_W, Cfg::IN_PLANES>(h)));
         if constexpr (Cfg::IN_PLANES) {
-            UNPACK((flat_planes::init_unpack(h, Cfg::SUBBLOCK_W, Cfg::PLANE_BYTES)));
+            UNPACK((flat_planes::init_unpack<PlaneSteps<Cfg>>(h, Cfg::SUBBLOCK_W)));
         } else {
             UNPACK((matmul_block_init(ACT, CB_WEIGHTS, false, Cfg::SUBBLOCK_W, h, act_width<Cfg>())));
         }
@@ -471,7 +478,7 @@ private:
         if constexpr (Cfg::HAS_BIAS) {
             UNPACK((flat_planes::unpack_bias(
                 get_local_cb_interface(CB_BIAS).fifo_rd_ptr + c * (TILE_BYTES / 16), h, Cfg::SUBBLOCK_W)));
-            MATH((flat_math::add_bias<Cfg::SUBBLOCK_W, Cfg::OUT_HALVES % 2 == 1>(
+            MATH((flat_math::add_bias<Cfg::SUBBLOCK_W, Cfg::IN_PLANES, Cfg::OUT_HALVES % 2 == 1>(
                 h, static_cast<int32_t>(2 * (c + Cfg::SUBBLOCK_W)) > out_halves)));
         }
 #endif
@@ -531,15 +538,18 @@ private:
         [[maybe_unused]] uint32_t weights = 0;
         [[maybe_unused]] uint32_t zeros = 0, x = 0;  // x: of the first pixel
         UNPACK((weights = get_local_cb_interface(CB_WEIGHTS).fifo_rd_ptr + c * (TILE_BYTES / 16)));
-        UNPACK((zeros = cb_start(CB_F) + Cfg::ZERO_PIXEL / 16));
+        UNPACK((zeros = cb_start(CB_F) + Cfg::IMG_BYTES / 16));
         UNPACK((x = (t0 + row) * 32 % Cfg::W));
         const auto multiply_block = [&]<uint32_t COLUMN>(uint32_t start) __attribute__((always_inline)) {
 #ifdef TRISC_UNPACK
             uint32_t act = rows_down + start;
-            const uint32_t distance = zeros - act;
+            constexpr uint32_t ROW = flat_planes::ROW_BYTES / 16;
+            const uint32_t rows = (zeros - act + ROW - 1) / ROW;
             // Window column -1 leaves the image at the first pixel of a row, column +1 at the last one.
-            const flat_planes::RowEnds ends{
-                COLUMN == 0 && x == 0 ? 0 : Cfg::W - x - (COLUMN == 2), distance / 32, distance % 32 * 8};
+            flat_planes::RowEnds ends{
+                COLUMN == 0 && x == 0 ? 0 : Cfg::W - x - (COLUMN == 2),
+                rows % PlaneSteps<Cfg>::Y_DIM,
+                rows / PlaneSteps<Cfg>::Y_DIM};
 #endif
             for (uint32_t k = 0; k < Cfg::Ct; ++k) {
                 if (COLUMN == 2 && first && start == w.start[8] && k + 1 == Cfg::Ct) {
@@ -548,6 +558,7 @@ private:
                 // Half a tile: its plane instead of the first one, and the rows of the weights that belong to it.
                 const bool second_half = Cfg::SKIP_FIRST_HALF && k == 0;
                 if (second_half || (Cfg::SKIP_LAST_HALF && k + 1 == Cfg::Ct)) {
+                    UNPACK((ends.z -= second_half * PlaneSteps<Cfg>::Z_PER_PLANE));
                     UNPACK((flat_planes::unpack<Cfg::W, COLUMN != 1, false>(
                         act + second_half * (Cfg::PLANE_BYTES / 16),
                         weights + second_half * (TILE_BYTES / 2 / 16),
@@ -560,6 +571,7 @@ private:
                     multiply_tiles<Cfg, true>(c, h);
                 }
                 UNPACK((act += 2 * Cfg::PLANE_BYTES / 16));
+                UNPACK((ends.z -= (2 - second_half) * PlaneSteps<Cfg>::Z_PER_PLANE));
                 UNPACK((weights += KC * (TILE_BYTES / 16)));
             }
         };
@@ -628,6 +640,9 @@ private:
         }
 #endif
         if (s.adds_residual) {
+#ifdef ARCH_BLACKHOLE
+            UNPACK((flat_planes::end_products()));
+#endif
             add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(CB_RESIDUAL);
             for (uint32_t i = 0, idst = 0, row = s.row * s.kc + s.column; i < s.h; ++i, row += s.kc) {
                 for (uint32_t j = 0; j < s.w; ++j, ++idst) {

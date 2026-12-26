@@ -129,10 +129,7 @@ private:
             output_written = *get_cb_tiles_acked_ptr(CB_OUT);
         }
         read_planes<Cfg>(faces);
-        zero_chunks(f + Cfg::ZERO_PIXEL, f + Cfg::IMG_BYTES, 2 * Cfg::PLANE_BYTES, Cfg::PIXEL_BYTES);
-        if constexpr (Cfg::SKIP_FIRST_HALF) {
-            zero(f + Cfg::PLANE_BYTES + Cfg::ZERO_PIXEL, Cfg::PIXEL_BYTES);  // the first plane is not in use
-        }
+        zero(f + Cfg::IMG_BYTES, FACE_BYTES);
         clear_border<Cfg>(span, f);
         noc_async_read_barrier();
         push_tiles(CB_READY_READER, 1);

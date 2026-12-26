@@ -168,6 +168,9 @@ def test_flat_residual_is_added_with_one_rounding(device, h, c, k, kernel, activ
         (33, 17, 64, 96),
         (20, 31, 32, 32),
         (45, 33, 32, 256),
+        # On small grids the unpacker cannot count from one plane to the next in one step, or in two.
+        (300, 290, 16, 16),
+        (400, 421, 32, 16),
     ],
 )
 def test_flat_planes_match_the_tilized_activations(device, monkeypatch, h, w, c, k):
@@ -181,7 +184,11 @@ def test_flat_planes_match_the_tilized_activations(device, monkeypatch, h, w, c,
     assert conv.ran_flat()
     monkeypatch.setenv("TT_CONV_FLAT_PLANES", "0")
     device.clear_program_cache()
-    assert torch.equal(ttnn.to_torch(conv(x)), y)
+    tilized = ttnn.to_torch(conv(x))
+    if conv.ran_flat():
+        assert torch.equal(tilized, y)
+    else:  # it takes more L1, and the sharded conv rounds in another order
+        assert torch.allclose(tilized.float(), y.float(), atol=0.1, rtol=0)
 
 
 # Where only half of a tile's channels are in use, the other half is left out (or, on Wormhole, zeros are multiplied).

@@ -76,9 +76,9 @@ struct Config {
     // Whether CB_SRC / CB_OUT has room for all input / output tiles of a core.
     static constexpr bool HOLDS_INPUT = (arg<15> & 4) != 0;
     static constexpr bool HOLDS_OUTPUT = (arg<15> & 8) != 0;
-    // Stride 1: F consists of planes of 16 channels, which are multiplied as they are (flat_conv_planes.hpp).  Every
-    // plane has another face at its end, which starts with a pixel of zeros in the even planes.  Otherwise a single
-    // plane has all channels, and the activation matrix is tilized from it and two copies.
+    // Stride 1: F consists of planes of 16 channels, which are multiplied as they are (flat_conv_planes.hpp), and 16
+    // pixels of zeros behind them.  Otherwise a single plane has all channels, and the activation matrix is tilized
+    // from it and two copies.
     static constexpr bool IN_PLANES = (arg<15> & 16) != 0;
     static constexpr uint32_t SCALE_W = arg<16>;  // FLAT_UPSAMPLE: pixels written per pixel read
     static constexpr bool HAS_RESIDUAL = arg<17> != 0;
@@ -102,7 +102,6 @@ struct Config {
     static constexpr uint32_t SB = Ct * 64;  // stick bytes
     static constexpr uint32_t PLANES = IN_PLANES ? 2 * Ct : 1;
     static constexpr uint32_t PLANE_BYTES = IMG_BYTES / PLANES, PIXEL_BYTES = SB / PLANES;  // stride 1
-    static constexpr uint32_t ZERO_PIXEL = PLANE_BYTES - 512;                               // IN_PLANES: its place
     // Of a conv.
     static constexpr uint32_t OUT_PIXELS = ((H + STRIDE - 1) / STRIDE) * ((W + STRIDE - 1) / STRIDE);
 };
