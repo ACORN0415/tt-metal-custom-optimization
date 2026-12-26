@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdlib>
 #include <limits>
 #include <map>
@@ -30,6 +31,10 @@ constexpr uint32_t FLAT_TILE_BYTES = 2048;
 constexpr uint32_t FLAT_DST_TILES = 8;
 constexpr uint32_t FLAT_FACE_BYTES = 512;
 constexpr uint32_t FLAT_MAX_WEIGHT_SLICES = 8;  // MAX_WEIGHT_SLICES in kernels/flat_conv_common.hpp
+// FlatStepArg, NO_PART and FlatStart in kernels/flat_conv_args.hpp.
+constexpr uint32_t FLAT_COMPUTE_STEP_ARGS = 10, FLAT_READER_STEP_ARGS = 17, FLAT_WRITER_STEP_ARGS = 26;
+constexpr uint32_t FLAT_ARG_PART = 8, FLAT_NO_PART = 255;
+enum class FlatStart : uint32_t { ALL, OWN, ALL_THEN_WEIGHTS };
 constexpr uint32_t FLAT_MOST_TILE_PITCH = 255;  // MOST_PITCH in kernels/flat_conv_planes.hpp
 
 // kernels/flat_conv_silu.hpp instead of the LLK's SiLU.  TT_CONV_FLAT_SILU=0 turns it off.
@@ -85,9 +90,12 @@ uint64_t multiply_clks(
     // on the pack thread, taking DST over and the output address.
     constexpr uint64_t SUBBLOCK_CLKS = 80, BIAS_CLKS = 24, SUBBLOCK_PACK_CLKS = 40;
     const uint32_t rows = core.tile_rows(), t0 = core.first / 2;
+    const uint64_t activation_clks = work.activation_halves == 0 ? 0 : silu_half_clks();
     uint64_t multiplied = 0, packed = 0, packed_before = 0;  // when; the last one: the subblock before the last
-    const auto add = [&](uint32_t row, uint32_t h) {
-        const uint32_t faces = std::min(core.end, (t0 + row + h) * 2) - std::max(core.first, (t0 + row) * 2);
+    const auto faces_of = [&](uint32_t row, uint32_t h) {
+        return std::min(core.end, (t0 + row + h) * 2) - std::max(core.first, (t0 + row) * 2);
+    };
+    const auto add = [&](uint32_t faces, uint32_t h) {
         for (uint32_t c = 0; c < cols; c += w) {
             const auto halves = [&](uint32_t of_row) { return std::min(2 * w, of_row - std::min(of_row, 2 * c)); };
             // A product of two halves takes a quarter of the MVMULs of two tiles.
@@ -99,12 +107,29 @@ uint64_t multiply_clks(
                          SUBBLOCK_CLKS + h * w * BIAS_CLKS;
             packed_before = packed;
             packed = std::max(packed, multiplied) + h * w * PACK_CLKS +
-                     uint64_t{faces} * halves(work.activation_halves) * silu_half_clks() / 2 + SUBBLOCK_PACK_CLKS;
+                     uint64_t{faces} * halves(work.activation_halves) * activation_clks / 2 + SUBBLOCK_PACK_CLKS;
         }
     };
+    uint64_t clks = 0, multiplied_after = 0, packed_after = 0;  // the last row of subblocks; from its end to the others
     for (uint32_t done = 0, n = 0; done < rows; done += n) {
         n = done == 0 ? core.first_rows : std::min({h, rows - done, chunk_rows - done % chunk_rows});
-        add(!core.last_rows_first ? done : done == 0 ? rows - n : done - core.first_rows, n);
+        const uint32_t row = !core.last_rows_first ? done : done == 0 ? rows - n : done - core.first_rows;
+        const uint64_t before = packed;
+        add(faces_of(row, n), n);
+        // Once two whole rows of them have taken as long, and have left the threads as far apart, all others will.
+        const bool same = done > 0 && n == h && faces_of(row, n) == 2 * h && packed - before == clks &&
+                          packed - multiplied == multiplied_after && packed - packed_before == packed_after;
+        if (same && rows <= chunk_rows) {
+            const uint32_t end = rows - (core.last_rows_first ? 0 : 1);  // the last row may be half a one
+            const uint32_t others = end > done + n ? (end - done - n) / h : 0;
+            for (uint64_t* at : {&multiplied, &packed, &packed_before}) {
+                *at += others * clks;
+            }
+            done += others * h;
+        }
+        clks = n == h && faces_of(row, n) == 2 * h ? packed - before : 0;
+        multiplied_after = packed - multiplied;
+        packed_after = packed - packed_before;
     }
     return packed;
 }
@@ -178,11 +203,16 @@ PairsRead pairs_read(const Conv2dFlatLayout::Core& c, uint32_t out_height, uint3
     const uint32_t first = c.first * F, even = 2 * first - (first % out_width != 0 ? 1 : 0);
     return {even - std::min(even, 2 * out_width), even, 2 * std::min(c.end * F, out_height * out_width)};
 }
+
+// Whether there is a rectangle of cores for each of so many groups.
+bool groups_fit(const CoreCoord& grid, uint32_t groups) {
+    return groups > 0 && tt::div_up<uint32_t>(groups, std::min<uint32_t>(groups, grid.x)) <= grid.y;
+}
 }  // namespace
 
 Conv2dFlatLayout conv2d_flat_layout(CoreCoord grid, const Conv2dFlatStep& step, Conv2dFlatFeatures features) {
     if (step.grid_rows != 0) {
-        grid.y = step.grid_rows;
+        grid = {step.grid_cols, step.grid_rows};
     }
     const uint32_t kernel = step.kernel, stride = step.stride, scale_w = step.scale_w, groups = step.groups;
     const uint32_t in_channels = step.in_channels, out_channels = step.out_channels;
@@ -197,11 +227,18 @@ Conv2dFlatLayout conv2d_flat_layout(CoreCoord grid, const Conv2dFlatStep& step, 
 
     Conv2dFlatLayout l;
     l.ct = tt::div_up(input_channel_offset % tt::constants::TILE_WIDTH + in_channels, tt::constants::TILE_WIDTH);
-    // Channel groups are whole grid rows, so that the weights of a group are one multicast rectangle.
-    TT_FATAL(groups > 0 && groups <= grid.y && kt % groups == 0, "conv2d_flat: {} channel groups", groups);
+    TT_FATAL(groups_fit(grid, groups) && kt % groups == 0, "conv2d_flat: {} channel groups", groups);
     l.groups = groups;
-    l.group_grid_rows = grid.y / groups;
-    l.group_cores = l.group_grid_rows * grid.x;
+    l.group_cores = 0;
+    for (uint32_t in_row = 1; in_row <= std::min<uint32_t>(groups, grid.x); ++in_row) {
+        const uint32_t cols = grid.x / in_row, rows = grid.y / tt::div_up(groups, in_row);
+        if (cols * rows > l.group_cores) {
+            l.groups_in_row = in_row;
+            l.group_grid_cols = cols;
+            l.group_grid_rows = rows;
+            l.group_cores = cols * rows;
+        }
+    }
     l.cols = kt / l.groups;
     // Shares of half a tile row only where the kernels can take half a tile of activations.
     uint32_t out_face_rows = tt::div_up(OH * OW, FACE);
@@ -257,6 +294,7 @@ Conv2dFlatLayout conv2d_flat_layout(CoreCoord grid, const Conv2dFlatStep& step, 
     }
 
     uint32_t f_rows = 0, image_rows = 0;  // pixels of F; output rows of an image (stride 2)
+    std::vector<Conv2dFlatLayout::Core> ordered;  // cores with other numbers of rows
     for (uint32_t g = 0; g < l.groups; ++g) {
         for (uint32_t i = 0; i < l.group_cores; ++i) {
             Conv2dFlatLayout::Core c;
@@ -265,7 +303,16 @@ Conv2dFlatLayout conv2d_flat_layout(CoreCoord grid, const Conv2dFlatStep& step, 
             if (i * l.face_rows < out_face_rows) {
                 c.first = i * l.face_rows;
                 c.end = std::min(c.first + l.face_rows, out_face_rows);
-                order_subblocks(work, c, l.subblock_h, l.subblock_w, l.chunk_rows, l.cols, any_order);
+                const auto like = std::find_if(ordered.begin(), ordered.end(), [&](const auto& o) {
+                    return o.end - o.first == c.end - c.first && o.first % 2 == c.first % 2;
+                });
+                if (like != ordered.end()) {
+                    c.first_rows = like->first_rows;
+                    c.last_rows_first = like->last_rows_first;
+                } else {
+                    order_subblocks(work, c, l.subblock_h, l.subblock_w, l.chunk_rows, l.cols, any_order);
+                    ordered.push_back(c);
+                }
                 const int32_t p0 = c.first * FACE, p1 = c.end * FACE;
                 if (kernel == 1) {
                     c.v0 = c.first / 2;
@@ -379,24 +426,38 @@ Conv2dFlatFeatures conv2d_flat_features(const std::optional<ttnn::operations::un
         .half_rows = split_tile_rows()};
 }
 
+std::vector<uint32_t> conv2d_flat_switches() {
+    return {
+        own_silu(),
+        static_cast<uint32_t>(silu_half_clks()),
+        accumulate_residual(),
+        multiply_planes(),
+        split_tile_rows()};
+}
+
 Conv2dFlatCycles conv2d_flat_cycles(const Conv2dFlatLayout& l) {
-    // Peak DRAM bytes per clock of the chip, one tile through a core's NoC port, one DRAM round trip.
-    constexpr uint64_t DRAM_BYTES_PER_CLK = 380, TILE_CLKS = 32, ROUND_TRIP_CLKS = 700, READ_ROWS = 4;
+    // Peak DRAM bytes per clock of the chip; a tile, half of them through each NoC port of a core; reading one from
+    // DRAM (as measured: tt_metal/impl/experimental/noc_estimator/latencies/noc_latencies.yaml).
+    constexpr uint64_t DRAM_BYTES_PER_CLK = 380, TILE_CLKS = 20, ROUND_TRIP_CLKS = 540, READ_ROWS = 4;
     uint64_t rows_read = 0, most_rows_read = 0;
     for (const auto& c : l.cores) {
         const uint32_t tile_rows = l.in_planes ? tt::div_up(c.nv, 2) : c.nv;
         rows_read += tile_rows;
         most_rows_read = std::max<uint64_t>(most_rows_read, tile_rows);
     }
+    // Faces for planes are all requested at once.
+    const uint32_t batches = l.in_planes ? 1 : tt::div_up(most_rows_read, READ_ROWS);
     return {
         .dram = rows_read * l.ct * FLAT_TILE_BYTES / DRAM_BYTES_PER_CLK,
-        .core = tt::div_up(most_rows_read, READ_ROWS) * ROUND_TRIP_CLKS + most_rows_read * l.ct * TILE_CLKS,
-        .multiply = l.multiply_clks};
+        .core = batches * ROUND_TRIP_CLKS + most_rows_read * l.ct * TILE_CLKS,
+        .multiply = l.multiply_clks,
+        .batches = l.cb_f_tiles == 0 ? std::max(batches, 1u) : 1};
 }
 
 std::optional<Conv2dFlatLayout> conv2d_flat_choose_layout(
     tt::tt_metal::distributed::MeshDevice* device, Conv2dFlatStep& step, uint64_t l1_size, uint64_t l1_free) {
-    const CoreCoord grid = device->compute_with_storage_grid_size();
+    const CoreCoord grid =
+        step.grid_rows != 0 ? CoreCoord(step.grid_cols, step.grid_rows) : device->compute_with_storage_grid_size();
     const auto features = conv2d_flat_features(step.activation);
     auto fitting_layout = [&](uint32_t groups, uint64_t budget) {
         step.groups = groups;
@@ -409,11 +470,10 @@ std::optional<Conv2dFlatLayout> conv2d_flat_choose_layout(
         return l.l1_bytes <= budget ? std::optional(l) : std::nullopt;
     };
     const uint32_t kt = tt::div_up(step.out_channels, tt::constants::TILE_WIDTH);
-    const uint32_t grid_rows = step.grid_rows != 0 ? step.grid_rows : grid.y;
     std::optional<Conv2dFlatLayout> best;
     uint64_t best_cycles = 0;
     for (const uint64_t budget : {l1_size * 3 / 4, l1_size}) {
-        for (uint32_t groups = 1; groups <= std::min(grid_rows, kt); ++groups) {
+        for (uint32_t groups = 1; groups <= kt && groups_fit(grid, groups); ++groups) {
             if (kt % groups != 0) {
                 continue;
             }
@@ -607,6 +667,10 @@ struct SharedConfigs {
     std::vector<uint32_t> firsts;             // of every kind: the first of the part_configs that has it
     std::vector<uint32_t> table;              // two words each
 
+    // What there is no use for.
+    static void drop_unused(std::vector<uint32_t>& config, FlatRisc risc);
+    static bool same_kind(const std::vector<uint32_t>& a, const std::vector<uint32_t>& b, FlatRisc risc);
+
     SharedConfigs(std::vector<std::vector<uint32_t>> part_configs, FlatRisc risc) {
         for (auto& config : part_configs) {
             drop_unused(config, risc);
@@ -653,75 +717,126 @@ struct SharedConfigs {
             table.push_back(words[i] | (i + 1 < words.size() ? words[i + 1] << 16 : 0));
         }
     }
-
-private:
-    // What there is no use for.
-    static void drop_unused(std::vector<uint32_t>& config, FlatRisc risc) {
-        const auto drop = [&](uint32_t flags, std::initializer_list<uint32_t> cbs) {
-            config[FLAGS_WORD] &= ~flags;
-            for (const uint32_t cb : cbs) {
-                config[FIRST_CB_WORD + cb] = 0;
-            }
-        };
-        switch (risc) {
-            // Not the tiles of CB_F, of the two CBs that only count, of weights and bias.
-            case FlatRisc::DATA_MOVEMENT: drop(FLAG_ACTIVATION | FLAG_ODD_HALVES | FLAG_WIDE, {1, 2, 3, 5, 6}); break;
-            case FlatRisc::UNPACK: drop(FLAG_ACTIVATION | FLAG_ODD_HALVES, {}); break;
-            case FlatRisc::MATH:
-                drop(FLAG_HOLDS_INPUT | FLAG_WIDE, {});
-                std::fill(config.begin() + FIRST_CB_WORD, config.end(), 0);
-                break;
-            case FlatRisc::PACK: drop(FLAG_BIAS | FLAG_HOLDS_INPUT | FLAG_WIDE, {2, 3, 5, 6}); break;
-        }
-    }
-    static bool same_kind(const std::vector<uint32_t>& a, const std::vector<uint32_t>& b, FlatRisc risc) {
-        // Words that decide what code there is.
-        for (const size_t word : {KERNEL_WORD, STRIDE_WORD, CHANNEL_WINDOW_WORD, SCALE_W_WORD, RESIDUAL_WORD}) {
-            if (a[word] != b[word]) {
-                return false;
-            }
-        }
-        // Products are unpacked by other code if no subblock has more than one row.
-        if (risc == FlatRisc::UNPACK && (a[SUBBLOCK_H_WORD] == 1) != (b[SUBBLOCK_H_WORD] == 1)) {
-            return false;
-        }
-        // The LLK's tilizer and untilizer are compiled for the width of a block.
-        if (risc != FlatRisc::DATA_MOVEMENT && (a[KERNEL_WORD] == CONV2D_FLAT_UPSAMPLE ||
-                                                (a[KERNEL_WORD] == 3 && (a[FLAGS_WORD] & FLAG_IN_PLANES) == 0))) {
-            return false;
-        }
-        const auto fits = [](uint32_t word) { return word <= std::numeric_limits<uint16_t>::max(); };
-        // Code for half rows, or half tiles, does for a step without them, too.
-        constexpr uint32_t MERGED = FLAG_HALF_ROWS | FLAG_ODD_HALVES;
-        return (a[FLAGS_WORD] | MERGED) == (b[FLAGS_WORD] | MERGED) && std::all_of(a.begin(), a.end(), fits) &&
-               std::all_of(b.begin(), b.end(), fits);
-    }
 };
+
+void SharedConfigs::drop_unused(std::vector<uint32_t>& config, FlatRisc risc) {
+    const auto drop = [&](uint32_t flags, std::initializer_list<uint32_t> cbs) {
+        config[FLAGS_WORD] &= ~flags;
+        for (const uint32_t cb : cbs) {
+            config[FIRST_CB_WORD + cb] = 0;
+        }
+    };
+    switch (risc) {
+        // Not the tiles of CB_F, of the two CBs that only count, of weights and bias.
+        case FlatRisc::DATA_MOVEMENT: drop(FLAG_ACTIVATION | FLAG_ODD_HALVES | FLAG_WIDE, {1, 2, 3, 5, 6}); break;
+        case FlatRisc::UNPACK: drop(FLAG_ACTIVATION | FLAG_ODD_HALVES, {}); break;
+        case FlatRisc::MATH:
+            drop(FLAG_HOLDS_INPUT | FLAG_WIDE, {});
+            std::fill(config.begin() + FIRST_CB_WORD, config.end(), 0);
+            break;
+        case FlatRisc::PACK: drop(FLAG_BIAS | FLAG_HOLDS_INPUT | FLAG_WIDE, {2, 3, 5, 6}); break;
+    }
+}
+
+bool SharedConfigs::same_kind(const std::vector<uint32_t>& a, const std::vector<uint32_t>& b, FlatRisc risc) {
+    if (a == b) {
+        return true;
+    }
+    // Words that decide what code there is.
+    for (const size_t word : {KERNEL_WORD, STRIDE_WORD, CHANNEL_WINDOW_WORD, SCALE_W_WORD, RESIDUAL_WORD}) {
+        if (a[word] != b[word]) {
+            return false;
+        }
+    }
+    // Products are unpacked by other code if no subblock has more than one row.
+    if (risc == FlatRisc::UNPACK && (a[SUBBLOCK_H_WORD] == 1) != (b[SUBBLOCK_H_WORD] == 1)) {
+        return false;
+    }
+    // The LLK's tilizer and untilizer are compiled for the width of a block.
+    if (risc != FlatRisc::DATA_MOVEMENT &&
+        (a[KERNEL_WORD] == CONV2D_FLAT_UPSAMPLE || (a[KERNEL_WORD] == 3 && (a[FLAGS_WORD] & FLAG_IN_PLANES) == 0))) {
+        return false;
+    }
+    const auto fits = [](uint32_t word) { return word <= std::numeric_limits<uint16_t>::max(); };
+    // Code for half rows, or half tiles, does for a step without them, too.
+    constexpr uint32_t MERGED = FLAG_HALF_ROWS | FLAG_ODD_HALVES;
+    return (a[FLAGS_WORD] | MERGED) == (b[FLAGS_WORD] | MERGED) && std::all_of(a.begin(), a.end(), fits) &&
+           std::all_of(b.begin(), b.end(), fits);
+}
 }  // namespace
 
 namespace {
-// Bytes in the kernel config buffer of a program of `steps` steps, about: fitted to the programs of 3 to 39 steps that
-// YOLOv8n makes with buffers of 50 to 200 KB; 10 KB more or less.
-uint32_t code_of(const std::vector<std::vector<uint32_t>>& configs, size_t steps) {
-    uint32_t bytes = 10000 + 300 * steps;  // what the steps have in common; arguments
-    for (const uint32_t config : SharedConfigs(configs, FlatRisc::UNPACK).firsts) {
-        const uint32_t kernel = configs[config][KERNEL_WORD];
-        bytes += kernel == 1 ? 3300 : kernel == 3 ? 9500 : 5400;
+// Bytes in the kernel config buffer of a program of several steps, about: fitted to 50 programs of 2 to 39 steps that
+// YOLOv8n makes with buffers of 70 to 200 KB; two thirds are less than 3 KB larger or smaller, all of them 8 KB.
+uint32_t code_of_steps(uint32_t steps, bool side_by_side) { return 15000 + 870 * steps + (side_by_side ? 6600 : 0); }
+// Of a kind of step.  The other threads have as many kinds as the data-movement kernels, or a few more.
+constexpr std::array CODE_RISCS = {FlatRisc::UNPACK, FlatRisc::DATA_MOVEMENT};
+uint32_t code_of_kind(const std::vector<uint32_t>& config, FlatRisc risc) {
+    const uint32_t kernel = config[KERNEL_WORD];
+    if (risc == FlatRisc::UNPACK) {
+        return kernel == 1 ? 2100 : kernel != 3 ? 6300 : config[SUBBLOCK_H_WORD] == 1 ? 3900 : 7500;
     }
-    // The other threads have as many kinds of configurations as the data-movement kernels, or a few more.
-    for (const uint32_t config : SharedConfigs(configs, FlatRisc::DATA_MOVEMENT).firsts) {
-        bytes += configs[config][KERNEL_WORD] == 3 ? 1300 : 4300;
+    return kernel == 1 ? 1600 : kernel == 3 ? 2900 : 0;
+}
+uint32_t code_of(const std::vector<std::vector<uint32_t>>& configs, const std::vector<Conv2dFlatStep>& steps) {
+    uint32_t bytes = code_of_steps(
+        steps.size(), std::any_of(steps.begin(), steps.end(), [](const auto& step) { return step.beside_previous; }));
+    for (const FlatRisc risc : CODE_RISCS) {
+        for (const uint32_t config : SharedConfigs(configs, risc).firsts) {
+            bytes += code_of_kind(configs[config], risc);
+        }
     }
     return bytes;
 }
 }  // namespace
 
+Conv2dFlatCode::Kinds Conv2dFlatCode::kinds_of(const Conv2dFlatStep& step, const Conv2dFlatLayout& layout) {
+    Kinds result;
+    for (size_t r = 0; r < CODE_RISCS.size(); ++r) {
+        auto config = config_of(step, layout);
+        SharedConfigs::drop_unused(config, CODE_RISCS[r]);
+        const auto kind = std::find_if(kinds_[r].begin(), kinds_[r].end(), [&](const auto& k) {
+            return SharedConfigs::same_kind(k, config, CODE_RISCS[r]);
+        });
+        const size_t i = kind - kinds_[r].begin();
+        if (i == 64 * result.bits[r].size()) {
+            result.other_bytes += code_of_kind(config, CODE_RISCS[r]);
+            continue;
+        }
+        result.bits[r][i / 64] = uint64_t{1} << i % 64;
+        if (kind == kinds_[r].end()) {
+            kinds_[r].push_back(std::move(config));
+        }
+    }
+    return result;
+}
+
+uint32_t Conv2dFlatCode::bytes(const Kinds& kinds, uint32_t steps, bool side_by_side) const {
+    uint32_t bytes = code_of_steps(steps, side_by_side) + kinds.other_bytes;
+    for (size_t r = 0; r < CODE_RISCS.size(); ++r) {
+        for (size_t i = 0; i < kinds.bits[r].size(); ++i) {
+            for (uint64_t left = kinds.bits[r][i]; left != 0; left &= left - 1) {
+                bytes += code_of_kind(kinds_[r][64 * i + std::countr_zero(left)], CODE_RISCS[r]);
+            }
+        }
+    }
+    return bytes;
+}
+
+uint32_t conv2d_flat_zero_tiles(const Conv2dFlatStep& step, const Conv2dFlatLayout& layout) {
+    if (step.kernel == 1) {
+        return 0;
+    }
+    // At most a row and two pixels at a time (flat_span, make_images_stride2); an upsample: under a tile row.
+    const uint32_t sticks = step.kernel == 3 ? step.input_width + 2 : tt::constants::TILE_HEIGHT;
+    return tt::div_up(sticks * layout.ct * 64, FLAT_TILE_BYTES);
+}
+
 namespace {
 // The region of all circular buffers (set_up_circular_buffers in kernels/flat_conv_args.hpp).
 struct FlatRegionSize {
     uint32_t weight_area_tiles = 0;
-    // At the end: zeros to clear the pixels around the image with, once the first step is done.
-    uint32_t zero_tiles = 0;
+    uint32_t zero_tiles = 0;  // at the end, see conv2d_flat_zero_tiles()
     uint64_t bytes = 0;
 };
 FlatRegionSize region_size(const std::vector<Conv2dFlatStep>& steps, const std::vector<Conv2dFlatLayout>& layouts) {
@@ -734,10 +849,8 @@ FlatRegionSize region_size(const std::vector<Conv2dFlatStep>& steps, const std::
         const uint32_t w = l.cb_weights_tiles + l.cb_bias_tiles;
         size.weight_area_tiles = std::max(size.weight_area_tiles, w);
         others = std::max(others, l.l1_bytes - l.weights_bytes());
-        if (!first_step && steps[s].kernel != 1) {
-            // At most a row and two pixels at a time (flat_span, make_images_stride2); an upsample: under a tile row.
-            const uint32_t sticks = steps[s].kernel == 3 ? steps[s].input_width + 2 : tt::constants::TILE_HEIGHT;
-            size.zero_tiles = std::max(size.zero_tiles, tt::div_up(sticks * l.ct * 64, FLAT_TILE_BYTES));
+        if (!first_step) {
+            size.zero_tiles = std::max(size.zero_tiles, conv2d_flat_zero_tiles(steps[s], l));
         }
     }
     size.bytes = (uint64_t{first_step ? 1u : 2u} * size.weight_area_tiles + size.zero_tiles) * FLAT_TILE_BYTES + others;
@@ -759,9 +872,9 @@ uint32_t conv2d_flat_max_code(tt::tt_metal::distributed::MeshDevice* device) {
         device->allocator()->get_base_allocator_addr(HalMemType::L1) +
         tt::tt_metal::experimental::get_device_properties(*device).max_worker_node_local_mem_unreserved_size() -
         device->l1_size_per_core();
-    // A program that turns out too large is launched again without its last steps (launch_flat_steps), but one that
-    // could have held more is not noticed: so code_of() is no upper bound.  A single step always has to do.
-    return std::max<uint64_t>(buffer, 24 * 1024);
+    // If a program turns out too large, a smaller one takes its place (launch_flat_steps), but one that could have held
+    // more is not noticed: so code_of() is no upper bound.
+    return buffer;
 }
 
 uint32_t conv2d_flat_code(const Conv2dFlatParams& params, const Conv2dFlatInputs& tensors) {
@@ -772,7 +885,7 @@ uint32_t conv2d_flat_code(const Conv2dFlatParams& params, const Conv2dFlatInputs
             configs.push_back(std::move(config));
         }
     }
-    return code_of(configs, params.steps.size());
+    return code_of(configs, params.steps);
 }
 
 ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
@@ -785,16 +898,30 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
     std::vector<Conv2dFlatLayout> layouts;
     std::vector<std::vector<uint32_t>> configs;
     std::vector<uint32_t> config_index;
-    // The steps as the kernels count them: args.steps[begin, end), side by side.
-    std::vector<std::pair<size_t, size_t>> kernel_steps;
+    // The steps as the kernels count them.
+    struct KernelStep {
+        size_t begin, end;  // args.steps[begin, end), side by side
+        FlatStart start;
+    };
+    std::vector<KernelStep> kernel_steps;
     uint32_t grid_rows = 0;
     for (const auto& step : args.steps) {
         if (!step.beside_previous) {
-            kernel_steps.emplace_back(layouts.size(), layouts.size());
+            // Behind steps that not all cores had a part in, or had to wait for each other for.
+            const bool cores_are_apart = !kernel_steps.empty() && kernel_steps.back().start == FlatStart::OWN;
+            kernel_steps.push_back(
+                {layouts.size(),
+                 layouts.size(),
+                 step.after_own_cores ? FlatStart::OWN
+                 : cores_are_apart    ? FlatStart::ALL_THEN_WEIGHTS
+                                      : FlatStart::ALL});
         }
-        ++kernel_steps.back().second;
+        ++kernel_steps.back().end;
         const auto& l = layouts.emplace_back(layout_of(step, tensors[step.input]));
-        grid_rows = std::max(grid_rows, step.first_grid_row + l.groups * l.group_grid_rows);
+        grid_rows = std::max<uint32_t>(
+            grid_rows,
+            step.grid_rows != 0 ? step.first_grid_row + step.grid_rows
+                                : l.group_grid_rows * tt::div_up(l.groups, l.groups_in_row));
         auto config = config_of(step, l);
         const auto it = std::find(configs.begin(), configs.end(), config);
         config_index.push_back(it - configs.begin());
@@ -802,15 +929,10 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
             configs.push_back(std::move(config));
         }
     }
-    TT_FATAL(
-        code_of(configs, args.steps.size()) <= conv2d_flat_max_code(device),
-        "conv2d_flat: {} different steps take about {} bytes of kernel code, but a program holds {}",
-        configs.size(),
-        code_of(configs, args.steps.size()),
-        conv2d_flat_max_code(device));
     const auto region = region_size(args.steps, layouts);
     const uint32_t num_cores = grid.x * grid_rows;
-    const CoreRangeSet all_cores(CoreRange({0, 0}, {grid.x - 1, grid_rows - 1}));
+    const CoreRange every_core({0, 0}, {grid.x - 1, grid_rows - 1});
+    const CoreRangeSet all_cores(every_core);
 
     ProgramDescriptor desc;
     // One region for all circular buffers; the kernels divide it for each step.
@@ -823,9 +945,9 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
             .page_size = FLAT_TILE_BYTES});
     }
     desc.cbs.push_back(std::move(cbs));
-    // Two sets for the weight slices, then SEM_FINISHED, SEM_STEP, SEM_INPUT and SEM_BORDER
+    // Two sets for the weight slices, then SEM_FINISHED, SEM_STEP, SEM_INPUT, SEM_BORDER and SEM_PART_FINISHED
     // (kernels/flat_conv_common.hpp).
-    for (uint32_t id = 0; id < 2 * FLAT_MAX_WEIGHT_SLICES / 4 + 4; ++id) {
+    for (uint32_t id = 0; id < 2 * FLAT_MAX_WEIGHT_SLICES / 4 + 5; ++id) {
         desc.semaphores.push_back(SemaphoreDescriptor{.id = id, .core_ranges = all_cores, .initial_value = 0});
     }
 
@@ -850,7 +972,7 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
             args_ct[FIRST_PARTS + (risc - riscs.begin())] = args_ct.size();
             const uint32_t table = 2 * kernel.common_runtime_args.size();
             for (uint32_t k = 0; k < kernel_steps.size(); ++k) {
-                for (size_t s = kernel_steps[k].first; s < kernel_steps[k].second; ++s) {  // Part in flat_conv_args.hpp
+                for (size_t s = kernel_steps[k].begin; s < kernel_steps[k].end; ++s) {  // Part in flat_conv_args.hpp
                     const auto& step = args.steps[s];
                     args_ct.insert(
                         args_ct.end(),
@@ -859,7 +981,8 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
                          width(step.input),
                          step.residual ? width(*step.residual) : 0,
                          width(step.output),
-                         table + shared.table_offset[config_index[s]]});
+                         table + shared.table_offset[config_index[s]],
+                         static_cast<uint32_t>(kernel_steps[k].start)});
                 }
             }
             args_ct.insert(args_ct.end(), shared.compile_time_args.begin(), shared.compile_time_args.end());
@@ -905,10 +1028,10 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
         kernel->core_ranges = all_cores;
     }
 
-    // Multicast rectangle of logical rows [y0, y0 + rows) in the direction the NoC runs.
-    auto rectangle = [&](NOC noc, uint32_t y0, uint32_t rows) {
-        auto start = device->worker_core_from_logical_core(CoreCoord(0, y0));
-        auto end = device->worker_core_from_logical_core(CoreCoord(grid.x - 1, y0 + rows - 1));
+    // Multicast rectangle in the direction the NoC runs.
+    const auto rectangle = [&](NOC noc, const CoreRange& cores) {
+        auto start = device->worker_core_from_logical_core(cores.start_coord);
+        auto end = device->worker_core_from_logical_core(cores.end_coord);
         if (noc == NOC::NOC_1) {
             std::swap(start, end);
         }
@@ -918,29 +1041,55 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
             static_cast<uint32_t>(end.x),
             static_cast<uint32_t>(end.y)};
     };
-    const auto first_core = device->worker_core_from_logical_core(CoreCoord(0, 0));
-    const auto everyone = rectangle(reader_noc, 0, grid_rows);
+    const auto cores_of = [&](const Conv2dFlatStep& step) {
+        if (step.grid_rows == 0) {
+            return every_core;
+        }
+        const CoreCoord first(step.first_grid_col, step.first_grid_row);
+        return CoreRange(first, {first.x + step.grid_cols - 1, first.y + step.grid_rows - 1});
+    };
+    constexpr size_t NO_STEP = std::numeric_limits<size_t>::max();
+    // Which of the args.steps side by side a core has.  Those outside all their rectangles have none; if all cores wait
+    // for each other before the step, they do that as cores that the last one has no use for.
+    const auto step_of = [&](const KernelStep& k, const CoreCoord& core) {
+        for (size_t s = k.begin; s < k.end; ++s) {
+            if (cores_of(args.steps[s]).contains(core)) {
+                return s;
+            }
+        }
+        return k.start == FlatStart::OWN ? NO_STEP : k.end - 1;
+    };
+    // The cores that wait for each other before a kernel step.
+    const auto barrier_of = [&](const KernelStep& k, size_t s) {
+        return k.start == FlatStart::OWN ? cores_of(args.steps[s]) : every_core;
+    };
     for (uint32_t i = 0; i < num_cores; ++i) {
         const CoreCoord coord(i % grid.x, i / grid.x);
-        // FlatReaderArg or FlatWriterArg, then FlatStepArg for every step (kernels/flat_conv_args.hpp).
-        std::vector<std::variant<uint32_t, Buffer*>> reader_rt = {uint32_t{i == 0}};
-        reader_rt.insert(reader_rt.end(), everyone.begin(), everyone.end());
-        std::vector<std::variant<uint32_t, Buffer*>> rt = {
-            static_cast<uint32_t>(first_core.x), static_cast<uint32_t>(first_core.y)};
+        // FlatStepArg for every step (kernels/flat_conv_args.hpp).
+        std::vector<std::variant<uint32_t, Buffer*>> reader_rt, rt;
         std::vector<uint32_t> compute_rt;
+        // That this core has counted before a barrier, of all cores and of a part.
+        std::array<uint32_t, 2> messages{};
         for (size_t k = 0; k < kernel_steps.size(); ++k) {
-            const auto [begin, end] = kernel_steps[k];
-            size_t s = end - 1;  // the part on this row of the grid
-            while (s > begin && args.steps[s].first_grid_row > coord.y) {
-                --s;
+            const size_t begin = kernel_steps[k].begin, s = step_of(kernel_steps[k], coord);
+            if (s == NO_STEP) {
+                const auto add_none = [&](auto& of_kernel, size_t words) {
+                    of_kernel.resize(of_kernel.size() + words, uint32_t{0});
+                    of_kernel[of_kernel.size() - words + FLAT_ARG_PART] = FLAT_NO_PART;
+                };
+                add_none(compute_rt, FLAT_COMPUTE_STEP_ARGS);
+                add_none(reader_rt, FLAT_READER_STEP_ARGS);
+                add_none(rt, FLAT_WRITER_STEP_ARGS);
+                continue;
             }
             const auto& step = args.steps[s];
             const auto& l = layouts[s];
-            const size_t core = i - step.first_grid_row * grid.x;
+            const CoreRange part = cores_of(step);
+            const auto* const core =
+                part.contains(coord) ? l.core_at(coord.x - part.start_coord.x, coord.y - part.start_coord.y) : nullptr;
             // Cores the step has no use for only take part in the barrier.
-            const auto c =
-                core < l.cores.size() ? l.cores[core] : Conv2dFlatLayout::Core{.index = FLAT_MAX_WEIGHT_SLICES};
-            const std::array<uint32_t, 11> work = {
+            const auto c = core != nullptr ? *core : Conv2dFlatLayout::Core{.index = FLAT_MAX_WEIGHT_SLICES};
+            const std::array<uint32_t, FLAT_COMPUTE_STEP_ARGS + 1> work = {
                 static_cast<uint32_t>(c.f0),
                 c.v0,
                 c.nv,
@@ -952,7 +1101,7 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
                 static_cast<uint32_t>(s - begin),
                 c.first_rows + (c.last_rows_first ? 256 : 0),
                 reader_rows(step, l, c, k == 0 && c.index < weight_slices(step, l))};
-            // FlatStepArg: all kernels need the first ones, the reader some more, the writer all.
+            // All kernels need the first ones.
             compute_rt.insert(compute_rt.end(), work.begin(), work.end() - 1);
             for (auto* const args_of : {&reader_rt, &rt}) {
                 args_of->insert(args_of->end(), work.begin(), work.end());
@@ -961,15 +1110,46 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
                 args_of->emplace_back(tensors[step.residual.value_or(step.input)].buffer());
                 args_of->emplace_back(step.residual_channel_offset / 16);
             }
+            // The first core of the barrier before the step lets the others go.
+            const CoreRange barrier = barrier_of(kernel_steps[k], s);
+            const bool of_part = kernel_steps[k].start == FlatStart::OWN;
+            if (k > 0 && coord == barrier.start_coord) {
+                uint32_t& count = messages[of_part ? 1 : 0];
+                count += barrier.size();
+                const auto others = rectangle(reader_noc, barrier);
+                reader_rt.emplace_back(static_cast<uint32_t>(barrier.size() - 1) | uint32_t{of_part} << 8 | count << 9);
+                reader_rt.emplace_back(others[0] | others[1] << 8 | others[2] << 16 | others[3] << 24);
+            } else {
+                reader_rt.insert(reader_rt.end(), 2, uint32_t{0});
+            }
+            // Which is told by the core in the last step before that it has a part in.
+            uint32_t finished = 0;
+            for (size_t next = k + 1; next < kernel_steps.size() && finished == 0; ++next) {
+                if (const size_t s = step_of(kernel_steps[next], coord); s != NO_STEP) {
+                    const auto first =
+                        device->worker_core_from_logical_core(barrier_of(kernel_steps[next], s).start_coord);
+                    finished = static_cast<uint32_t>(first.x) | static_cast<uint32_t>(first.y) << 8 |
+                               uint32_t{kernel_steps[next].start == FlatStart::OWN} << 16 | 1u << 24;
+                }
+            }
+            rt.emplace_back(finished);
             rt.emplace_back(tensors[step.weights].buffer());
             rt.emplace_back(tensors[step.bias.value_or(step.weights)].buffer());
             rt.emplace_back(tensors[step.output].buffer());
             rt.emplace_back(step.output_channel_offset / TW);
             rt.emplace_back(c.index);
             rt.emplace_back(l.group_cores - 1);
-            const auto group =
-                rectangle(writer_noc, step.first_grid_row + c.group * l.group_grid_rows, l.group_grid_rows);
-            rt.insert(rt.end(), group.begin(), group.end());
+            const CoreCoord group(
+                part.start_coord.x + c.group % l.groups_in_row * l.group_grid_cols,
+                part.start_coord.y + c.group / l.groups_in_row * l.group_grid_rows);
+            const auto group_cores = rectangle(
+                writer_noc, CoreRange(group, {group.x + l.group_grid_cols - 1, group.y + l.group_grid_rows - 1}));
+            rt.insert(rt.end(), group_cores.begin(), group_cores.end());
+            TT_FATAL(
+                compute_rt.size() == (k + 1) * FLAT_COMPUTE_STEP_ARGS &&
+                    reader_rt.size() == (k + 1) * FLAT_READER_STEP_ARGS && rt.size() == (k + 1) * FLAT_WRITER_STEP_ARGS,
+                "conv2d_flat: arguments of step {}",
+                k);
         }
         reader.emplace_runtime_args(coord, reader_rt);
         writer.emplace_runtime_args(coord, rt);

@@ -6,6 +6,7 @@
 # in and out).
 
 import os
+import re
 from contextlib import nullcontext
 
 import pytest
@@ -13,11 +14,16 @@ import torch
 import ttnn
 from tt_py_test_utils_common.utility_functions import run_for_blackhole
 
-pytestmark = [
-    pytest.mark.parametrize("device_params", [{"l1_small_size": 32768}], indirect=True),
-    run_for_blackhole("conv2d_flat's kernels are for Blackhole"),
-]
+pytestmark = run_for_blackhole("conv2d_flat's kernels are for Blackhole")
+
+
+@pytest.fixture
+def device_params(request):
+    return {"l1_small_size": 32768, **getattr(request, "param", {})}
+
+
 SILU = ttnn.UnaryWithParam(ttnn.UnaryOpType.SILU)
+RELU = ttnn.UnaryWithParam(ttnn.UnaryOpType.RELU)
 
 
 def _to_device(x, device):
@@ -84,6 +90,19 @@ def _operations(fn):
     out = fn()
     graph = ttnn.graph.end_graph_capture()
     return out, [n["params"].get("name", "") for n in graph if n["node_type"] == "function_start"]
+
+
+def _flat_steps(fn):
+    # Of every program of flat convs that fn launches: (runs beside the step before, waits for its own cores only) of its
+    # steps.
+    ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NORMAL)
+    out = fn()
+    programs = []
+    for n in ttnn.graph.end_graph_capture():
+        if n["node_type"] == "function_start" and n.get("arguments") and "Conv2dFlatParams(" in n["arguments"][0]:
+            steps = re.findall(r"Conv2dFlatStep\(([\d, ]+)", n["arguments"][0])
+            programs.append([tuple(int(v) for v in step.split(", ")[17:19]) for step in steps])
+    return out, programs
 
 
 @pytest.mark.parametrize(
@@ -807,7 +826,7 @@ def test_sequence_of_different_convs(device):
     torch.manual_seed(0)
     convs = [
         Conv(device, 40, 40, 32, 64, 2),
-        *(Conv(device, 20, 20, 64, 64, 1, a, b, k) for k in (3, 1) for a in (SILU, None) for b in (True, False)),
+        *(Conv(device, 20, 20, 64, 64, 1, a, b, k) for k in (3, 1) for a in (SILU, RELU, None) for b in (True, False)),
         Conv(device, 20, 20, 64, 128, 2, None),
         Conv(device, 10, 10, 128, 128, 1, None),
         Conv(device, 10, 10, 128, 256, kernel=1, bias=True),
@@ -924,6 +943,71 @@ def test_sequence_side_by_side_keeps_the_order(device, monkeypatch, mode):
         outputs = run()
     for a, b in zip(expected, outputs):
         assert torch.equal(a, ttnn.to_torch(b))
+
+
+@pytest.mark.parametrize(
+    "device_params",
+    # Also with room for 200 KB of kernels, for longer programs.
+    [{}, {"worker_l1_size": ttnn.device.get_max_worker_l1_unreserved_size() - 200 * 1024}],
+    indirect=True,
+    ids=["default", "large_programs"],
+)
+def test_sequence_of_chains(device, monkeypatch):
+    # Chains of convs of different lengths, which go on side by side by themselves; then a conv of what all of them have
+    # written, whose weights nobody could send ahead, and chains again.
+    torch.manual_seed(0)
+    h = 16
+    lengths = (5, 3, 2, 1)
+    chains = [
+        [
+            Conv(device, h, h, 32, 32, 1, SILU if j % 3 else None, True, 1 if (i + j) % 3 == 0 else 3)
+            for j in range(length)
+        ]
+        for i, length in enumerate(lengths)
+    ]
+    join = Conv(device, h, h, 128, 128, kernel=1)
+    down = Conv(device, h, h, 64, 64, 2)
+    data = torch.randn(1, 1, h * h, 128)
+
+    def run():
+        x, z = _to_device(data, device), _to_device(torch.zeros(1, 1, h * h, 128), device)
+
+        def all_chains(x, z):
+            for i, chain in enumerate(chains):
+                y = x
+                for j, conv in enumerate(chain[:-1]):
+                    y = conv(y, input_channel_offset=32 * i if j == 0 else 0)
+                chain[-1](
+                    y,
+                    input_channel_offset=32 * i if len(chain) == 1 else 0,
+                    residual_tensor=x,
+                    residual_channel_offset=32 * i,
+                    output_tensor=z,
+                    output_channel_offset=32 * i,
+                )
+
+        all_chains(x, z)
+        y = join(z)
+        all_chains(y, x)
+        return x, y, z, down(x, input_channel_offset=64), down(z, input_channel_offset=0)
+
+    expected = [ttnn.to_torch(t) for t in run()]
+    def run_in_sequence():
+        with ttnn.conv2d_sequence():
+            return run()
+
+    grid = device.compute_with_storage_grid_size()
+    for mode in ("0", "1", "always", "always"):
+        monkeypatch.setenv("TT_CONV_FLAT_SIDE_BY_SIDE", mode)
+        outputs, programs = _flat_steps(run_in_sequence)
+        for a, b in zip(expected, outputs):
+            assert torch.equal(a, ttnn.to_torch(b))
+        assert sum(map(len, programs)) == 2 * sum(lengths) + 3
+        beside, own = (sum(step[i] for steps in programs for step in steps) for i in (0, 1))
+        if mode == "0":
+            assert beside == own == 0
+        elif mode == "always" and grid.x * grid.y > 1:
+            assert beside > 0 and own > 0
 
 
 def test_long_sequence(device, monkeypatch):
@@ -1051,6 +1135,23 @@ def test_sequence_of_large_kernels(device, activation):
 def test_sequence_of_large_kernels_after_a_capture(device):
     # Without dispatch nothing is compiled: that a program could be recorded does not mean that it fits.
     assert 2 <= run_sequence_of_large_kernels(device, GELU, recorded_before=True) <= 5
+
+
+@pytest.mark.parametrize("in_sequence", [False, True])
+def test_capture_of_a_chain_without_dispatch(device, in_sequence):
+    # Nothing is allocated then: all buffers have the address 0, but they are not the same memory.
+    h = 16
+    convs = [Conv(device, h, h, 32, 32) for _ in range(3)]
+    x = _to_device(torch.randn(1, 1, h * h, 32), device)
+    ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NO_DISPATCH)
+    try:
+        with ttnn.conv2d_sequence() if in_sequence else nullcontext():
+            y = x
+            for conv in convs:
+                y = conv(y)
+    finally:
+        ttnn.graph.end_graph_capture()
+    assert tuple(y.shape) == (1, 1, h * h, 32)
 
 
 def test_sequence_side_by_side_leaves_l1_small_alone(device):

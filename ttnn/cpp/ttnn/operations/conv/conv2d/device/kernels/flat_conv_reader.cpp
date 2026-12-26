@@ -14,26 +14,9 @@ struct Reader {
     template <typename Part>
     FORCE_INLINE void run(uint32_t step) {
         run_step<typename Part::Cfg>(step, Part::SRC_WT, Part::RES_WT);
-        if (step == 0) {
-            constexpr bool RELEASES = NUM_STEPS > 1 && NUM_CORES > 1;
-            const bool first_core = RELEASES && get_arg_val<uint32_t>(ARG_IS_FIRST_CORE) != 0;
-            if (first_core) {
-                // The first message of wait_for_step(): no step is over yet.
-                const uint32_t released = get_semaphore(SEM_STEP);
-                const uint64_t all = get_noc_multicast_addr(
-                    get_arg_val<uint32_t>(ARG_ALL_X0),
-                    get_arg_val<uint32_t>(ARG_ALL_Y0),
-                    get_arg_val<uint32_t>(ARG_ALL_X1),
-                    get_arg_val<uint32_t>(ARG_ALL_Y1),
-                    released);
-                noc_semaphore_set_multicast(released, all, NUM_CORES - 1);
-            }
-            if constexpr (ZERO_TILES > 0) {
+        if constexpr (ZERO_TILES > 0) {
+            if (step == 0) {
                 make_own_zeros(region.zeros());
-            }
-            if (first_core) {
-                // The next one may not set out before it has arrived: two multicasts can block each other's path.
-                noc_async_write_barrier();
             }
         }
     }

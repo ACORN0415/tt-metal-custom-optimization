@@ -5,6 +5,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <optional>
 #include <variant>
 #include <vector>
@@ -20,8 +21,8 @@ namespace ttnn::prim {
 
 // One or more convs ("steps"), run one after the other by a single program.  A step may read what earlier ones wrote,
 // except that its weights and bias, which are read while the step before it runs, must not be that one's output.
-// Or some of them side by side, each on some rows of the grid (Conv2dFlatStep::beside_previous): those must not depend
-// on each other.
+// Or some of them side by side, each on a rectangle of the grid (Conv2dFlatStep::beside_previous): those must not
+// depend on each other.  Nor must whole rows of steps that go on side by side, each on its own cores (after_own_cores).
 //
 // A step is a 1x1 conv2d, or a 3x3 one with padding 1, stride 1 or 2 (even H, W) and a single image (1x1: H * W may
 // span several), bf16 DRAM-interleaved TILE to DRAM-interleaved TILE, without sharding, halo exchange or per-pixel
@@ -47,10 +48,14 @@ struct Conv2dFlatStep {
     uint32_t groups = 1;                   // channel groups (Conv2dFlatLayout::groups)
     uint32_t chunk_rows = 0;               // output tile rows whose activations are held in L1 at a time
     uint32_t fidelity_phases = 4;          // of the compute config; for conv2d_flat_layout()
-    // Runs at the same time as the step before it, on other cores: grid rows [first_grid_row, + grid_rows).
+    // Its cores: grid columns [first_grid_col, + grid_cols), and the same for rows; 0 of them: all.
+    uint32_t first_grid_col = 0, first_grid_row = 0;
+    uint32_t grid_cols = 0, grid_rows = 0;
+    // Runs at the same time as the step before it, on other cores.
     bool beside_previous = false;
-    uint32_t first_grid_row = 0;
-    uint32_t grid_rows = 0;  // 0: all
+    // Follows the step that ran on the same cores just before, as soon as those have finished it, whatever the others
+    // are doing.  Otherwise a step (and those beside it) waits for all cores.
+    bool after_own_cores = false;
     std::optional<ttnn::operations::unary::UnaryWithParam> activation;
     // Indices into Conv2dFlatInputs::tensors.
     uint32_t input = 0;
@@ -73,15 +78,22 @@ struct Conv2dFlatParams {
 struct Conv2dFlatInputs {
     std::vector<Tensor> tensors;  // each tensor of the steps once
 };
+// Whether they are the same memory.  In a graph capture without dispatch nothing is allocated: all addresses are 0.
+inline bool conv2d_flat_same_buffer(const tt::tt_metal::Buffer& a, const tt::tt_metal::Buffer& b) {
+    return &a == &b || (a.address() == b.address() && a.address() != 0);
+}
 
-// Limits of a program: runtime arguments (24 words per step; a kernel may have 4096, and they take room in the kernel
-// config buffer, too), and kernels that fit in that buffer: 69 KB, or more on a device opened with a smaller
+// Limits of a program: runtime arguments (up to 26 words per step; a kernel may have 4096, and they take room in the
+// kernel config buffer, too), and kernels that fit in that buffer: 69 KB, or more on a device opened with a smaller
 // worker_l1_size.  Steps of the same kind (kernel, stride, bias, activation, residual, ...) share their code whatever
 // their sizes are (SharedConfigs); every other kind adds to it.  Both functions are in bytes.  How many it will be is
 // only estimated: if the kernels do not fit after all, ttnn::conv2d leaves steps to the next program.
 constexpr uint32_t CONV2D_FLAT_MAX_STEPS = 48;
 uint32_t conv2d_flat_max_code(tt::tt_metal::distributed::MeshDevice* device);
 uint32_t conv2d_flat_code(const Conv2dFlatParams& params, const Conv2dFlatInputs& tensors);
+// Zeros at the end of its L1, to clear the pixels around the image with, for a step that is not the first one.
+struct Conv2dFlatLayout;
+uint32_t conv2d_flat_zero_tiles(const Conv2dFlatStep& step, const Conv2dFlatLayout& layout);
 // L1 of the program: with several steps, two sets of weights.
 uint64_t conv2d_flat_l1_bytes(const Conv2dFlatParams& params, const Conv2dFlatInputs& tensors);
 
@@ -97,6 +109,8 @@ struct Conv2dFlatFeatures {
     bool half_rows = false;
 };
 Conv2dFlatFeatures conv2d_flat_features(const std::optional<ttnn::operations::unary::UnaryWithParam>& activation);
+// The environment variables that the layouts depend on, as they are now.
+std::vector<uint32_t> conv2d_flat_switches();
 
 // How the work is split, and the L1 it takes.
 struct Conv2dFlatLayout {
@@ -114,8 +128,16 @@ struct Conv2dFlatLayout {
         // The output tile rows [first / 2, end / 2 rounded up).
         uint32_t tile_rows() const { return (end + 1) / 2 - first / 2; }
     };
-    std::vector<Core> cores;  // of the step's grid rows, row by row
-    uint32_t groups = 1, group_grid_rows = 1, group_cores = 1;
+    std::vector<Core> cores;  // group by group, each row by row
+    // Every group has a rectangle of cores, so that its weights are one multicast; so many of them in a row.
+    uint32_t groups = 1, groups_in_row = 1, group_grid_cols = 1, group_grid_rows = 1, group_cores = 1;
+    // The core at a place in the step's part of the grid, or none if the step has no use for it.
+    const Core* core_at(uint32_t x, uint32_t y) const {
+        const uint32_t column = x / group_grid_cols, row = y / group_grid_rows, group = row * groups_in_row + column;
+        return column < groups_in_row && group < groups
+                   ? &cores[group * group_cores + y % group_grid_rows * group_grid_cols + x % group_grid_cols]
+                   : nullptr;
+    }
     uint32_t ct = 0;             // activation width in tiles, over the whole (tile-aligned) input window
     uint32_t cols = 0;           // output tile columns per core
     uint32_t face_rows = 0;      // most output rows of faces (16 pixels) per core
@@ -143,9 +165,38 @@ struct Conv2dFlatCycles {
     uint64_t dram = 0;  // to read the input, all cores together, at the most the DRAM can do
     uint64_t core = 0;  // the busiest core, to read its part of it
     uint64_t multiply = 0;
-    uint64_t total() const { return std::max(dram, core) + multiply; }
+    // A 1x1 conv multiplies as soon as the first of so many batches of rows is there; the others as a whole input.
+    uint32_t batches = 1;
+    uint64_t total() const {
+        const uint64_t read = std::max(dram, core), first = read / batches;
+        return first + std::max(multiply, read - first);
+    }
 };
 Conv2dFlatCycles conv2d_flat_cycles(const Conv2dFlatLayout& layout);
+// Estimates the code of programs like conv2d_flat_code(), for many sets of the same steps.
+class Conv2dFlatCode {
+public:
+    // The kinds of steps in a program: a bit each, for the unpacker and for the data-movement kernels.
+    struct Kinds {
+        std::array<std::array<uint64_t, 2>, 2> bits{};
+        uint32_t other_bytes = 0;  // of kinds that there was no bit left for, in every step
+
+        Kinds& operator|=(const Kinds& other) {
+            for (size_t risc = 0; risc < bits.size(); ++risc) {
+                for (size_t i = 0; i < bits[risc].size(); ++i) {
+                    bits[risc][i] |= other.bits[risc][i];
+                }
+            }
+            other_bytes += other.other_bytes;
+            return *this;
+        }
+    };
+    Kinds kinds_of(const Conv2dFlatStep& step, const Conv2dFlatLayout& layout);
+    uint32_t bytes(const Kinds& kinds, uint32_t steps, bool side_by_side) const;
+
+private:
+    std::array<std::vector<std::vector<uint32_t>>, 2> kinds_;  // a configuration of each
+};
 // Sets the groups and chunk_rows of a conv to those that look fastest on silicon among those that fit, and returns the
 // layout; none if nothing does.  They hold as many activation rows in L1 as fit.  Both from a fixed budget, 3/4 of L1
 // or else all of it, so that they do not depend on what else is allocated; only if the free L1 is even smaller, use
@@ -153,17 +204,21 @@ Conv2dFlatCycles conv2d_flat_cycles(const Conv2dFlatLayout& layout);
 std::optional<Conv2dFlatLayout> conv2d_flat_choose_layout(
     tt::tt_metal::distributed::MeshDevice* device, Conv2dFlatStep& step, uint64_t l1_size, uint64_t l1_free);
 
+// TT_CONV_FLAT_SIDE_BY_SIDE=0: never; =always, for tests: with as few barriers of all cores as possible.
+enum class Conv2dFlatSideBySide : uint32_t { NEVER, IF_FASTER, ALWAYS };
+Conv2dFlatSideBySide conv2d_flat_side_by_side();
 // Of any two steps, whether their order matters.  Empty: they have to stay as they are.
 using Conv2dFlatConflicts = std::vector<std::vector<uint32_t>>;
 Conv2dFlatConflicts conv2d_flat_conflicts(const Conv2dFlatParams& params, const Conv2dFlatInputs& tensors);
-// The steps, each with its index, in an order and on cores that let those run side by side that do not depend on each
-// other, where that looks faster (conv2d_flat_schedule.cpp).
+// The steps of the next program, or more, each with its index, in an order and on cores that let those run side by side
+// that do not depend on each other, where that looks faster (conv2d_flat_schedule.cpp).
 std::vector<std::pair<uint32_t, Conv2dFlatStep>> conv2d_flat_schedule(
     const Conv2dFlatParams& params,
     const Conv2dFlatInputs& tensors,
     const Conv2dFlatConflicts& conflicts,
     uint64_t l1_size,
-    uint64_t l1_free);
+    uint64_t l1_free,
+    uint32_t max_code);
 
 // [1, 9, C, K] ([1, 1, C, K] for a 1x1 conv, as a matmul would take them), or [9, 1, C, K] when the input window starts in the middle of a tile; C is the width of the
 // tile-aligned input window (the channels outside the window have zero weights).

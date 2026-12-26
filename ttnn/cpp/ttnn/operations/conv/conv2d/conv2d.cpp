@@ -1249,10 +1249,11 @@ std::pair<uint64_t, uint64_t> flat_l1(MeshDevice* device) {
         ttnn::operations::core::available_program_l1_capacity(device)};
 }
 
-bool flat_steps_fit(const ttnn::prim::Conv2dFlatParams& params, const ttnn::prim::Conv2dFlatInputs& inputs) {
+bool flat_steps_fit(
+    const ttnn::prim::Conv2dFlatParams& params, const ttnn::prim::Conv2dFlatInputs& inputs, uint32_t max_code) {
     auto* device = inputs.tensors.front().device();
     return params.steps.size() <= ttnn::prim::CONV2D_FLAT_MAX_STEPS &&
-           ttnn::prim::conv2d_flat_code(params, inputs) <= ttnn::prim::conv2d_flat_max_code(device) &&
+           ttnn::prim::conv2d_flat_code(params, inputs) <= max_code &&
            ttnn::prim::conv2d_flat_l1_bytes(params, inputs) <=
                ttnn::operations::core::available_program_l1_capacity(device);
 }
@@ -1291,8 +1292,19 @@ std::vector<uint32_t> launch_flat_steps(
         specs.push_back(t.tensor_spec());
     }
     const auto grid = device->compute_with_storage_grid_size();
+    uint32_t max_code = ttnn::prim::conv2d_flat_max_code(device);
     const std::uint64_t key = ttsl::hash::hash_objects_with_default_seed(
-        params, specs, conflicts, static_cast<uint32_t>(device->arch()), grid.x, grid.y, l1_free);
+        params,
+        specs,
+        conflicts,
+        static_cast<uint32_t>(device->arch()),
+        grid.x,
+        grid.y,
+        l1_size,
+        l1_free,
+        max_code,
+        ttnn::prim::conv2d_flat_switches(),
+        ttnn::prim::conv2d_flat_side_by_side());
     const auto launch = [&](const FlatProgram& program) {
         ttnn::prim::conv2d_flat(program.params, inputs);
         // A graph capture without dispatch does not compile the kernels: they may yet turn out not to fit.
@@ -1302,58 +1314,44 @@ std::vector<uint32_t> launch_flat_steps(
         }
         return program.steps;
     };
+    std::optional<FlatProgram> remembered;
     {
-        std::unique_lock lock(mutex);
+        const std::lock_guard lock(mutex);
         if (const auto it = known.find(key); it != known.end()) {
-            const FlatProgram program = it->second;
-            lock.unlock();
-            return launch(program);
+            remembered = it->second;
         }
+    }
+    if (remembered.has_value()) {
+        return launch(*remembered);
     }
 
-    const auto schedule = ttnn::prim::conv2d_flat_schedule(params, inputs, conflicts, l1_size, l1_free);
-    FlatProgram program{.params = {.compute_kernel_config = params.compute_kernel_config}};
-    for (const auto& [index, step] : schedule) {
-        const size_t before = program.steps.empty() ? 0 : program.last_step();
-        program.steps.push_back(index);
-        program.params.steps.push_back(step);
-        if (step.beside_previous ? program.last_step() == 0 : program.steps.size() == 1) {
-            continue;
+    for (uint32_t attempt = 1;; ++attempt) {
+        const auto schedule = ttnn::prim::conv2d_flat_schedule(params, inputs, conflicts, l1_size, l1_free, max_code);
+        FlatProgram program{.params = {.compute_kernel_config = params.compute_kernel_config}};
+        for (const auto& [index, step] : schedule) {
+            program.steps.push_back(index);
+            program.params.steps.push_back(step);
         }
-        if (!flat_steps_fit(program.params, inputs)) {
-            program.resize(step.beside_previous ? before : program.steps.size() - 1);
-            break;
-        }
-    }
-    uint32_t failed_code = std::numeric_limits<uint32_t>::max();
-    while (true) {
-        const uint32_t code = ttnn::prim::conv2d_flat_code(program.params, inputs);
-        const size_t last = program.last_step();
-        // With about as much code as one that did not fit it does not either.  Convs side by side as the only step have
-        // not been checked yet.
-        if (last > 0 ? code + code / 32 < failed_code
-                     : program.steps.size() == 1 || flat_steps_fit(program.params, inputs)) {
-            try {
-                return launch(program);
-            } catch (const std::exception& e) {
-                if (program.steps.size() == 1) {
-                    throw;
-                }
-                // Which limit it was differs between chips and builds; an error that is not about the size comes back
-                // from the convs one by one.
-                log_debug(
-                    tt::LogOp,
-                    "conv2d sequence: {} convs do not run as one program: {}",
-                    program.steps.size(),
-                    e.what());
-                failed_code = code;
+        // Without the last steps, those that run side by side at once, until it fits.
+        while (program.steps.size() > 1 && !flat_steps_fit(program.params, inputs, max_code)) {
+            const size_t last = program.last_step();
+            program.resize(std::max<size_t>(last, 1));
+            if (last == 0) {
+                program.params.steps[0] = params.steps[program.steps[0]];  // alone, as it was
             }
         }
-        if (last > 0) {
-            program.resize(last);
-        } else {
-            program.resize(1);  // not even one step of several convs: the first one alone, as it was
-            program.params.steps[0] = params.steps[program.steps[0]];
+        try {
+            return launch(program);
+        } catch (const std::exception& e) {
+            if (program.steps.size() == 1) {
+                throw;
+            }
+            // Which limit it was differs between chips and builds; an error that is not about the size comes back from
+            // the convs one by one, which is where this ends after a few attempts.
+            log_debug(
+                tt::LogOp, "conv2d sequence: {} convs do not run as one program: {}", program.steps.size(), e.what());
+            // With about as much code another one does not fit either.
+            max_code = attempt < 6 ? ttnn::prim::conv2d_flat_code(program.params, inputs) / 32 * (32 - attempt) : 0;
         }
     }
 }
@@ -1394,7 +1392,7 @@ void run_flat_sequence() {
 
 bool flat_windows_overlap(
     const ttnn::Tensor& a, uint32_t a0, uint32_t a1, const ttnn::Tensor& b, uint32_t b0, uint32_t b1) {
-    return a.buffer()->address() == b.buffer()->address() && a0 < b1 && b0 < a1;
+    return ttnn::prim::conv2d_flat_same_buffer(*a.buffer(), *b.buffer()) && a0 < b1 && b0 < a1;
 }
 
 // Gives the output of a step its mesh topology, like that of any operation: the program returns only the output of its
@@ -1459,7 +1457,8 @@ void run_flat_step(
     // The weights of a step are read while the one before it runs, which must not be the one that writes them.  (By
     // address: a view of its output is another tensor.)
     auto written_by_last_step = [&](const ttnn::Tensor& tensor) {
-        return sequence.inputs.tensors[steps.back().output].buffer()->address() == tensor.buffer()->address();
+        return ttnn::prim::conv2d_flat_same_buffer(
+            *sequence.inputs.tensors[steps.back().output].buffer(), *tensor.buffer());
     };
     const bool upsample = step.kernel == ttnn::prim::CONV2D_FLAT_UPSAMPLE;  // no weights
     if (!steps.empty() && ((!upsample && written_by_last_step(t.weights)) || (t.bias.has_value() && written_by_last_step(*t.bias)) ||

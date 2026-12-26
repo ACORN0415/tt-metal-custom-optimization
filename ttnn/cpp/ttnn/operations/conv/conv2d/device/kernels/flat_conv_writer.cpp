@@ -20,6 +20,7 @@ struct Writer {
             PairSpan pairs;     // and stride 2
         };
     } next;
+    uint32_t told = 0;  // ARG_FINISHED of the last message
 
     // All of a step that can be done before it may start.  There is time for it in the step before, while the compute
     // kernel multiplies, but not once that one is over.  Nothing may be read between this and begin().
@@ -40,9 +41,9 @@ struct Writer {
         }
     }
 
-    // Up to where the compute kernel has what it needs.
+    // Up to where the compute kernel has what it needs.  arrived: that the weights are there needs no check.
     template <typename Cfg>
-    __attribute__((noinline)) void begin(uint32_t step, uint32_t src_wt) {
+    __attribute__((noinline)) void begin(uint32_t step, uint32_t src_wt, bool arrived) {
         const FlatGeometry& g = next.geometry;
         const uint32_t reader_rows = next.reader_rows;
         const auto wait = [step]() __attribute__((always_inline)) { wait_for_step(step); };
@@ -51,7 +52,7 @@ struct Writer {
             return;
         }
         if constexpr (Cfg::KERNEL != FLAT_UPSAMPLE) {
-            push_weights<Cfg>(step);
+            push_weights<Cfg>(step, arrived);
         }
         if constexpr (Cfg::IN_PLANES) {
             if constexpr (Cfg::STRIDE == 2) {
@@ -89,8 +90,9 @@ struct Writer {
     }
 
     // Weights and bias: this core's slice from DRAM to all cores of its channel group.  Sent during the step before,
-    // whose own weights are in the other area; that of `step` was last used two steps ago, which every core has
-    // finished.  (Step 0: the program has only just started.)
+    // whose own weights are in the other area; that of `step` was last used two steps ago, or even before, which all
+    // cores of the group have finished: the same barrier has let them start the step before.  Or, where it has not
+    // (FlatStart::ALL_THEN_WEIGHTS), after that of `step`.  (Step 0: the program has only just started.)
     struct WeightShape {
         uint32_t rows, kt, kc, slices;  // WEIGHT_ROWS, KT, KC, SLICES
         bool bias;
@@ -136,40 +138,65 @@ struct Writer {
     template <typename Cfg>
     __attribute__((noinline)) void end(uint32_t step, uint32_t dst_wt) {
         const FlatGeometry g = flat_geometry(step);
+        const uint32_t finished = step_arg(step, ARG_FINISHED);
+        if (finished != 0 && finished != told) {
+            tell(finished);
+        }
         if (g.nt > 0) {
             write_output<Cfg>(step, dst_wt, g);
         }
         // Output tiles and the next step's weights have landed.
         noc_async_write_barrier();
-        if (step + 1 < NUM_STEPS) {
-            send_again<write_at_cmd_buf>();  // see join()
+        if (finished != 0) {
+            send_again<write_at_cmd_buf>();
             noc_nonposted_atomics_acked[noc_index] += 1;
         }
     }
 
-    // The first message of this core to the one that lets everybody go, in wait_for_step().
-    void join() {
-        noc_semaphore_inc(
-            get_noc_addr(
-                get_arg_val<uint32_t>(ARG_FIRST_CORE_X),
-                get_arg_val<uint32_t>(ARG_FIRST_CORE_Y),
-                get_semaphore(SEM_FINISHED)),
-            1);
+private:
+    // Prepares the messages to the core that waits for this one to finish a step: ARG_FINISHED is its x, its y, whether
+    // the barrier is that of a part, and a 1, a byte each.
+    __attribute__((noinline)) void tell(uint32_t finished) {
+        told = finished;
+        while (!noc_cmd_buf_ready(noc_index, write_at_cmd_buf)) {
+        }
+        const uint64_t to = get_noc_addr(
+            finished & 0xff,
+            finished >> 8 & 0xff,
+            get_semaphore((finished >> 16 & 0xff) != 0 ? SEM_PART_FINISHED : SEM_FINISHED));
+        // As noc_fast_atomic_increment() would for noc_semaphore_inc().
+        NOC_CMD_BUF_WRITE_REG(noc_index, write_at_cmd_buf, NOC_TARG_ADDR_LO, static_cast<uint32_t>(to));
+        NOC_CMD_BUF_WRITE_REG(noc_index, write_at_cmd_buf, NOC_TARG_ADDR_MID, 0);
+        NOC_CMD_BUF_WRITE_REG(
+            noc_index,
+            write_at_cmd_buf,
+            NOC_TARG_ADDR_COORDINATE,
+            static_cast<uint32_t>(to >> NOC_ADDR_COORD_SHIFT) & NOC_COORDINATE_MASK);
+        NOC_CMD_BUF_WRITE_REG(
+            noc_index,
+            write_at_cmd_buf,
+            NOC_CTRL,
+            NOC_CMD_VC_STATIC | NOC_CMD_STATIC_VC(NOC_UNICAST_WRITE_VC) | NOC_CMD_RESP_MARKED | NOC_CMD_AT);
+        NOC_CMD_BUF_WRITE_REG(
+            noc_index,
+            write_at_cmd_buf,
+            NOC_AT_LEN_BE,
+            NOC_AT_INS(NOC_AT_INS_INCR_GET) | NOC_AT_WRAP(31) | NOC_AT_IND_32((to >> 2) & 0x3) | NOC_AT_IND_32_SRC(0));
+        NOC_CMD_BUF_WRITE_REG(noc_index, write_at_cmd_buf, NOC_AT_DATA, 1);
     }
 
-private:
     // Not a signal to start: the compute kernel waits for the input, too.  That is read when all cores have finished
     // the step before, and whoever sent the weights has waited until they were there before it was done with that one.
-    // Only the first step has none before it.
+    // Unless they are sent during the step.
     template <typename Cfg>
-    FORCE_INLINE void push_weights(uint32_t step) {
-        for (uint32_t s = 0; step == 0 && s < Cfg::SLICES; s += 4) {
+    FORCE_INLINE void push_weights(uint32_t step, bool arrived) {
+        for (uint32_t s = 0; !arrived && s < Cfg::SLICES; s += 4) {
             const uint32_t slices = 0x01010101u >> (Cfg::SLICES - s < 4 ? 8 * (4 - (Cfg::SLICES - s)) : 0);
-            volatile tt_l1_ptr uint32_t* arrived =
+            volatile tt_l1_ptr uint32_t* last_steps =
                 reinterpret_cast<volatile tt_l1_ptr uint32_t*>(weight_semaphore(step, s / 4));
             do {
                 invalidate_l1_cache();
-            } while ((*arrived & slices * 0xff) != slices * (step + 1));
+            } while ((*last_steps & slices * 0xff) != slices * (step + 1));
         }
         push_tiles(CB_WEIGHTS, Cfg::WEIGHT_ROWS * Cfg::KC);
         if constexpr (Cfg::HAS_BIAS) {
@@ -296,13 +323,16 @@ void kernel_main() {
     };
     send_weights_and_prepare.operator()<0>();
     for_each_step([&]<uint32_t STEP>() __attribute__((always_inline)) {
-        with_part<STEP>([&]<typename Part>()
-                            __attribute__((always_inline)) { writer.begin<typename Part::Cfg>(STEP, Part::SRC_WT); });
-        if constexpr (STEP + 1 < NUM_STEPS) {
+        constexpr bool SENDS_LATE = start_of<STEP>() == FlatStart::ALL_THEN_WEIGHTS;
+        if constexpr (SENDS_LATE) {
+            wait_for_step(STEP);
+            send_weights_and_prepare.template operator()<STEP>();
+        }
+        with_part<STEP>([&]<typename Part>() __attribute__((always_inline)) {
+            writer.begin<typename Part::Cfg>(STEP, Part::SRC_WT, STEP > 0 && !SENDS_LATE);
+        });
+        if constexpr (STEP + 1 < NUM_STEPS && start_of<STEP + 1>() != FlatStart::ALL_THEN_WEIGHTS) {
             send_weights_and_prepare.template operator()<STEP + 1>();
-            if constexpr (STEP == 0) {
-                writer.join();
-            }
         }
         with_part<STEP>([&]<typename Part>()
                             __attribute__((always_inline)) { writer.end<typename Part::Cfg>(STEP, Part::DST_WT); });

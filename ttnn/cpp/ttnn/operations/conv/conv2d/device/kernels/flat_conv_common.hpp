@@ -38,17 +38,26 @@ static_assert(NUM_STEPS < 256);
 FORCE_INLINE uint32_t weight_semaphore(uint32_t step, uint32_t i) {
     return get_semaphore(step % NUM_WEIGHT_AREAS * WEIGHT_SEMAPHORES + i);
 }
-// The barrier: at the first core a count of the messages of all cores, one at the start and one for every step that
-// they have finished, and the number of steps every core has finished, which it multicasts.
+// The barrier before a step: of all cores, or only of those of a part, which goes on while the others are still busy
+// with something else (FlatStart).  Every core tells the first one of them when it has finished the step before, and
+// that one multicasts the number of the step that may start.  The first core of all may be waiting for its own part
+// while other parts are through: it counts the messages of all cores and those of a part apart.
 constexpr uint32_t SEM_FINISHED = 2 * WEIGHT_SEMAPHORES;
 constexpr uint32_t SEM_STEP = SEM_FINISHED + 1;
 // Core-local: the number of steps whose share of the input the writer has read.
 constexpr uint32_t SEM_INPUT = SEM_FINISHED + 2;
 // Core-local: the number of steps for which the reader has cleared the pixels of F around the image.
 constexpr uint32_t SEM_BORDER = SEM_FINISHED + 3;
+constexpr uint32_t SEM_PART_FINISHED = SEM_FINISHED + 4;
 
-// The messages of the barrier are the same in every step, and nothing else uses their command buffers: after the first
-// time, which is during the first step, only the request to send is written again.
+// ARG_GO: the number of cores besides this one that are to start, whether they are those of a part, and how many
+// messages there have been then.
+FORCE_INLINE uint32_t go_others(uint32_t go) { return go & 0xff; }
+FORCE_INLINE bool go_is_for_part(uint32_t go) { return (go & 0x100) != 0; }
+FORCE_INLINE uint32_t go_messages(uint32_t go) { return go >> 9; }
+
+// Nothing else uses the command buffers of the barrier's messages: once their registers are written, which is done
+// before it matters and only when they change, all there is to do is to request to send.
 template <uint32_t CMD_BUF>
 FORCE_INLINE void send_again() {
     while (!noc_cmd_buf_ready(noc_index, CMD_BUF)) {
@@ -68,29 +77,59 @@ FORCE_INLINE void store_before_sending(uint32_t address, T value) {
 }
 
 #ifdef COMPILE_FOR_NCRISC
-// The reader of the first core lets everybody go: it has nothing else to do before that, while a writer has just
+// The cores that the last message to start went to: ARG_GO_CORES.
+static uint32_t started_cores;
+
+// The reader of the first core lets the others go: it has nothing else to do before that, while a writer has just
 // finished the step before.
-__attribute__((noinline)) void start_step(uint32_t step) {
-    const uint32_t released = get_semaphore(SEM_STEP);
+__attribute__((noinline)) void start_step(uint32_t step, uint32_t go) {
+    const uint32_t released = get_semaphore(SEM_STEP), others = go_others(go), cores = step_arg(step, ARG_GO_CORES);
+    if (others > 0 && cores != started_cores) {
+        started_cores = cores;
+        // This message may not set out before the last one has arrived: two multicasts can block each other's path.
+        noc_async_write_barrier();
+        while (!noc_cmd_buf_ready(noc_index, write_reg_cmd_buf)) {
+        }
+        const uint64_t to =
+            get_noc_multicast_addr(cores & 0xff, cores >> 8 & 0xff, cores >> 16 & 0xff, cores >> 24, released);
+        // As ncrisc_noc_fast_write() would for noc_semaphore_set_multicast().
+        NOC_CMD_BUF_WRITE_REG(
+            noc_index,
+            write_reg_cmd_buf,
+            NOC_CTRL,
+            NOC_CMD_CPY | NOC_CMD_WR | NOC_CMD_VC_STATIC | NOC_CMD_STATIC_VC(NOC_MULTICAST_WRITE_VC) |
+                NOC_CMD_PATH_RESERVE | NOC_CMD_BRCST_PACKET | NOC_CMD_RESP_MARKED);
+        NOC_CMD_BUF_WRITE_REG(noc_index, write_reg_cmd_buf, NOC_TARG_ADDR_LO, released);
+        NOC_CMD_BUF_WRITE_REG(noc_index, write_reg_cmd_buf, NOC_RET_ADDR_LO, released);
+        NOC_CMD_BUF_WRITE_REG(
+            noc_index,
+            write_reg_cmd_buf,
+            NOC_RET_ADDR_COORDINATE,
+            static_cast<uint32_t>(to >> NOC_ADDR_COORD_SHIFT) & NOC_COORDINATE_MASK);
+        NOC_CMD_BUF_WRITE_REG(noc_index, write_reg_cmd_buf, NOC_AT_LEN_BE, sizeof(uint32_t));
+    }
     noc_semaphore_wait_min(
-        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_FINISHED)), NUM_CORES * (step + 1));
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
+            get_semaphore(go_is_for_part(go) ? SEM_PART_FINISHED : SEM_FINISHED)),
+        go_messages(go));
     store_before_sending<uint32_t>(released, step);
-    if constexpr (NUM_CORES > 1) {
+    if (others > 0) {
         send_again<write_reg_cmd_buf>();
         noc_nonposted_writes_num_issued[noc_index] += 1;
-        noc_nonposted_writes_acked[noc_index] += NUM_CORES - 1;
+        noc_nonposted_writes_acked[noc_index] += others;
     }
 }
 #endif
-// Block until every core has finished the steps before this one: their outputs are in DRAM, so this step may read
-// them, and, because a core's last output tile leaves L1 after everything else is done, its L1 is free on every core.
+// Block until the cores of the barrier have finished the steps before this one: their outputs are in DRAM, so this step
+// may read them (what other cores are still busy with has nothing to do with it), and, because a core's last output
+// tile leaves L1 after everything else is done, its L1 is free on every one of them.
 FORCE_INLINE void wait_for_step(uint32_t step) {
     if (step == 0) {
         return;
     }
 #ifdef COMPILE_FOR_NCRISC
-    if (get_arg_val<uint32_t>(ARG_IS_FIRST_CORE) != 0) {
-        start_step(step);
+    if (const uint32_t go = step_arg(step, ARG_GO); go != 0) {
+        start_step(step, go);
         return;
     }
 #endif

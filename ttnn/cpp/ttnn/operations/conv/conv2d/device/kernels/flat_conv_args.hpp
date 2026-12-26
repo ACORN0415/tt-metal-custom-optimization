@@ -6,18 +6,19 @@
 // program.
 //
 // A step is one conv, or several ones side by side that do not depend on each other: its parts, each on some of the
-// cores.
+// cores.  In several steps in a row a part can stay on the same cores and go on by itself, while other parts, or cores
+// that have nothing left to do, are in another step (FlatStart::OWN).
 //
 // Compile time: a header, then the configuration index of every part, then the configurations: parts that differ
 // only in runtime arguments (addresses, channel offsets, the core's share of the work) share one, and its code.  So do
 // parts of the same kind with other sizes: what they do not have in common is not a constant for them but comes from a
 // table (Word).  What is of the same kind differs between the threads of the compute kernel and the data-movement
-// kernels (SharedConfigs in conv2d_flat_program_factory.cpp). Runtime: for the data-movement kernels some words of the
-// program, then STEP_RT_ARGS words per step, about the core's part of it.  Common: the table.
+// kernels (SharedConfigs in conv2d_flat_program_factory.cpp). Runtime: STEP_RT_ARGS words per step, about the core's
+// part of it.  Common: the table.
 //
 // All steps use the same circular buffer ids over one L1 region; at the start of a step every RISC points its own
-// view of them at the places the step's configuration gives.  That is safe because no RISC of any core still uses the
-// previous step's data then: see wait_for_step() in flat_conv_common.hpp.
+// view of them at the places the step's configuration gives.  That is safe because no RISC of any core that this one
+// has to do with still uses the previous step's data then: see wait_for_step() in flat_conv_common.hpp.
 #pragma once
 
 #include <cstdint>
@@ -36,7 +37,7 @@ constexpr uint32_t PART_CT_BASE = get_compile_time_arg_val(6 + COMPILE_FOR_TRISC
 constexpr uint32_t PART_CT_BASE = get_compile_time_arg_val(6);
 #endif
 constexpr uint32_t ACCESSOR_CT_BASE = 9;  // every tensor is a DRAM-interleaved bf16 TILE one
-constexpr uint32_t PART_CT_ARGS = 6;      // see Part
+constexpr uint32_t PART_CT_ARGS = 7;      // see Part
 constexpr uint32_t CONFIG_CT_BASE = PART_CT_BASE + NUM_PARTS * PART_CT_ARGS;
 constexpr uint32_t FLAT_UPSAMPLE = 2;  // the KERNEL of an upsample step
 // Weights and bias of a step arrive while the step before it still runs: consecutive steps keep them in two areas in
@@ -160,16 +161,6 @@ struct Config {
 
 constexpr uint32_t TILE_BYTES = 2048;
 constexpr uint32_t MOST_SUBBLOCK_TILES = 8;  // that fit in half of DST
-// Words of the program, for the reader and for the writer.
-enum FlatReaderArg : uint32_t {
-    ARG_IS_FIRST_CORE,
-    ARG_ALL_X0,  // multicast rectangle of all cores
-    ARG_ALL_Y0,
-    ARG_ALL_X1,
-    ARG_ALL_Y1,
-    READER_RT_ARGS
-};
-enum FlatWriterArg : uint32_t { ARG_FIRST_CORE_X, ARG_FIRST_CORE_Y, WRITER_RT_ARGS };
 // Words of a step.
 enum FlatStepArg : uint32_t {
     ARG_F0,  // first pixel of F (stride 1: may be negative, for zero rows above the image)
@@ -180,7 +171,7 @@ enum FlatStepArg : uint32_t {
     ARG_I0,  // stride 2: the images hold output rows [i0, i0 + in)
     ARG_IN,
     ARG_K0,         // first output tile column of this core
-    ARG_PART,       // which part of the step the core has: 0 is the first one
+    ARG_PART,       // which part of the step the core has: 0 is the first one, NO_PART none
     ARG_SUBBLOCKS,  // rows of the first subblock, with HOLDS_OUTPUT; + 256: they are the last ones of the core
     COMPUTE_STEP_RT_ARGS,
     // Of the nv rows, how many the reader reads; the writer reads the rest.  Stride 2 and IN_PLANES: how many pixels,
@@ -190,8 +181,15 @@ enum FlatStepArg : uint32_t {
     ARG_IN_C0,  // first input tile column read
     ARG_RES_ADDR,
     ARG_RES_HALF0,  // first residual channel / 16
+    DATA_MOVEMENT_STEP_RT_ARGS,
+    // The reader: the barrier before the step, if this core lets the others go, else 0 (go_others(), go_is_for_part()
+    // and go_messages() in flat_conv_common.hpp).
+    ARG_GO = DATA_MOVEMENT_STEP_RT_ARGS,
+    ARG_GO_CORES,  // their multicast rectangle: x0, y0, x1, y1, a byte each
     READER_STEP_RT_ARGS,
-    ARG_WEIGHTS_ADDR = READER_STEP_RT_ARGS,
+    // The writer: who has to know that the core has finished the step, 0: nobody.
+    ARG_FINISHED = DATA_MOVEMENT_STEP_RT_ARGS,
+    ARG_WEIGHTS_ADDR,
     ARG_BIAS_ADDR,
     ARG_OUT_ADDR,
     ARG_OUT_C0,  // first output tile column written
@@ -203,17 +201,18 @@ enum FlatStepArg : uint32_t {
     ARG_Y1,
     WRITER_STEP_RT_ARGS
 };
+constexpr uint32_t NO_PART = 255;
 // A kernel gets the words up to its last one.
 #if defined(COMPILE_FOR_TRISC)
-constexpr uint32_t STEP_RT_BASE = 0, STEP_RT_ARGS = COMPUTE_STEP_RT_ARGS;
+constexpr uint32_t STEP_RT_ARGS = COMPUTE_STEP_RT_ARGS;
 #elif defined(COMPILE_FOR_NCRISC)
-constexpr uint32_t STEP_RT_BASE = READER_RT_ARGS, STEP_RT_ARGS = READER_STEP_RT_ARGS;
+constexpr uint32_t STEP_RT_ARGS = READER_STEP_RT_ARGS;
 #else
-constexpr uint32_t STEP_RT_BASE = WRITER_RT_ARGS, STEP_RT_ARGS = WRITER_STEP_RT_ARGS;
+constexpr uint32_t STEP_RT_ARGS = WRITER_STEP_RT_ARGS;
 #endif
 template <typename T = uint32_t>
 FORCE_INLINE T step_arg(uint32_t step, uint32_t i) {
-    return static_cast<T>(get_arg_val<uint32_t>(STEP_RT_BASE + step * STEP_RT_ARGS + i));
+    return static_cast<T>(get_arg_val<uint32_t>(step * STEP_RT_ARGS + i));
 }
 
 struct FlatGeometry {
@@ -353,6 +352,13 @@ inline void set_up_circular_buffers(uint32_t region, uint32_t step) {
 #endif
 #endif
 
+// When the parts of a step may start (FlatStart in conv2d_flat_program_factory.cpp).
+enum class FlatStart : uint32_t {
+    ALL,               // when all cores have finished the step before
+    OWN,               // when those of the part have; the other cores may be anywhere, and have no part in the step
+    ALL_THEN_WEIGHTS,  // as ALL, but until then the cores were anywhere, so that no weights could be sent ahead
+};
+
 // A part of a step: its configuration, and the widths in tiles of the tensors it reads and writes.  Those are no part
 // of the configuration: the parts that differ in nothing else share their code.
 template <uint32_t PART>
@@ -364,6 +370,7 @@ struct Part {
     static constexpr uint32_t DST_WT = get_compile_time_arg_val(BASE + 4);
     // Where its words are in the table.
     static constexpr uint32_t WORDS = get_compile_time_arg_val(BASE + 5);
+    static constexpr FlatStart START = static_cast<FlatStart>(get_compile_time_arg_val(BASE + 6));
     static FORCE_INLINE void select() {
         if constexpr (Cfg::IN_TABLE != 0) {
             part_words = reinterpret_cast<const uint16_t*>(get_common_arg_addr(0)) + WORDS;
@@ -378,7 +385,12 @@ constexpr uint32_t parts_before() {
     }(std::make_integer_sequence<uint32_t, NUM_PARTS>{});
 }
 
-// f<Part<p>>() for the part p of the step that this core has, which is the one that Word goes by from then on.
+template <uint32_t STEP>
+constexpr FlatStart start_of() {
+    return Part<parts_before<STEP>()>::START;
+}
+
+// f<Part<p>>() for the part p of the step that this core has, if any, which is the one that Word goes by from then on.
 template <uint32_t STEP, typename F>
 FORCE_INLINE void with_part(F&& f) {
     constexpr uint32_t FIRST = parts_before<STEP>(), PARTS = parts_before<STEP + 1>() - FIRST;
@@ -386,7 +398,7 @@ FORCE_INLINE void with_part(F&& f) {
         P::select();
         f.template operator()<P>();
     };
-    if constexpr (PARTS == 1) {
+    if constexpr (PARTS == 1 && Part<FIRST>::START != FlatStart::OWN) {
         run.template operator()<Part<FIRST>>();
     } else {
         const uint32_t part = step_arg(STEP, ARG_PART);

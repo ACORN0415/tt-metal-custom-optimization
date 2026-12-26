@@ -54,7 +54,9 @@ void validate_flat_conv_step(const Conv2dFlatStep& args, const std::vector<Tenso
     };
     const Tensor &input = tensor(args.input), &weights = tensor(args.weights), &output = tensor(args.output);
     const uint32_t H = args.input_height, W = args.input_width, s = args.stride;
-    auto same_buffer = [](const Tensor& a, const Tensor& b) { return a.buffer()->address() == b.buffer()->address(); };
+    auto same_buffer = [](const Tensor& a, const Tensor& b) {
+        return conv2d_flat_same_buffer(*a.buffer(), *b.buffer());
+    };
     if (args.kernel == CONV2D_FLAT_UPSAMPLE) {
         constexpr uint32_t T = tt::constants::TILE_WIDTH;
         TT_FATAL(
@@ -124,8 +126,15 @@ void Conv2dFlatOperation::validate_on_program_cache_miss(
         "conv2d_flat: {} steps, but a program takes 1 to {}",
         args.steps.size(),
         CONV2D_FLAT_MAX_STEPS);
-    const auto address = [&](uint32_t tensor) { return tensors.tensors[tensor].buffer()->address(); };
-    const uint32_t grid_rows = tensors.tensors.front().device()->compute_with_storage_grid_size().y;
+    const auto same_buffer = [&](uint32_t a, uint32_t b) {
+        return conv2d_flat_same_buffer(*tensors.tensors[a].buffer(), *tensors.tensors[b].buffer());
+    };
+    const auto grid = tensors.tensors.front().device()->compute_with_storage_grid_size();
+    const auto cores_of = [&](const Conv2dFlatStep& step) {
+        const CoreCoord first(step.first_grid_col, step.first_grid_row);
+        return step.grid_rows == 0 ? CoreRange({0, 0}, {grid.x - 1, grid.y - 1})
+                                   : CoreRange(first, {first.x + step.grid_cols - 1, first.y + step.grid_rows - 1});
+    };
     std::optional<ttnn::operations::unary::UnaryWithParam> activation;
     size_t begin = 0, before = 0;  // steps [begin, i) run beside step i, [before, begin) before it
     for (size_t i = 0; i < args.steps.size(); ++i) {
@@ -134,19 +143,35 @@ void Conv2dFlatOperation::validate_on_program_cache_miss(
         if (!step.beside_previous) {
             before = std::exchange(begin, i);
         }
-        const uint32_t first_row =
-            step.beside_previous && i > 0 ? args.steps[i - 1].first_grid_row + args.steps[i - 1].grid_rows : 0;
         TT_FATAL(
-            (i > 0 || !step.beside_previous) && step.first_grid_row == first_row &&
-                first_row + step.grid_rows <= grid_rows && (!step.beside_previous || step.grid_rows > 0),
-            "conv2d_flat: step {} is to run on grid rows [{}, + {})",
+            (i > 0 || (!step.beside_previous && !step.after_own_cores)) &&
+                (step.grid_rows > 0) == (step.grid_cols > 0) && step.first_grid_col + step.grid_cols <= grid.x &&
+                step.first_grid_row + step.grid_rows <= grid.y,
+            "conv2d_flat: step {} is to run on {} x {} cores from column {} and row {} on",
             i,
-            step.first_grid_row,
-            step.grid_rows);
-        for (size_t j = before; j < i && step.kernel != CONV2D_FLAT_UPSAMPLE; ++j) {
-            const auto written = address(args.steps[j].output);
+            step.grid_cols,
+            step.grid_rows,
+            step.first_grid_col,
+            step.first_grid_row);
+        const CoreRange cores = cores_of(step);
+        for (size_t j = begin; j < i; ++j) {
             TT_FATAL(
-                address(step.weights) != written && (!step.bias.has_value() || address(*step.bias) != written),
+                !cores.intersects(cores_of(args.steps[j])) && args.steps[j].after_own_cores == step.after_own_cores,
+                "conv2d_flat: steps {} and {} are to run side by side",
+                j,
+                i);
+        }
+        TT_FATAL(
+            !step.after_own_cores || std::any_of(
+                                         args.steps.begin() + before,
+                                         args.steps.begin() + begin,
+                                         [&](const auto& other) { return cores_of(other) == cores; }),
+            "conv2d_flat: step {} is to follow one on the same cores",
+            i);
+        for (size_t j = before; j < i && step.kernel != CONV2D_FLAT_UPSAMPLE; ++j) {
+            const auto written = args.steps[j].output;
+            TT_FATAL(
+                !same_buffer(step.weights, written) && (!step.bias.has_value() || !same_buffer(*step.bias, written)),
                 "conv2d_flat: the weights or bias of step {} are the output of step {}, the one before it",
                 i,
                 j);
