@@ -14,8 +14,27 @@ struct Reader {
     template <typename Part>
     FORCE_INLINE void run(uint32_t step) {
         run_step<typename Part::Cfg>(step, Part::SRC_WT, Part::RES_WT);
-        if (ZERO_TILES > 0 && step == 0) {
-            make_own_zeros(region.zeros());
+        if (step == 0) {
+            constexpr bool RELEASES = NUM_STEPS > 1 && NUM_CORES > 1;
+            const bool first_core = RELEASES && get_arg_val<uint32_t>(ARG_IS_FIRST_CORE) != 0;
+            if (first_core) {
+                // The first message of wait_for_step(): no step is over yet.
+                const uint32_t released = get_semaphore(SEM_STEP);
+                const uint64_t all = get_noc_multicast_addr(
+                    get_arg_val<uint32_t>(ARG_ALL_X0),
+                    get_arg_val<uint32_t>(ARG_ALL_Y0),
+                    get_arg_val<uint32_t>(ARG_ALL_X1),
+                    get_arg_val<uint32_t>(ARG_ALL_Y1),
+                    released);
+                noc_semaphore_set_multicast(released, all, NUM_CORES - 1);
+            }
+            if constexpr (ZERO_TILES > 0) {
+                make_own_zeros(region.zeros());
+            }
+            if (first_core) {
+                // The next one may not set out before it has arrived: two multicasts can block each other's path.
+                noc_async_write_barrier();
+            }
         }
     }
 
@@ -25,6 +44,7 @@ private:
         constexpr uint32_t Ct = Cfg::Ct;
         const FlatGeometry g = flat_geometry(step);
         if (g.nt == 0) {
+            sit_out(step);
             return;
         }
         if constexpr (Cfg::IN_PLANES) {
@@ -45,7 +65,15 @@ private:
         // All that can be done before the step may start.
         InputRows in = input_rows(step, src_wt, 0);
         begin_read_tiles();
-        wait_for_step(step);
+        constexpr bool INPUT_FIRST = !Cfg::HAS_RESIDUAL && !(Cfg::KERNEL == 3 && Cfg::STRIDE == 1);
+        if (!INPUT_FIRST || rows == 0) {
+            wait_for_step(step);
+        }
+        const auto wait = [&](uint32_t r) __attribute__((always_inline)) {
+            if (INPUT_FIRST && r == 0) {
+                wait_for_step(step);
+            }
+        };
         if constexpr (Cfg::RESIDUAL_IN_OUTPUT && !Cfg::HOLDS_OUTPUT) {
             output_written = *get_cb_tiles_acked_ptr(CB_OUT);
         }
@@ -63,7 +91,7 @@ private:
         constexpr uint32_t SRC_CB_ROWS = Cfg::template CB_TILES<CB_SRC> / Ct, READ_ROWS = 4;
         if constexpr (Cfg::HOLDS_INPUT && SRC_CB_ROWS <= READ_ROWS) {
             if (rows > 0) {
-                read_input_rows<Cfg>(in, rows, src);
+                read_input_rows<Cfg>(in, rows, src, [&]() __attribute__((always_inline)) { wait(0); });
                 noc_async_read_barrier();
                 push_tiles(CB_SRC, rows * Ct);
             }
@@ -87,7 +115,8 @@ private:
                     batch = SRC_CB_ROWS - cb_row < batch ? SRC_CB_ROWS - cb_row : batch;
                     cb_reserve_back(CB_SRC, batch * Ct);
                 }
-                read_input_rows<Cfg>(in, batch, src + cb_row * Ct * TILE_BYTES);
+                read_input_rows<Cfg>(
+                    in, batch, src + cb_row * Ct * TILE_BYTES, [&]() __attribute__((always_inline)) { wait(r); });
                 cb_row = !Cfg::HOLDS_INPUT && cb_row + batch == SRC_CB_ROWS ? 0 : cb_row + batch;
                 noc_async_read_barrier();
                 push_tiles(CB_SRC, batch * Ct);
@@ -264,7 +293,7 @@ private:
                 continue;
             }
             if (from_lower_half) {
-                move_half_tiles<false>(find_page(address, page), true, KC, dst);
+                read_lower_halves(find_page(address, page), KC, dst);
                 page += res_wt;
                 dst += ROW;
                 --rows;
@@ -293,4 +322,5 @@ void kernel_main() {
     for_each_step([&]<uint32_t STEP>() __attribute__((always_inline)) {
         with_part<STEP>([&]<typename Part>() __attribute__((always_inline)) { reader.run<Part>(STEP); });
     });
+    noc_async_write_barrier();  // of wait_for_step()
 }

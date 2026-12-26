@@ -513,15 +513,11 @@ uint32_t pairs_reader_pixels(
 // holds them all.  A 3x3 conv cannot start before the last row is there.  A 1x1 conv multiplies them as they come,
 // and the writer has the output to write, too: it takes fewer.
 // The weights of the first step of a program are not sent ahead: at its start the writer is busy with them, if it sends
-// any.  The first core's also has to start every other step (starts_step).
+// any.
 uint32_t reader_rows(
-    const Conv2dFlatStep& step,
-    const Conv2dFlatLayout& l,
-    const Conv2dFlatLayout::Core& c,
-    bool sends_weights,
-    bool starts_step) {
+    const Conv2dFlatStep& step, const Conv2dFlatLayout& l, const Conv2dFlatLayout::Core& c, bool sends_weights) {
     if (l.in_planes) {
-        const uint32_t writer_start = sends_weights ? 480 : starts_step ? 100 : 40;  // clocks, measured
+        const uint32_t writer_start = sends_weights ? 480 : 20;  // clocks, measured
         return step.stride == 1 ? planes_reader_rows(step, l, c, writer_start)
                                 : pairs_reader_pixels(step, l, c, writer_start);
     }
@@ -741,12 +737,11 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
     }
 
     const std::string dir = "ttnn/cpp/ttnn/operations/conv/conv2d/device/kernels/";
+    const NOC reader_noc = tt::tt_metal::detail::preferred_noc_for_dram_read(device->arch());
     const NOC writer_noc = tt::tt_metal::detail::preferred_noc_for_dram_write(device->arch());
     KernelDescriptor reader, writer, compute;
     reader.kernel_source = dir + "flat_conv_reader.cpp";
-    reader.config = DataMovementConfigDescriptor{
-        .processor = DataMovementProcessor::RISCV_1,
-        .noc = tt::tt_metal::detail::preferred_noc_for_dram_read(device->arch())};
+    reader.config = DataMovementConfigDescriptor{.processor = DataMovementProcessor::RISCV_1, .noc = reader_noc};
     writer.kernel_source = dir + "flat_conv_writer.cpp";
     writer.config = DataMovementConfigDescriptor{.processor = DataMovementProcessor::RISCV_0, .noc = writer_noc};
     compute.kernel_source = dir + "flat_conv_compute.cpp";
@@ -776,11 +771,11 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
         kernel->compile_time_args = compile_time_args;
     }
 
-    // Multicast rectangle of logical rows [y0, y0 + rows) in the direction the writer's NoC runs.
-    auto rectangle = [&](uint32_t y0, uint32_t rows) {
+    // Multicast rectangle of logical rows [y0, y0 + rows) in the direction the NoC runs.
+    auto rectangle = [&](NOC noc, uint32_t y0, uint32_t rows) {
         auto start = device->worker_core_from_logical_core(CoreCoord(0, y0));
         auto end = device->worker_core_from_logical_core(CoreCoord(grid.x - 1, y0 + rows - 1));
-        if (writer_noc == NOC::NOC_1) {
+        if (noc == NOC::NOC_1) {
             std::swap(start, end);
         }
         return std::array<uint32_t, 4>{
@@ -790,14 +785,14 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
             static_cast<uint32_t>(end.y)};
     };
     const auto first_core = device->worker_core_from_logical_core(CoreCoord(0, 0));
-    const auto everyone = rectangle(0, grid_rows);
+    const auto everyone = rectangle(reader_noc, 0, grid_rows);
     for (uint32_t i = 0; i < num_cores; ++i) {
         const CoreCoord coord(i % grid.x, i / grid.x);
-        // For the writer FlatProgramArg, then FlatStepArg for every step (kernels/flat_conv_args.hpp).
+        // FlatReaderArg or FlatWriterArg, then FlatStepArg for every step (kernels/flat_conv_args.hpp).
+        std::vector<std::variant<uint32_t, Buffer*>> reader_rt = {uint32_t{i == 0}};
+        reader_rt.insert(reader_rt.end(), everyone.begin(), everyone.end());
         std::vector<std::variant<uint32_t, Buffer*>> rt = {
-            uint32_t{i == 0}, static_cast<uint32_t>(first_core.x), static_cast<uint32_t>(first_core.y)};
-        rt.insert(rt.end(), everyone.begin(), everyone.end());
-        std::vector<std::variant<uint32_t, Buffer*>> reader_rt;
+            static_cast<uint32_t>(first_core.x), static_cast<uint32_t>(first_core.y)};
         std::vector<uint32_t> compute_rt;
         for (size_t k = 0; k < kernel_steps.size(); ++k) {
             const auto [begin, end] = kernel_steps[k];
@@ -822,7 +817,7 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
                 c.group * l.cols,
                 static_cast<uint32_t>(s - begin),
                 c.first_rows + (c.last_rows_first ? 256 : 0),
-                reader_rows(step, l, c, k == 0 && c.index < weight_slices(step, l), i == 0)};
+                reader_rows(step, l, c, k == 0 && c.index < weight_slices(step, l))};
             // FlatStepArg: all kernels need the first ones, the reader some more, the writer all.
             compute_rt.insert(compute_rt.end(), work.begin(), work.end() - 1);
             for (auto* const args_of : {&reader_rt, &rt}) {
@@ -838,7 +833,8 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
             rt.emplace_back(step.output_channel_offset / TW);
             rt.emplace_back(c.index);
             rt.emplace_back(l.group_cores - 1);
-            const auto group = rectangle(step.first_grid_row + c.group * l.group_grid_rows, l.group_grid_rows);
+            const auto group =
+                rectangle(writer_noc, step.first_grid_row + c.group * l.group_grid_rows, l.group_grid_rows);
             rt.insert(rt.end(), group.begin(), group.end());
         }
         reader.emplace_runtime_args(coord, reader_rt);

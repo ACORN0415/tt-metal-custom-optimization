@@ -45,33 +45,32 @@ struct Writer {
     __attribute__((noinline)) void begin(uint32_t step, uint32_t src_wt) {
         const FlatGeometry& g = next.geometry;
         const uint32_t reader_rows = next.reader_rows;
+        const auto wait = [step]() __attribute__((always_inline)) { wait_for_step(step); };
         if (g.nt == 0) {
-            wait_for_step(step);
+            sit_out(step);
             return;
         }
-        if constexpr (!Cfg::IN_PLANES || Cfg::STRIDE != 1) {
-            wait_for_step(step);
+        if constexpr (Cfg::KERNEL != FLAT_UPSAMPLE) {
+            push_weights<Cfg>(step);
         }
         if constexpr (Cfg::IN_PLANES) {
             if constexpr (Cfg::STRIDE == 2) {
+                wait();
                 read_pairs<Cfg>(step, src_wt, next.pairs, reader_rows, ALL_PIXELS);
-                noc_async_read_barrier();
-                push_tiles(CB_READY_WRITER, 1);
             } else {
                 read_planes<Cfg>(next.faces, step);
-                noc_async_read_barrier();
             }
-            push_weights<Cfg>(step);  // the compute kernel waits for them
+            noc_async_read_barrier();
+            push_tiles(CB_READY_WRITER, 1);
             return;
-        }
-        if constexpr (Cfg::KERNEL == 1) {
-            push_weights<Cfg>(step);  // it multiplies the first rows as soon as they arrive
         }
         if (reader_rows < g.nv) {
             read_input_rows<Cfg>(
-                next.rows, g.nv - reader_rows, region.at<Cfg, CB_SRC>() + reader_rows * Cfg::Ct * TILE_BYTES);
+                next.rows, g.nv - reader_rows, region.at<Cfg, CB_SRC>() + reader_rows * Cfg::Ct * TILE_BYTES, wait);
             noc_async_read_barrier();
             *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_INPUT)) = step + 1;
+        } else {
+            wait();
         }
         if constexpr (Cfg::KERNEL == FLAT_UPSAMPLE) {
             upsample_pixels<Cfg>(g, g.nt * 16, g.nt * 32, region.at<Cfg, CB_F>(), region.at<Cfg, CB_ACT>());
@@ -86,7 +85,6 @@ struct Writer {
                     g, f, f + Cfg::F_BYTES + 2 * Cfg::IMG_BYTES, f + Cfg::F_BYTES + 3 * Cfg::IMG_BYTES);
             }
             push_tiles(CB_READY_WRITER, 1);
-            push_weights<Cfg>(step);
         }
     }
 
@@ -144,14 +142,28 @@ struct Writer {
         // Output tiles and the next step's weights have landed.
         noc_async_write_barrier();
         if (step + 1 < NUM_STEPS) {
-            finish_step(step);
+            send_again<write_at_cmd_buf>();  // see join()
+            noc_nonposted_atomics_acked[noc_index] += 1;
         }
     }
 
+    // The first message of this core to the one that lets everybody go, in wait_for_step().
+    void join() {
+        noc_semaphore_inc(
+            get_noc_addr(
+                get_arg_val<uint32_t>(ARG_FIRST_CORE_X),
+                get_arg_val<uint32_t>(ARG_FIRST_CORE_Y),
+                get_semaphore(SEM_FINISHED)),
+            1);
+    }
+
 private:
+    // Not a signal to start: the compute kernel waits for the input, too.  That is read when all cores have finished
+    // the step before, and whoever sent the weights has waited until they were there before it was done with that one.
+    // Only the first step has none before it.
     template <typename Cfg>
     FORCE_INLINE void push_weights(uint32_t step) {
-        for (uint32_t s = 0; s < Cfg::SLICES; s += 4) {
+        for (uint32_t s = 0; step == 0 && s < Cfg::SLICES; s += 4) {
             const uint32_t slices = 0x01010101u >> (Cfg::SLICES - s < 4 ? 8 * (4 - (Cfg::SLICES - s)) : 0);
             volatile tt_l1_ptr uint32_t* arrived =
                 reinterpret_cast<volatile tt_l1_ptr uint32_t*>(weight_semaphore(step, s / 4));
@@ -170,28 +182,32 @@ private:
     FORCE_INLINE void write_output(uint32_t step, uint32_t dst_wt, const FlatGeometry& g) {
         constexpr uint32_t KC = Cfg::KC, SUBBLOCK_H = Cfg::SUBBLOCK_H, SUBBLOCK_W = Cfg::SUBBLOCK_W;
         const uint32_t out = step_arg(step, ARG_OUT_ADDR);
-        begin_write_tiles();
+        noc_async_write_one_packet_set_state(0, TILE_BYTES);
         const uint32_t first_page = g.t0 * dst_wt + step_arg(step, ARG_OUT_C0) + step_arg(step, ARG_K0);
         const uint32_t cb_start = region.at<Cfg, CB_OUT>();
         if constexpr (Cfg::HOLDS_OUTPUT) {
             // No tile has to make room for another one.
             volatile tt_reg_ptr uint32_t* const received = get_cb_tiles_received_ptr(CB_OUT);
-            uint16_t ready = *get_cb_tiles_acked_ptr(CB_OUT);
-            uint32_t src = cb_start;
-            for (SubblockRows<Cfg> rows(g, g.nt); rows.left > 0; rows.next()) {
-                const uint32_t r = rows.row, h = rows.rows;
-                for (uint32_t c = 0; c < KC; c += SUBBLOCK_W) {
-                    const uint32_t page = first_page + r * dst_wt + c;
-                    const TilePage at = find_page(out, page);  // before waiting
-                    ready += h * SUBBLOCK_W;
+            volatile tt_reg_ptr uint32_t* const acked = get_cb_tiles_acked_ptr(CB_OUT);
+            const uint32_t before = *acked;
+            uint32_t src = cb_start, c = 0;
+            for (SubblockRows<Cfg> rows(g, g.nt); rows.left > 0;) {
+                const uint32_t r = rows.row, h = rows.rows, page = first_page + r * dst_wt + c, tiles = src;
+                src += h * SUBBLOCK_W * TILE_BYTES;
+                write_subblock<Cfg>(out, page, dst_wt, g, r, h, tiles, [&]() __attribute__((always_inline)) {
+                    // Also of the next one everything is known before this one is there.
+                    c += SUBBLOCK_W;
+                    if (c >= KC) {
+                        c = 0;
+                        rows.next();
+                    }
+                    const uint16_t ready = before + (src - cb_start) / TILE_BYTES;
                     while (static_cast<int16_t>(static_cast<uint16_t>(*received) - ready) < 0) {
                     }
-                    write_subblock<Cfg>(at, out, page, dst_wt, g, r, h, src);
-                    src += h * SUBBLOCK_W * TILE_BYTES;
-                }
+                });
             }
             // The compute kernel packs none before the next step, i.e. after the write barrier.
-            pop_tiles(CB_OUT, g.nt * KC);
+            *acked = before + g.nt * KC;
             return;
         }
         const uint32_t cb_end = cb_start + Cfg::template CB_TILES<CB_OUT> * TILE_BYTES;
@@ -201,10 +217,10 @@ private:
             for (uint32_t r = chunk; r < chunk_end; r += SUBBLOCK_H) {
                 const uint32_t h = chunk_end - r < SUBBLOCK_H ? chunk_end - r : SUBBLOCK_H;
                 for (uint32_t c = 0; c < KC; c += SUBBLOCK_W) {
-                    const uint32_t page = first_page + r * dst_wt + c;
-                    const TilePage at = find_page(out, page);  // before waiting
-                    cb_wait_front(CB_OUT, h * SUBBLOCK_W);
-                    write_subblock<Cfg>(at, out, page, dst_wt, g, r, h, src);
+                    write_subblock<Cfg>(
+                        out, first_page + r * dst_wt + c, dst_wt, g, r, h, src, [&]() __attribute__((always_inline)) {
+                            cb_wait_front(CB_OUT, h * SUBBLOCK_W);
+                        });
                     src += h * SUBBLOCK_W * TILE_BYTES;
                     noc_async_writes_flushed();
                     pop_tiles(CB_OUT, h * SUBBLOCK_W);
@@ -216,80 +232,56 @@ private:
         }
     }
 
-    // Rows [r, r + h) of the core's output, SUBBLOCK_W tiles from `page` on, which is at `at`.
-    template <typename Cfg>
+    // Rows [r, r + h) of the core's output, SUBBLOCK_W tiles from `page` on, which are at `src` after wait(): by then
+    // everything about the transfers is known, and the first one only has to be started.
+    template <typename Cfg, typename Wait>
     FORCE_INLINE void write_subblock(
-        TilePage at,
         uint32_t out,
         uint32_t page,
         uint32_t dst_wt,
         const FlatGeometry& g,
         uint32_t r,
         uint32_t h,
-        uint32_t src) {
-        constexpr uint32_t W = Cfg::SUBBLOCK_W;
-        if constexpr (Cfg::HALF_ROWS) {
-            // Behind the last pixel of the tensor the tile is whole: nobody else writes the padding.
-            const bool to_upper_half = r + h == g.nt && g.to_upper_half() && 16 * g.end < Cfg::OUT_PIXELS;
-            if (r == 0 && g.from_lower_half()) {
-                move_half_tiles<true>(at, true, W, src);
-                if (--h == 0) {
-                    return;
-                }
-                page += dst_wt;
-                at = find_page(out, page);
-                src += W * TILE_BYTES;
+        uint32_t src,
+        Wait wait) {
+        struct {
+            uint32_t coordinate, dram, l1, bytes;
+        } writes[Cfg::SUBBLOCK_H * Cfg::SUBBLOCK_W], *end = writes;
+        // Behind the last pixel of the tensor the tile is whole: nobody else writes the padding.
+        const bool to_upper_half = Cfg::HALF_ROWS && g.to_upper_half() && 16 * g.end < Cfg::OUT_PIXELS;
+        const uint32_t first = src;
+        for (const uint32_t rows_end = r + h; r < rows_end; ++r, page += dst_wt) {
+            TilePage at = find_page(out, page);
+            uint32_t bytes = TILE_BYTES;
+            if (Cfg::HALF_ROWS && r == 0 && g.from_lower_half()) {
+                bytes = TILE_BYTES / 2;
+                at.bank_address += TILE_BYTES / 2;
+            } else if (to_upper_half && r + 1 == g.nt) {
+                bytes = TILE_BYTES / 2;
             }
-            if (to_upper_half) {
-                if (--h > 0) {
-                    move_tiles<true>(at, out, page, dst_wt, h, W, src);
-                }
-                move_half_tiles<true>(find_page(out, page + h * dst_wt), false, W, src + h * W * TILE_BYTES);
-                return;
+            for (uint32_t c = 0; c < Cfg::SUBBLOCK_W; ++c, src += TILE_BYTES) {
+                *end++ = {*at.xy, at.bank_address + *at.offset, src, bytes};
+                at.next();
             }
         }
-        move_tiles<true>(at, out, page, dst_wt, h, W, src);
-    }
-
-    // Tell the first core that this one is done with the step; it releases the next step once all are.  Both messages
-    // are the same in every step and nothing else uses their command buffers: after the first time only the request to
-    // send is written again.
-    template <uint32_t CMD_BUF>
-    static FORCE_INLINE void send_again() {
-        while (!noc_cmd_buf_ready(noc_index, CMD_BUF)) {
-        }
-        NOC_CMD_BUF_WRITE_REG(noc_index, CMD_BUF, NOC_CMD_CTRL, NOC_CTRL_SEND_REQ);
-    }
-    FORCE_INLINE void finish_step(uint32_t step) {
-        const uint32_t finished = get_semaphore(SEM_FINISHED), released = get_semaphore(SEM_STEP);
-        if (get_arg_val<uint32_t>(ARG_IS_FIRST_CORE) == 0) {
-            if (step == 0) {
-                noc_semaphore_inc(
-                    get_noc_addr(
-                        get_arg_val<uint32_t>(ARG_FIRST_CORE_X), get_arg_val<uint32_t>(ARG_FIRST_CORE_Y), finished),
-                    1);
-            } else {
-                send_again<write_at_cmd_buf>();
-                noc_nonposted_atomics_acked[noc_index] += 1;
+        const uint32_t n = (src - first) / TILE_BYTES;
+        noc_nonposted_writes_num_issued[noc_index] += n;
+        noc_nonposted_writes_acked[noc_index] += n;
+        for (auto* write = writes; write != end; ++write) {
+            while (!noc_cmd_buf_ready(noc_index, write_cmd_buf)) {
             }
-            return;
-        }
-        noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(finished), (NUM_CORES - 1) * (step + 1));
-        store_before_sending<uint32_t>(released, step + 1);
-        if constexpr (NUM_CORES > 1) {
-            if (step == 0) {
-                const uint64_t all = get_noc_multicast_addr(
-                    get_arg_val<uint32_t>(ARG_ALL_X0),
-                    get_arg_val<uint32_t>(ARG_ALL_Y0),
-                    get_arg_val<uint32_t>(ARG_ALL_X1),
-                    get_arg_val<uint32_t>(ARG_ALL_Y1),
-                    released);
-                noc_semaphore_set_multicast(released, all, NUM_CORES - 1);
-            } else {
-                send_again<write_reg_cmd_buf>();
-                noc_nonposted_writes_num_issued[noc_index] += 1;
-                noc_nonposted_writes_acked[noc_index] += NUM_CORES - 1;
+            DEBUG_SANITIZE_NOC_WRITE_TRANSACTION(
+                noc_index, get_noc_addr_helper(write->coordinate, write->dram), write->l1, write->bytes);
+            NOC_CMD_BUF_WRITE_REG(noc_index, write_cmd_buf, NOC_RET_ADDR_COORDINATE, write->coordinate);
+            NOC_CMD_BUF_WRITE_REG(noc_index, write_cmd_buf, NOC_RET_ADDR_LO, write->dram);
+            NOC_CMD_BUF_WRITE_REG(noc_index, write_cmd_buf, NOC_TARG_ADDR_LO, write->l1);
+            if constexpr (Cfg::HALF_ROWS) {
+                NOC_CMD_BUF_WRITE_REG(noc_index, write_cmd_buf, NOC_AT_LEN_BE, write->bytes);
             }
+            if (write == writes) {
+                wait();
+            }
+            NOC_CMD_BUF_WRITE_REG(noc_index, write_cmd_buf, NOC_CMD_CTRL, NOC_CTRL_SEND_REQ);
         }
     }
 };
@@ -308,6 +300,9 @@ void kernel_main() {
                             __attribute__((always_inline)) { writer.begin<typename Part::Cfg>(STEP, Part::SRC_WT); });
         if constexpr (STEP + 1 < NUM_STEPS) {
             send_weights_and_prepare.template operator()<STEP + 1>();
+            if constexpr (STEP == 0) {
+                writer.join();
+            }
         }
         with_part<STEP>([&]<typename Part>()
                             __attribute__((always_inline)) { writer.end<typename Part::Cfg>(STEP, Part::DST_WT); });

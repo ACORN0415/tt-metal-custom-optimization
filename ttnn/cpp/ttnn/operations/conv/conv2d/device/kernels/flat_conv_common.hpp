@@ -38,8 +38,8 @@ static_assert(NUM_STEPS < 256);
 FORCE_INLINE uint32_t weight_semaphore(uint32_t step, uint32_t i) {
     return get_semaphore(step % NUM_WEIGHT_AREAS * WEIGHT_SEMAPHORES + i);
 }
-// The barrier: a count of finished (core, step) pairs at the first core, and the number of steps every core has
-// finished, which it multicasts.
+// The barrier: at the first core a count of the messages of all cores, one at the start and one for every step that
+// they have finished, and the number of steps every core has finished, which it multicasts.
 constexpr uint32_t SEM_FINISHED = 2 * WEIGHT_SEMAPHORES;
 constexpr uint32_t SEM_STEP = SEM_FINISHED + 1;
 // Core-local: the number of steps whose share of the input the writer has read.
@@ -47,12 +47,13 @@ constexpr uint32_t SEM_INPUT = SEM_FINISHED + 2;
 // Core-local: the number of steps for which the reader has cleared the pixels of F around the image.
 constexpr uint32_t SEM_BORDER = SEM_FINISHED + 3;
 
-// Block until every core has finished the steps before this one: their outputs are in DRAM, so this step may read
-// them, and, because a core's last output tile leaves L1 after everything else is done, its L1 is free on every core.
-FORCE_INLINE void wait_for_step(uint32_t step) {
-    if (step > 0) {
-        noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_STEP)), step);
+// The messages of the barrier are the same in every step, and nothing else uses their command buffers: after the first
+// time, which is during the first step, only the request to send is written again.
+template <uint32_t CMD_BUF>
+FORCE_INLINE void send_again() {
+    while (!noc_cmd_buf_ready(noc_index, CMD_BUF)) {
     }
+    NOC_CMD_BUF_WRITE_REG(noc_index, CMD_BUF, NOC_CMD_CTRL, NOC_CTRL_SEND_REQ);
 }
 
 // Stores a value that the NoC is to send from L1 next.  It does not wait for a store that is still on its way there, so
@@ -65,6 +66,39 @@ FORCE_INLINE void store_before_sending(uint32_t address, T value) {
         invalidate_l1_cache();
     } while (*word != value);
 }
+
+#ifdef COMPILE_FOR_NCRISC
+// The reader of the first core lets everybody go: it has nothing else to do before that, while a writer has just
+// finished the step before.
+__attribute__((noinline)) void start_step(uint32_t step) {
+    const uint32_t released = get_semaphore(SEM_STEP);
+    noc_semaphore_wait_min(
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_FINISHED)), NUM_CORES * (step + 1));
+    store_before_sending<uint32_t>(released, step);
+    if constexpr (NUM_CORES > 1) {
+        send_again<write_reg_cmd_buf>();
+        noc_nonposted_writes_num_issued[noc_index] += 1;
+        noc_nonposted_writes_acked[noc_index] += NUM_CORES - 1;
+    }
+}
+#endif
+// Block until every core has finished the steps before this one: their outputs are in DRAM, so this step may read
+// them, and, because a core's last output tile leaves L1 after everything else is done, its L1 is free on every core.
+FORCE_INLINE void wait_for_step(uint32_t step) {
+    if (step == 0) {
+        return;
+    }
+#ifdef COMPILE_FOR_NCRISC
+    if (get_arg_val<uint32_t>(ARG_IS_FIRST_CORE) != 0) {
+        start_step(step);
+        return;
+    }
+#endif
+    noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_STEP)), step);
+}
+
+// A step that the core has no work in.
+__attribute__((noinline)) void sit_out(uint32_t step) { wait_for_step(step); }
 
 FORCE_INLINE uint64_t self(uint32_t l1_addr) { return get_noc_addr(my_x[noc_index], my_y[noc_index], l1_addr); }
 
@@ -93,6 +127,15 @@ struct TilePage {
     const std::remove_extent_t<std::remove_extent_t<decltype(dram_bank_to_noc_xy)>>* xy;
     const std::remove_extent_t<decltype(bank_to_dram_offset)>* offset;
     uint32_t bank_address;
+
+    FORCE_INLINE void next() {  // on to the page after it
+        ++offset;
+        if (++xy == &dram_bank_to_noc_xy[noc_index][NUM_DRAM_BANKS]) {
+            xy = &dram_bank_to_noc_xy[noc_index][0];
+            offset = &bank_to_dram_offset[0];
+            bank_address += TILE_BYTES;
+        }
+    }
 };
 FORCE_INLINE TilePage find_page(uint32_t address, uint32_t page) {
     const uint32_t bank_row = interleaved_addr_gen::get_bank_offset_index<true>(page);
@@ -100,84 +143,60 @@ FORCE_INLINE TilePage find_page(uint32_t address, uint32_t page) {
     return {&dram_bank_to_noc_xy[noc_index][bank], &bank_to_dram_offset[bank], address + bank_row * TILE_BYTES};
 }
 
-// Moves a block of tile pages between such a tensor and consecutive L1 tiles, one NoC packet each: `rows` rows (at
-// least one) of `n` pages, `pitch` pages apart, from `page` on, which is at `at`: whoever has to wait before the
-// transfer finds the page before that.  Compared with
+// Reads a block of tile pages of such a tensor into consecutive L1 tiles, one NoC packet each: `rows` rows (at least
+// one) of `n` pages, `pitch` pages apart, from `page` on, which is at `at`.  Calls wait() when there is nothing left to
+// do before the first request.  Compared with
 // noc_async_read_one_packet(accessor.get_noc_addr(page), ...) the bank of a page follows from that of the one before,
 // and only the NoC registers that change from page to page are written.
-template <bool WRITE, uint32_t BYTES = TILE_BYTES>
-FORCE_INLINE void move_tiles(
-    TilePage at, uint32_t address, uint32_t page, uint32_t pitch, uint32_t rows, uint32_t n, uint32_t l1) {
-    static_assert(noc_mode == DM_DEDICATED_NOC);  // of the counters below
-    constexpr uint32_t CMD_BUF = WRITE ? write_cmd_buf : read_cmd_buf;
-    const auto* const first_bank_xy = &dram_bank_to_noc_xy[noc_index][0];
-    uint32_t tile_bytes = TILE_BYTES;
-    asm("" : "+r"(tile_bytes));  // does not fit in an immediate: the compiler would add it in two instructions
+template <uint32_t BYTES = TILE_BYTES, typename Wait>
+FORCE_INLINE void read_pages(
+    TilePage at, uint32_t address, uint32_t page, uint32_t pitch, uint32_t rows, uint32_t n, uint32_t l1, Wait wait) {
+    static_assert(noc_mode == DM_DEDICATED_NOC);  // of the counter below
     if (n == pitch) {
         n *= rows;
         rows = 1;
     }
-    if constexpr (WRITE) {
-        noc_nonposted_writes_num_issued[noc_index] += rows * n;
-        noc_nonposted_writes_acked[noc_index] += rows * n;
-    } else {
-        noc_reads_num_issued[noc_index] += rows * n;
-    }
+    noc_reads_num_issued[noc_index] += rows * n;
+    uint32_t end = l1 + n * TILE_BYTES;
+    wait();
     while (true) {
-        auto [xy, offset, bank_address] = at;
-        const uint32_t end = l1 + n * TILE_BYTES;
         do {
-            const uint32_t dram = bank_address + *offset;
-            const uint32_t coordinate = *xy;
-            while (!noc_cmd_buf_ready(noc_index, CMD_BUF)) {
+            const uint32_t coordinate = *at.xy, dram = at.bank_address + *at.offset;
+            while (!noc_cmd_buf_ready(noc_index, read_cmd_buf)) {
             }
-            if constexpr (WRITE) {
-                DEBUG_SANITIZE_NOC_WRITE_TRANSACTION(noc_index, get_noc_addr_helper(coordinate, dram), l1, BYTES);
-                NOC_CMD_BUF_WRITE_REG(noc_index, CMD_BUF, NOC_RET_ADDR_COORDINATE, coordinate);
-                NOC_CMD_BUF_WRITE_REG(noc_index, CMD_BUF, NOC_RET_ADDR_LO, dram);
-                NOC_CMD_BUF_WRITE_REG(noc_index, CMD_BUF, NOC_TARG_ADDR_LO, l1);
-            } else {
-                DEBUG_SANITIZE_NOC_READ_TRANSACTION(noc_index, get_noc_addr_helper(coordinate, dram), l1, BYTES);
-                NOC_CMD_BUF_WRITE_REG(noc_index, CMD_BUF, NOC_TARG_ADDR_COORDINATE, coordinate);
-                NOC_CMD_BUF_WRITE_REG(noc_index, CMD_BUF, NOC_TARG_ADDR_LO, dram);
-                NOC_CMD_BUF_WRITE_REG(noc_index, CMD_BUF, NOC_RET_ADDR_LO, l1);
-            }
-            NOC_CMD_BUF_WRITE_REG(noc_index, CMD_BUF, NOC_CMD_CTRL, NOC_CTRL_SEND_REQ);
-            ++offset;
-            if (++xy == first_bank_xy + NUM_DRAM_BANKS) {
-                xy = first_bank_xy;
-                offset = &bank_to_dram_offset[0];
-                bank_address += tile_bytes;
-            }
-            l1 += tile_bytes;
+            DEBUG_SANITIZE_NOC_READ_TRANSACTION(noc_index, get_noc_addr_helper(coordinate, dram), l1, BYTES);
+            NOC_CMD_BUF_WRITE_REG(noc_index, read_cmd_buf, NOC_TARG_ADDR_COORDINATE, coordinate);
+            NOC_CMD_BUF_WRITE_REG(noc_index, read_cmd_buf, NOC_TARG_ADDR_LO, dram);
+            NOC_CMD_BUF_WRITE_REG(noc_index, read_cmd_buf, NOC_RET_ADDR_LO, l1);
+            NOC_CMD_BUF_WRITE_REG(noc_index, read_cmd_buf, NOC_CMD_CTRL, NOC_CTRL_SEND_REQ);
+            at.next();
+            l1 += TILE_BYTES;
         } while (l1 != end);
         if (--rows == 0) {
             return;
         }
         page += pitch;
         at = find_page(address, page);
+        end += n * TILE_BYTES;
     }
 }
-// Before the first of several read_tiles / write_tiles, and again after any other read / write: the registers that they
-// leave alone.
+constexpr auto NO_WAIT = []() __attribute__((always_inline)) {};
+// Before the first of several read_tiles, and again after any other read: the registers that they leave alone.
 FORCE_INLINE void begin_read_tiles() { noc_async_read_one_packet_set_state(0, TILE_BYTES); }
-FORCE_INLINE void begin_write_tiles() { noc_async_write_one_packet_set_state(0, TILE_BYTES); }
 FORCE_INLINE void read_tiles(uint32_t address, uint32_t page, uint32_t pitch, uint32_t rows, uint32_t n, uint32_t dst) {
-    move_tiles<false>(find_page(address, page), address, page, pitch, rows, n, dst);
+    read_pages(find_page(address, page), address, page, pitch, rows, n, dst, NO_WAIT);
 }
-// After begin_read_tiles / begin_write_tiles, which it leaves in force: one row of n half tiles, the upper halves of
-// tiles in L1 and the upper or the lower ones of the pages.
-template <bool WRITE>
-inline void move_half_tiles(TilePage at, bool lower_half, uint32_t n, uint32_t l1) {
-    constexpr uint32_t CMD_BUF = WRITE ? write_cmd_buf : read_cmd_buf, HALF = TILE_BYTES / 2;
+// After begin_read_tiles, which it leaves in force: the lower halves of a row of n tiles, into the upper ones.
+inline void read_lower_halves(TilePage at, uint32_t n, uint32_t l1) {
+    constexpr uint32_t HALF = TILE_BYTES / 2;
     const auto set_length = [](uint32_t bytes) __attribute__((always_inline)) {
-        while (!noc_cmd_buf_ready(noc_index, CMD_BUF)) {
+        while (!noc_cmd_buf_ready(noc_index, read_cmd_buf)) {
         }
-        NOC_CMD_BUF_WRITE_REG(noc_index, CMD_BUF, NOC_AT_LEN_BE, bytes);
+        NOC_CMD_BUF_WRITE_REG(noc_index, read_cmd_buf, NOC_AT_LEN_BE, bytes);
     };
     set_length(HALF);
-    at.bank_address += lower_half * HALF;
-    move_tiles<WRITE, HALF>(at, 0, 0, n, 1, n, l1);
+    at.bank_address += HALF;
+    read_pages<HALF>(at, 0, 0, n, 1, n, l1, NO_WAIT);
     set_length(TILE_BYTES);
 }
 
@@ -236,11 +255,11 @@ FORCE_INLINE InputRows input_rows(uint32_t step, uint32_t src_wt, uint32_t r) {
     const uint32_t page = (step_arg(step, ARG_V0) + r) * src_wt + step_arg(step, ARG_IN_C0);
     return {address, src_wt, page, find_page(address, page)};
 }
-// After begin_read_tiles: issue the reads of the first n rows.
-template <typename Cfg>
-inline void read_input_rows(const InputRows& in, uint32_t n, uint32_t dst) {
+// After begin_read_tiles: issue the reads of the first n rows, as soon as wait() returns.
+template <typename Cfg, typename Wait>
+FORCE_INLINE void read_input_rows(const InputRows& in, uint32_t n, uint32_t dst, Wait wait) {
     constexpr uint32_t Ct = Cfg::Ct, ROW_BYTES = Ct * TILE_BYTES;
-    move_tiles<false>(in.at, in.address, in.page, in.src_wt, n, Ct, dst);
+    read_pages(in.at, in.address, in.page, in.src_wt, n, Ct, dst, wait);
     // Faces 0 and 2 hold the first half of the channels of a tile, 1 and 3 the second one.
     auto zero_half = [&](uint32_t tile, uint32_t half) {
         const uint32_t first = dst + tile * TILE_BYTES + half * FACE_BYTES, end = dst + n * ROW_BYTES;

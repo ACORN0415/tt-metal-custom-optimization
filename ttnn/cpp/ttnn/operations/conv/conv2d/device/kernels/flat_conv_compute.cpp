@@ -52,18 +52,18 @@ private:
     // For what a step's first product needs, or its first subblock.
     template <typename Cfg>
     static FORCE_INLINE void wait_for_operands() {
-        if constexpr (Cfg::IN_PLANES && Cfg::STRIDE == 1) {
-            cb_wait_front(CB_READY_READER, 1);  // the writer's share of F comes before the weights
-            cb_pop_front(CB_READY_READER, 1);
-        } else if constexpr (Cfg::IN_PLANES) {
-            cb_wait_front(CB_ACT, Split<Cfg>::STREAM_TILES);
-        }
         cb_wait_front(CB_WEIGHTS, Cfg::WEIGHT_ROWS * Cfg::KC);
         if constexpr (Cfg::HAS_BIAS) {
             cb_wait_front(CB_BIAS, Cfg::KC);
         }
         if constexpr (ADDS_RESIDUAL<Cfg>) {
             cb_wait_front(CB_RESIDUAL, Cfg::template CB_TILES<CB_RESIDUAL>);
+        }
+        if constexpr (Cfg::IN_PLANES && Cfg::STRIDE == 1) {
+            cb_wait_front(CB_READY_READER, 1);
+            cb_wait_front(CB_READY_WRITER, 1);
+        } else if constexpr (Cfg::IN_PLANES) {
+            cb_wait_front(CB_ACT, Split<Cfg>::STREAM_TILES);
         }
     }
 
@@ -173,10 +173,13 @@ private:
         if constexpr (Cfg::IN_PLANES || UNPACKS_TILES<Cfg>) {
             UNPACK((flat_planes::end_products()));
         }
-        if constexpr (Cfg::IN_PLANES && Cfg::STRIDE == 2) {
+#endif
+        if constexpr (Cfg::IN_PLANES && Cfg::STRIDE == 1) {
+            cb_pop_front(CB_READY_READER, 1);
+            cb_pop_front(CB_READY_WRITER, 1);
+        } else if constexpr (Cfg::IN_PLANES) {
             cb_pop_front(CB_ACT, Split<Cfg>::STREAM_TILES);
         }
-#endif
     }
 #if defined(TRISC_UNPACK) && defined(ARCH_BLACKHOLE)
     template <typename Cfg>

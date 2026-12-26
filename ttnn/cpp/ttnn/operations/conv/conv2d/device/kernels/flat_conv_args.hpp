@@ -10,7 +10,8 @@
 //
 // Compile time: a header, then the configuration index of every part, then the configurations: parts that differ
 // only in runtime arguments (addresses, channel offsets, the core's share of the work) share one, and its code.
-// Runtime: for the writer PROGRAM_RT_ARGS words, then STEP_RT_ARGS words per step, about the core's part of it.
+// Runtime: for the data-movement kernels some words of the program, then STEP_RT_ARGS words per step, about the core's
+// part of it.
 //
 // All steps use the same circular buffer ids over one L1 region; at the start of a step every RISC points its own
 // view of them at the places the step's configuration gives.  That is safe because no RISC of any core still uses the
@@ -116,17 +117,16 @@ struct Config {
 };
 
 constexpr uint32_t TILE_BYTES = 2048;
-// Words of the program, used by the writer.
-enum FlatProgramArg : uint32_t {
+// Words of the program, for the reader and for the writer.
+enum FlatReaderArg : uint32_t {
     ARG_IS_FIRST_CORE,
-    ARG_FIRST_CORE_X,
-    ARG_FIRST_CORE_Y,
     ARG_ALL_X0,  // multicast rectangle of all cores
     ARG_ALL_Y0,
     ARG_ALL_X1,
     ARG_ALL_Y1,
-    PROGRAM_RT_ARGS
+    READER_RT_ARGS
 };
+enum FlatWriterArg : uint32_t { ARG_FIRST_CORE_X, ARG_FIRST_CORE_Y, WRITER_RT_ARGS };
 // Words of a step.
 enum FlatStepArg : uint32_t {
     ARG_F0,  // first pixel of F (stride 1: may be negative, for zero rows above the image)
@@ -160,13 +160,13 @@ enum FlatStepArg : uint32_t {
     ARG_Y1,
     WRITER_STEP_RT_ARGS
 };
-// A kernel gets the words up to its last one, and only the writer those of the program.
+// A kernel gets the words up to its last one.
 #if defined(COMPILE_FOR_TRISC)
 constexpr uint32_t STEP_RT_BASE = 0, STEP_RT_ARGS = COMPUTE_STEP_RT_ARGS;
 #elif defined(COMPILE_FOR_NCRISC)
-constexpr uint32_t STEP_RT_BASE = 0, STEP_RT_ARGS = READER_STEP_RT_ARGS;
+constexpr uint32_t STEP_RT_BASE = READER_RT_ARGS, STEP_RT_ARGS = READER_STEP_RT_ARGS;
 #else
-constexpr uint32_t STEP_RT_BASE = PROGRAM_RT_ARGS, STEP_RT_ARGS = WRITER_STEP_RT_ARGS;
+constexpr uint32_t STEP_RT_BASE = WRITER_RT_ARGS, STEP_RT_ARGS = WRITER_STEP_RT_ARGS;
 #endif
 template <typename T = uint32_t>
 FORCE_INLINE T step_arg(uint32_t step, uint32_t i) {
