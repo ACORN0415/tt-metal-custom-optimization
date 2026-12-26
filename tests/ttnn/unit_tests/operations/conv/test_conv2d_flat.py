@@ -129,6 +129,29 @@ def test_flat_is_bit_identical_to_the_sharded_conv(device, monkeypatch, h, c, k,
     assert torch.equal(flat, sharded)
 
 
+# Those of the LLK, unlike our SiLU, use all of the replay buffer, where the kernel keeps its MVMULs.
+@pytest.mark.parametrize("h, c, k, kernel", [(40, 64, 128, 1), (20, 64, 256, 3)])  # several subblocks per core
+@pytest.mark.parametrize(
+    "activation",
+    [
+        SILU,
+        ttnn.UnaryWithParam(ttnn.UnaryOpType.GELU, 0.0),
+        ttnn.UnaryWithParam(ttnn.UnaryOpType.TANH, 0.0),
+        ttnn.UnaryWithParam(ttnn.UnaryOpType.EXP, 1.0),
+    ],
+)
+def test_flat_activation_is_bit_identical_to_the_unary_op(device, monkeypatch, h, c, k, kernel, activation):
+    monkeypatch.setenv("TT_CONV_FLAT_SILU", "0")
+    x = _to_device(torch.randn(1, 1, h * h, c, generator=torch.Generator().manual_seed(0)), device)
+    outputs = []
+    for fused in (None, activation):
+        torch.manual_seed(1)
+        conv = Conv(device, h, h, c, k, activation=fused, kernel=kernel)
+        outputs.append(conv(x))
+        assert conv.ran_flat()
+    assert torch.equal(ttnn.to_torch(ttnn.unary_chain(outputs[0], [activation])), ttnn.to_torch(outputs[1]))
+
+
 @pytest.mark.parametrize(
     "h, c, k, kernel",
     [

@@ -118,9 +118,6 @@ private:
             // Before waiting for anything.
             finish_operation();
             init_multiply<Cfg>(rows < SUBBLOCK_H ? rows : SUBBLOCK_H);
-#ifdef ARCH_BLACKHOLE
-            MATH((flat_math::record()));  // the tilizer uses the replay buffer too
-#endif
             pack_run = 0;
             if constexpr (Cfg::HAS_ACTIVATION) {
                 init_activation<ADDS_RESIDUAL<Cfg>>();
@@ -528,6 +525,8 @@ private:
         constexpr uint32_t ACT = Cfg::KERNEL == 1 ? CB_SRC : CB_ACT;
 #ifdef ARCH_BLACKHOLE
         MATH((flat_math::init<Cfg::SUBBLOCK_W, Cfg::IN_PLANES>(h)));
+        // The tilizers use the replay buffer too, and activations of the LLK, or the compiler for them, all of it.
+        MATH((flat_math::record()));
         if constexpr (Cfg::IN_PLANES) {
             UNPACK((flat_planes::init_unpack<PlaneSteps<Cfg>>(h, Cfg::SUBBLOCK_W)));
         } else if constexpr (UNPACKS_TILES<Cfg>) {
@@ -815,6 +814,9 @@ private:
         }
 #elif defined(SFPU_OP_INIT_ACTIVATION)
         if (s.has_activation) {
+#ifdef ARCH_BLACKHOLE
+            SFPU_OP_INIT_ACTIVATION  // it may have recorded something where flat_math::record() has since
+#endif
             for (uint32_t i = 0; i < tiles; ++i) {
                 SFPU_OP_FUNC_ACTIVATION
             }
