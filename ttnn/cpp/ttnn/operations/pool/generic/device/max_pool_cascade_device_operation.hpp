@@ -25,6 +25,7 @@ struct MaxPoolCascadeParams {
     uint32_t input_channel_offset = 0;
     uint32_t output_channel_offset = 0;
     tt::tt_metal::MemoryConfig output_mem_config;
+    bool windows = false;  // MaxPoolWindowsProgramFactory
 };
 
 struct MaxPoolCascadeInputs {
@@ -37,14 +38,25 @@ struct MaxPoolCascadeProgramFactory {
         const MaxPoolCascadeParams& args, const MaxPoolCascadeInputs& tensors, Tensor& output);
 };
 
+// With the FPU's GMPOOL, on Blackhole for windows of up to 16 pixels; the factory above takes the SFPU for the others.
+struct MaxPoolWindowsProgramFactory {
+    static tt::tt_metal::ProgramDescriptor create_descriptor(
+        const MaxPoolCascadeParams& args, const MaxPoolCascadeInputs& tensors, Tensor& output);
+};
+// For how many pools at once its buffers fit in L1; 0 if it cannot run at all.
+uint32_t max_pool_windows_at_once(const MaxPoolCascadeParams& args, tt::tt_metal::IDevice* device);
+
 struct MaxPoolCascadeOperation {
     using operation_attributes_t = MaxPoolCascadeParams;
     using tensor_args_t = MaxPoolCascadeInputs;
     using spec_return_value_t = tt::tt_metal::TensorSpec;
     using tensor_return_value_t = Tensor;
-    using program_factory_t = std::variant<MaxPoolCascadeProgramFactory>;
+    using program_factory_t = std::variant<MaxPoolCascadeProgramFactory, MaxPoolWindowsProgramFactory>;
 
-    static program_factory_t select_program_factory(const operation_attributes_t&, const tensor_args_t&) {
+    static program_factory_t select_program_factory(const operation_attributes_t& args, const tensor_args_t&) {
+        if (args.windows) {
+            return MaxPoolWindowsProgramFactory{};
+        }
         return MaxPoolCascadeProgramFactory{};
     }
     static void validate_on_program_cache_miss(const operation_attributes_t& args, const tensor_args_t& tensors);

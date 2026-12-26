@@ -4,6 +4,9 @@
 
 #include "ttnn/operations/pool/generic/device/max_pool_cascade_device_operation.hpp"
 
+#include <cstdlib>
+#include <string_view>
+
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include "ttnn/tensor/tensor_ops.hpp"
 
@@ -80,6 +83,10 @@ ttnn::Tensor max_pool2d_cascade(
     if (output_tensor.has_value()) {
         p.output_mem_config = output_tensor->memory_config();
     }
+    const char* env = std::getenv("TT_MAX_POOL_WINDOWS");
+    const bool is_valid = p.num_pools > 0 && p.kernel > 0;
+    p.windows = (env == nullptr || std::string_view(env) != "0") && is_valid &&
+                max_pool_windows_at_once(p, input_tensor.device()) > 0;
     return ttnn::device_operation::launch<MaxPoolCascadeOperation>(
         p, MaxPoolCascadeInputs{.input = input_tensor, .output = output_tensor});
 }

@@ -7,6 +7,14 @@ import torch
 import ttnn
 
 
+@pytest.fixture(autouse=True, params=["windows", "cascade"])
+def program(request, monkeypatch):
+    """With GMPOOL straight from the input (where it can), and pool after pool."""
+    if request.param == "cascade":
+        monkeypatch.setenv("TT_MAX_POOL_WINDOWS", "0")
+    return request.param
+
+
 def _ref(x, n, h, w, c, k, pools):
     t = x.float().reshape(n, h, w, c).permute(0, 3, 1, 2)
     outs = []
@@ -36,6 +44,14 @@ def _run(device, n, h, w, c, k, pools):
         (2, 1, 9, 32, 5, 2),
         (2, 9, 1, 32, 5, 2),
         (1, 2, 2, 32, 9, 1),  # radius larger than the image
+        (1, 9, 14, 16, 31, 2),
+        (1, 10, 10, 16, 17, 1),
+        (1, 16, 16, 32, 7, 3),
+        (1, 17, 17, 32, 7, 3),  # window too large for one block of SrcA
+        (1, 131, 6, 32, 5, 2),  # more lines than DST has room for
+        (2, 3, 160, 16, 3, 3),
+        (1, 128, 33, 16, 3, 2),
+        (1, 70, 70, 32, 5, 3),  # one pool after the other, for lack of L1
     ],
 )
 def test_max_pool2d_cascade(device, n, h, w, c, k, pools):
