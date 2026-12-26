@@ -5,9 +5,12 @@
 // Arguments of the three kernels of Conv2dFlatProgramFactory, and what they share to run several convs (steps) in one
 // program.
 //
-// Compile time: a header, then the configuration index of every step, then the configurations: steps that differ
+// A step is one conv, or several ones side by side that do not depend on each other: its parts, each on some of the
+// cores.
+//
+// Compile time: a header, then the configuration index of every part, then the configurations: parts that differ
 // only in runtime arguments (addresses, channel offsets, the core's share of the work) share one, and its code.
-// Runtime: PROGRAM_RT_ARGS words, then STEP_RT_ARGS words per step.
+// Runtime: PROGRAM_RT_ARGS words, then STEP_RT_ARGS words per step, about the core's part of it.
 //
 // All steps use the same circular buffer ids over one L1 region; at the start of a step every RISC points its own
 // view of them at the places the step's configuration gives.  That is safe because no RISC of any core still uses the
@@ -23,10 +26,11 @@ constexpr uint32_t NUM_CORES = get_compile_time_arg_val(2);          // of the p
 constexpr uint32_t WEIGHT_AREA_TILES = get_compile_time_arg_val(3);  // the most weights and bias of a step
 constexpr uint32_t ZERO_TILES = get_compile_time_arg_val(4);         // zeros at the end of the region
 constexpr uint32_t ACCESSOR_CT_ARGS = get_compile_time_arg_val(5);   // words of the (one) tensor accessor
-constexpr uint32_t ACCESSOR_CT_BASE = 6;                             // every tensor is a DRAM-interleaved bf16 TILE one
-constexpr uint32_t STEP_CT_BASE = ACCESSOR_CT_BASE + ACCESSOR_CT_ARGS;
-constexpr uint32_t STEP_CT_ARGS = 4;  // see run_steps
-constexpr uint32_t CONFIG_CT_BASE = STEP_CT_BASE + NUM_STEPS * STEP_CT_ARGS;
+constexpr uint32_t NUM_PARTS = get_compile_time_arg_val(6);          // of all steps
+constexpr uint32_t ACCESSOR_CT_BASE = 7;                             // every tensor is a DRAM-interleaved bf16 TILE one
+constexpr uint32_t PART_CT_BASE = ACCESSOR_CT_BASE + ACCESSOR_CT_ARGS;
+constexpr uint32_t PART_CT_ARGS = 5;  // see Part
+constexpr uint32_t CONFIG_CT_BASE = PART_CT_BASE + NUM_PARTS * PART_CT_ARGS;
 constexpr uint32_t FLAT_UPSAMPLE = 2;  // the KERNEL of an upsample step
 // Weights and bias of a step arrive while the step before it still runs: consecutive steps keep them in two areas in
 // turn, at the start of the region.
@@ -123,7 +127,7 @@ enum FlatProgramArg : uint32_t {
     ARG_ALL_Y1,
     PROGRAM_RT_ARGS
 };
-// Words of a step.  The compute kernel reads the first eight.
+// Words of a step.  The compute kernel reads the first nine.
 enum FlatStepArg : uint32_t {
     ARG_F0,  // first pixel of F (stride 1: may be negative, for zero rows above the image)
     ARG_V0,  // input tile rows [v0, v0 + nv) are read; IN_PLANES: rows of faces, 16 pixels
@@ -133,6 +137,7 @@ enum FlatStepArg : uint32_t {
     ARG_I0,  // stride 2: the images hold output rows [i0, i0 + in)
     ARG_IN,
     ARG_K0,           // first output tile column of this core
+    ARG_PART,         // which part of the step the core has: 0 is the first one
     ARG_READER_ROWS,  // of the nv rows, how many the reader reads; the writer reads the rest.  Stride 2 and IN_PLANES:
                       // how many pixels, of PairSpan
     ARG_IN_ADDR,
@@ -252,21 +257,41 @@ inline void set_up_circular_buffers(uint32_t region, uint32_t step) {
 #endif
 #endif
 
-// A step: its configuration, and the widths in tiles of the tensors it reads and writes.  Those are no part of the
-// configuration: the steps that differ in nothing else share their code.
-template <uint32_t STEP>
-struct Step {
-    static constexpr uint32_t BASE = STEP_CT_BASE + STEP * STEP_CT_ARGS;
-    using Cfg = Config<get_compile_time_arg_val(BASE)>;
-    static constexpr uint32_t SRC_WT = get_compile_time_arg_val(BASE + 1);
-    static constexpr uint32_t RES_WT = get_compile_time_arg_val(BASE + 2);
-    static constexpr uint32_t DST_WT = get_compile_time_arg_val(BASE + 3);
+// A part of a step: its configuration, and the widths in tiles of the tensors it reads and writes.  Those are no part
+// of the configuration: the parts that differ in nothing else share their code.
+template <uint32_t PART>
+struct Part {
+    static constexpr uint32_t BASE = PART_CT_BASE + PART * PART_CT_ARGS;
+    using Cfg = Config<get_compile_time_arg_val(BASE + 1)>;
+    static constexpr uint32_t SRC_WT = get_compile_time_arg_val(BASE + 2);
+    static constexpr uint32_t RES_WT = get_compile_time_arg_val(BASE + 3);
+    static constexpr uint32_t DST_WT = get_compile_time_arg_val(BASE + 4);
 };
+// The number of parts of the steps before STEP.
+template <uint32_t STEP>
+constexpr uint32_t parts_before() {
+    return []<uint32_t... P>(std::integer_sequence<uint32_t, P...>) {
+        return (uint32_t{get_compile_time_arg_val(PART_CT_BASE + P * PART_CT_ARGS) < STEP} + ...);
+    }(std::make_integer_sequence<uint32_t, NUM_PARTS>{});
+}
 
-// run<Step<s>>(s) for every step.
-template <typename Kernel>
-FORCE_INLINE void run_steps(Kernel& kernel) {
+// f<Part<p>>() for the part p of the step that this core has.
+template <uint32_t STEP, typename F>
+FORCE_INLINE void with_part(F&& f) {
+    constexpr uint32_t FIRST = parts_before<STEP>(), PARTS = parts_before<STEP + 1>() - FIRST;
+    if constexpr (PARTS == 1) {
+        f.template operator()<Part<FIRST>>();
+    } else {
+        const uint32_t part = step_arg(STEP, ARG_PART);
+        [&]<uint32_t... P>(std::integer_sequence<uint32_t, P...>) {
+            ((part == P ? f.template operator()<Part<FIRST + P>>() : void()), ...);
+        }(std::make_integer_sequence<uint32_t, PARTS>{});
+    }
+}
+// f<s>() for every step s.
+template <typename F>
+FORCE_INLINE void for_each_step(F&& f) {
     [&]<uint32_t... S>(std::integer_sequence<uint32_t, S...>) {
-        (kernel.template run<Step<S>>(S), ...);
+        (f.template operator()<S>(), ...);
     }(std::make_integer_sequence<uint32_t, NUM_STEPS>{});
 }

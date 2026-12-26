@@ -121,17 +121,32 @@ void Conv2dFlatOperation::validate_on_program_cache_miss(
         "conv2d_flat: {} steps, but a program takes 1 to {}",
         args.steps.size(),
         CONV2D_FLAT_MAX_STEPS);
+    const auto address = [&](uint32_t tensor) { return tensors.tensors[tensor].buffer()->address(); };
+    const uint32_t grid_rows = tensors.tensors.front().device()->compute_with_storage_grid_size().y;
     std::optional<ttnn::operations::unary::UnaryWithParam> activation;
+    size_t begin = 0, before = 0;  // steps [begin, i) run beside step i, [before, begin) before it
     for (size_t i = 0; i < args.steps.size(); ++i) {
         const auto& step = args.steps[i];
         validate_flat_conv_step(step, tensors.tensors);
-        if (i > 0 && step.kernel != CONV2D_FLAT_UPSAMPLE) {
-            const auto address = [&](uint32_t tensor) { return tensors.tensors[tensor].buffer()->address(); };
-            const auto written = address(args.steps[i - 1].output);
+        if (!step.beside_previous) {
+            before = std::exchange(begin, i);
+        }
+        const uint32_t first_row =
+            step.beside_previous && i > 0 ? args.steps[i - 1].first_grid_row + args.steps[i - 1].grid_rows : 0;
+        TT_FATAL(
+            (i > 0 || !step.beside_previous) && step.first_grid_row == first_row &&
+                first_row + step.grid_rows <= grid_rows && (!step.beside_previous || step.grid_rows > 0),
+            "conv2d_flat: step {} is to run on grid rows [{}, + {})",
+            i,
+            step.first_grid_row,
+            step.grid_rows);
+        for (size_t j = before; j < i && step.kernel != CONV2D_FLAT_UPSAMPLE; ++j) {
+            const auto written = address(args.steps[j].output);
             TT_FATAL(
                 address(step.weights) != written && (!step.bias.has_value() || address(*step.bias) != written),
-                "conv2d_flat: the weights or bias of step {} are the output of the step before it",
-                i);
+                "conv2d_flat: the weights or bias of step {} are the output of step {}, the one before it",
+                i,
+                j);
         }
         if (step.activation.has_value()) {
             TT_FATAL(

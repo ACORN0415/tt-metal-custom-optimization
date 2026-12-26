@@ -1234,6 +1234,13 @@ uint32_t flat_tensor_index(const ttnn::Tensor& tensor) {
     return tensors.size() - 1;
 }
 
+// Bytes of a core's L1 for buffers, and of those the free ones.
+std::pair<uint64_t, uint64_t> flat_l1(MeshDevice* device) {
+    return {
+        device->allocator()->get_bank_size(tt::tt_metal::BufferType::L1),
+        ttnn::operations::core::available_program_l1_capacity(device)};
+}
+
 bool flat_steps_fit(const ttnn::prim::Conv2dFlatParams& params, const ttnn::prim::Conv2dFlatInputs& inputs) {
     auto* device = inputs.tensors.front().device();
     return params.steps.size() <= ttnn::prim::CONV2D_FLAT_MAX_STEPS &&
@@ -1252,36 +1259,54 @@ size_t launch_flat_steps(const ttnn::prim::Conv2dFlatParams& params, const ttnn:
     for (const auto& t : inputs.tensors) {
         specs.push_back(t.tensor_spec());
     }
-    auto first = params;
+    const auto [l1_size, l1_free] = flat_l1(inputs.tensors.front().device());
     std::vector<std::uint64_t> failed;
     uint32_t failed_code = std::numeric_limits<uint32_t>::max();
-    while (true) {
-        const size_t n = first.steps.size();
-        const uint32_t code = ttnn::prim::conv2d_flat_code(first, inputs);
-        const std::uint64_t key = ttsl::hash::hash_objects_with_default_seed(first, specs);
+    // Whether it ran.
+    auto launch = [&](const ttnn::prim::Conv2dFlatParams& program, bool last_resort) {
+        const uint32_t code = ttnn::prim::conv2d_flat_code(program, inputs);
+        const std::uint64_t key = ttsl::hash::hash_objects_with_default_seed(program, specs);
         const bool known = [&] {
             const std::lock_guard lock(mutex);
             return too_large.contains(key);
         }();
-        // Without a step that shares its code with another one the program is as large as before.
-        if (n == 1 || (!known && code < failed_code)) {
+        // With as many different steps as one that did not fit it is as large.
+        if (last_resort || (!known && code < failed_code)) {
             try {
-                ttnn::prim::conv2d_flat(first, inputs);
+                ttnn::prim::conv2d_flat(program, inputs);
                 const std::lock_guard lock(mutex);
                 too_large.insert(failed.begin(), failed.end());
-                return n;
+                return true;
             } catch (const std::exception& e) {
-                if (n == 1) {
+                if (last_resort) {
                     throw;
                 }
                 // Which limit it was differs between chips and builds; an error that is not about the size comes back
                 // from the convs one by one.
-                log_debug(tt::LogOp, "conv2d sequence: {} convs do not run as one program: {}", n, e.what());
+                log_debug(
+                    tt::LogOp,
+                    "conv2d sequence: {} convs do not run as one program: {}",
+                    program.steps.size(),
+                    e.what());
                 failed.push_back(key);
                 failed_code = code;
             }
         } else if (known) {
             failed_code = std::min(failed_code, code);
+        }
+        return false;
+    };
+    auto first = params;
+    while (true) {
+        const size_t n = first.steps.size();
+        // Side by side they share less code, and the program may be too large for that.
+        ttnn::prim::Conv2dFlatParams scheduled{
+            .steps = ttnn::prim::conv2d_flat_schedule(first, inputs, l1_size, l1_free),
+            .compute_kernel_config = first.compute_kernel_config};
+        const bool side_by_side = std::any_of(
+            scheduled.steps.begin(), scheduled.steps.end(), [](const auto& step) { return step.beside_previous; });
+        if ((side_by_side && flat_steps_fit(scheduled, inputs) && launch(scheduled, false)) || launch(first, n == 1)) {
+            return n;
         }
         first.steps.pop_back();
     }
@@ -1442,42 +1467,25 @@ bool try_upsample_flat(
         return false;
     }
     auto* device = input.device();
-    const auto layout = ttnn::prim::conv2d_flat_layout(
-        device->compute_with_storage_grid_size(),
-        nhw[0] * nhw[1],  // the images need not be told apart
-        nhw[2],
-        ttnn::prim::CONV2D_FLAT_UPSAMPLE,
-        scale[0],
-        scale[1],
-        channels,
-        channels,
-        input_channel_offset,
-        /*has_residual=*/false,
-        /*groups=*/1,
-        /*chunk_rows=*/0,
-        /*fidelity_phases=*/0,
-        /*features=*/{});
+    ttnn::prim::Conv2dFlatStep step{
+        .input_height = nhw[0] * nhw[1],  // the images need not be told apart
+        .input_width = nhw[2],
+        .kernel = ttnn::prim::CONV2D_FLAT_UPSAMPLE,
+        .stride = scale[0],
+        .scale_w = scale[1],
+        .in_channels = channels,
+        .out_channels = channels,
+        .input_channel_offset = input_channel_offset,
+        .output_channel_offset = output_channel_offset};
+    const auto layout = ttnn::prim::conv2d_flat_layout(device->compute_with_storage_grid_size(), step, /*features=*/{});
     if (layout.l1_bytes > std::min<uint64_t>(
                               device->allocator()->get_bank_size(tt::tt_metal::BufferType::L1) * 3 / 4,
                               ttnn::operations::core::available_program_l1_capacity(device))) {
         return false;
     }
     label_flat_output(output, {input});
-    run_flat_step(
-        ttnn::prim::Conv2dFlatStep{
-            .input_height = nhw[0] * nhw[1],
-            .input_width = nhw[2],
-            .kernel = ttnn::prim::CONV2D_FLAT_UPSAMPLE,
-            .stride = scale[0],
-            .scale_w = scale[1],
-            .in_channels = channels,
-            .out_channels = channels,
-            .input_channel_offset = input_channel_offset,
-            .output_channel_offset = output_channel_offset,
-            .groups = 1,
-            .chunk_rows = layout.chunk_rows},
-        FlatStepTensors{.input = input, .weights = input, .output = output},
-        std::nullopt);
+    step.chunk_rows = layout.chunk_rows;
+    run_flat_step(std::move(step), FlatStepTensors{.input = input, .weights = input, .output = output}, std::nullopt);
     return true;
 }
 
@@ -1617,62 +1625,27 @@ std::optional<FlatConvResult> try_conv2d_flat(
     if (fp32_dest_acc_en || dst_full_sync_en) {
         return std::nullopt;
     }
-    // Choose the split that looks fastest on silicon among those that fit, and hold as many activation rows in L1 as
-    // fit.  Both from a fixed budget, 3/4 of L1 or else all of it, so that they do not depend on what else is
-    // allocated; only if the free L1 is even smaller, use shorter chunks, or in the end the other paths.
-    const uint64_t l1_free = ttnn::operations::core::available_program_l1_capacity(device);
-    const uint64_t l1_size = device->allocator()->get_bank_size(tt::tt_metal::BufferType::L1);
-    const CoreCoord grid = device->compute_with_storage_grid_size();
-    const uint32_t phases = math_fidelity == tt::tt_metal::MathFidelity::LoFi    ? 1
-                            : math_fidelity == tt::tt_metal::MathFidelity::HiFi2 ? 2
-                            : math_fidelity == tt::tt_metal::MathFidelity::HiFi3 ? 3
-                                                                                 : 4;
-    auto fitting_layout = [&](uint32_t channel_groups, uint64_t budget) {
-        auto layout = [&](uint32_t chunk_rows) {
-            return ttnn::prim::conv2d_flat_layout(
-                grid,
-                rows,
-                input_width,
-                k,
-                s,
-                /*scale_w=*/1,
-                in_channels,
-                out_channels,
-                input_channel_offset,
-                residual.has_value(),
-                channel_groups,
-                chunk_rows,
-                phases,
-                ttnn::prim::conv2d_flat_features(device->arch(), config.activation));
-        };
-        auto l = layout(0);
-        while (l.l1_bytes > budget && l.chunk_rows > 1) {
-            l = layout(tt::div_up(l.chunk_rows, 2));
-        }
-        return l.l1_bytes <= budget ? std::optional(l) : std::nullopt;
-    };
-    std::optional<ttnn::prim::Conv2dFlatLayout> best;
-    uint64_t best_cycles = 0;
-    for (const uint64_t budget : {l1_size * 3 / 4, l1_size}) {
-        if (best.has_value()) {
-            break;
-        }
-        for (const uint32_t channel_groups : ttnn::prim::conv2d_flat_group_counts(grid, out_channels)) {
-            auto l = fitting_layout(channel_groups, budget);
-            if (l.has_value()) {
-                const uint64_t cycles = ttnn::prim::conv2d_flat_cycles(*l, device->arch());
-                if (!best.has_value() || cycles < best_cycles) {
-                    best = std::move(l);
-                    best_cycles = cycles;
-                }
-            }
-        }
+    ttnn::prim::Conv2dFlatStep step{
+        .input_height = rows,
+        .input_width = input_width,
+        .kernel = k,
+        .stride = s,
+        .in_channels = in_channels,
+        .out_channels = out_channels,
+        .input_channel_offset = input_channel_offset,
+        .residual_channel_offset = residual_channel_offset,
+        .output_channel_offset = output.has_value() ? output_channel_offset : 0,
+        .fidelity_phases = math_fidelity == tt::tt_metal::MathFidelity::LoFi    ? 1u
+                           : math_fidelity == tt::tt_metal::MathFidelity::HiFi2 ? 2u
+                           : math_fidelity == tt::tt_metal::MathFidelity::HiFi3 ? 3u
+                                                                                : 4u,
+        .activation = config.activation};
+    if (residual.has_value()) {
+        step.residual = 0;  // its index is not known yet
     }
-    if (best.has_value() && best->l1_bytes > l1_free) {
-        best = fitting_layout(best->groups, l1_free);
-    }
-    if (!best.has_value()) {
-        return std::nullopt;
+    const auto [l1_size, l1_free] = flat_l1(device);
+    if (!ttnn::prim::conv2d_flat_choose_layout(device, step, l1_size, l1_free).has_value()) {
+        return std::nullopt;  // the other paths take less L1
     }
 
     FlatConvResult r;
@@ -1707,20 +1680,7 @@ std::optional<FlatConvResult> try_conv2d_flat(
     }
     label_flat_output(r.output, operands);
     run_flat_step(
-        ttnn::prim::Conv2dFlatStep{
-            .input_height = rows,
-            .input_width = input_width,
-            .kernel = k,
-            .stride = s,
-            .in_channels = in_channels,
-            .out_channels = out_channels,
-            .input_channel_offset = input_channel_offset,
-            .residual_channel_offset = residual_channel_offset,
-            .output_channel_offset = output.has_value() ? output_channel_offset : 0,
-            .groups = best->groups,
-            .chunk_rows = best->chunk_rows,
-            .fidelity_phases = phases,
-            .activation = config.activation},
+        std::move(step),
         FlatStepTensors{
             .input = input,
             .weights = r.weights,

@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <optional>
 #include <variant>
 #include <vector>
@@ -18,6 +19,8 @@ namespace ttnn::prim {
 
 // One or more convs ("steps"), run one after the other by a single program.  A step may read what earlier ones wrote,
 // except that its weights and bias, which are read while the step before it runs, must not be that one's output.
+// Or some of them side by side, each on some rows of the grid (Conv2dFlatStep::beside_previous): those must not depend
+// on each other.
 //
 // A step is a 1x1 conv2d, or a 3x3 one with padding 1, stride 1 or 2 (even H, W) and a single image (1x1: H * W may
 // span several), bf16 DRAM-interleaved TILE to DRAM-interleaved TILE, without sharding, halo exchange or per-pixel
@@ -43,6 +46,10 @@ struct Conv2dFlatStep {
     uint32_t groups = 1;                   // channel groups (Conv2dFlatLayout::groups)
     uint32_t chunk_rows = 0;               // output tile rows whose activations are held in L1 at a time
     uint32_t fidelity_phases = 4;          // of the compute config; for conv2d_flat_layout()
+    // Runs at the same time as the step before it, on other cores: grid rows [first_grid_row, + grid_rows).
+    bool beside_previous = false;
+    uint32_t first_grid_row = 0;
+    uint32_t grid_rows = 0;  // 0: all
     std::optional<ttnn::operations::unary::UnaryWithParam> activation;
     // Indices into Conv2dFlatInputs::tensors.
     uint32_t input = 0;
@@ -66,11 +73,11 @@ struct Conv2dFlatInputs {
     std::vector<Tensor> tensors;  // each tensor of the steps once
 };
 
-// Limits of a program: runtime arguments (23 words per step; a kernel may have 4096, and they take room in the kernel
+// Limits of a program: runtime arguments (24 words per step; a kernel may have 4096, and they take room in the kernel
 // config buffer, too), and kernels that fit in that buffer.  Steps that differ only in tensors, their widths, channel
 // offsets of whole tiles and the like share their code; every other one adds up to 13 KB (3x3) or 6 KB (1x1), usually
-// less: here 2 units or 1.  A YOLO C2f block takes 6, or 4 without a residual.  11 units are tried in the usual 69 KB; a
-// device opened with a smaller worker_l1_size has a larger buffer.  If the kernels do not fit after all, ttnn::conv2d
+// less: here 2 units or 1.  A YOLO C2f block takes 6, or 4 without a residual.  11 units are tried in the usual 69 KB;
+// a device opened with a smaller worker_l1_size has a larger buffer.  If the kernels do not fit after all, ttnn::conv2d
 // leaves steps to the next program.
 constexpr uint32_t CONV2D_FLAT_MAX_STEPS = 48;
 uint32_t conv2d_flat_max_code(tt::tt_metal::distributed::MeshDevice* device);
@@ -97,7 +104,6 @@ Conv2dFlatFeatures conv2d_flat_features(
 // How the work is split, and the L1 it takes.
 struct Conv2dFlatLayout {
     struct Core {
-        CoreCoord coord;
         uint32_t group = 0;     // output tile columns [group * cols, + cols)
         uint32_t index = 0;     // within the group
         int32_t f0 = 0;         // the FlatGeometry of flat_conv_common.hpp
@@ -107,7 +113,7 @@ struct Conv2dFlatLayout {
         // The output tile rows [first / 2, end / 2 rounded up).
         uint32_t tile_rows() const { return (end + 1) / 2 - first / 2; }
     };
-    std::vector<Core> cores;
+    std::vector<Core> cores;  // of the step's grid rows, row by row
     uint32_t groups = 1, group_grid_rows = 1, group_cores = 1;
     uint32_t ct = 0;             // activation width in tiles, over the whole (tile-aligned) input window
     uint32_t cols = 0;           // output tile columns per core
@@ -124,26 +130,28 @@ struct Conv2dFlatLayout {
     uint32_t cb_bias_tiles = 0, cb_residual_tiles = 0, cb_out_tiles = 0;
     uint64_t l1_bytes = 0;
 };
-Conv2dFlatLayout conv2d_flat_layout(
-    CoreCoord grid,
-    uint32_t input_height,
-    uint32_t input_width,
-    uint32_t kernel,
-    uint32_t stride,
-    uint32_t scale_w,
-    uint32_t in_channels,
-    uint32_t out_channels,
-    uint32_t input_channel_offset,
-    bool has_residual,
-    uint32_t groups,
-    uint32_t chunk_rows,  // 0: all rows of a core
-    uint32_t fidelity_phases,
-    Conv2dFlatFeatures features);
-// The numbers of channel groups the grid and the output allow (always 1).
-std::vector<uint32_t> conv2d_flat_group_counts(CoreCoord grid, uint32_t out_channels);
+// Of the step's tensors only whether there is a residual matters.  chunk_rows 0: all rows of a core.
+Conv2dFlatLayout conv2d_flat_layout(CoreCoord grid, const Conv2dFlatStep& step, Conv2dFlatFeatures features);
 // A rough cycle count on silicon, for choosing between layouts: every group reads the whole input, but more groups
 // leave fewer multiplications per core.
-uint64_t conv2d_flat_cycles(const Conv2dFlatLayout& layout, tt::ARCH arch);
+struct Conv2dFlatCycles {
+    uint64_t dram = 0;  // to read the input, all cores together, at the most the DRAM can do
+    uint64_t core = 0;  // the busiest core, to read its part of it
+    uint64_t multiply = 0;
+    uint64_t total() const { return std::max(dram, core) + multiply; }
+};
+Conv2dFlatCycles conv2d_flat_cycles(const Conv2dFlatLayout& layout, tt::ARCH arch);
+// Sets the groups and chunk_rows of a conv to those that look fastest on silicon among those that fit, and returns the
+// layout; none if nothing does.  They hold as many activation rows in L1 as fit.  Both from a fixed budget, 3/4 of L1
+// or else all of it, so that they do not depend on what else is allocated; only if the free L1 is even smaller, use
+// shorter chunks.
+std::optional<Conv2dFlatLayout> conv2d_flat_choose_layout(
+    tt::tt_metal::distributed::MeshDevice* device, Conv2dFlatStep& step, uint64_t l1_size, uint64_t l1_free);
+
+// The steps of a program, in an order and on cores that let those run side by side that do not depend on each other,
+// where that looks faster (conv2d_flat_schedule.cpp).
+std::vector<Conv2dFlatStep> conv2d_flat_schedule(
+    const Conv2dFlatParams& params, const Conv2dFlatInputs& tensors, uint64_t l1_size, uint64_t l1_free);
 
 // [1, 9, C, K] ([1, 1, C, K] for a 1x1 conv, as a matmul would take them), or [9, 1, C, K] when the input window starts in the middle of a tile; C is the width of the
 // tile-aligned input window (the channels outside the window have zero weights).

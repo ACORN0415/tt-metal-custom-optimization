@@ -771,6 +771,82 @@ def test_sequence_of_different_convs(device):
             assert torch.equal(a, ttnn.to_torch(b))
 
 
+def _detection_head(device, sizes, fidelity):
+    # Per image two chains of convs, which write into one output: chains and images do not depend on each other.
+    chains = [
+        [
+            (Conv(device, h, h, c, k), Conv(device, h, h, k, k), Conv(device, h, h, k, out, activation=None, kernel=1))
+            for k, out in ((64, 64), (80, 80))
+        ]
+        for h, c in sizes
+    ]
+    config = ttnn.init_device_compute_kernel_config(device.arch(), math_fidelity=fidelity)
+
+    def run(inputs):
+        outputs = []
+        for x, pair in zip(inputs, chains):
+            y = ttnn.allocate_tensor_on_device(
+                ttnn.Shape([1, 1, x.shape[2], 144]), ttnn.bfloat16, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG
+            )
+            for i, (first, second, last) in enumerate(pair):
+                z = second(first(x, compute_config=config), compute_config=config)
+                last(z, output_tensor=y, output_channel_offset=64 * i, compute_config=config)
+            outputs.append(y)
+        return outputs
+
+    return run
+
+
+@pytest.mark.parametrize("fidelity", [ttnn.MathFidelity.LoFi, ttnn.MathFidelity.HiFi2])
+@pytest.mark.parametrize("sizes", [[(20, 64), (10, 128)], [(14, 32), (12, 48), (7, 64)], [(3, 256), (40, 32)]])
+def test_sequence_side_by_side(device, monkeypatch, sizes, fidelity):
+    torch.manual_seed(0)
+    head = _detection_head(device, sizes, fidelity)
+    inputs = [_to_device(torch.randn(1, 1, h * h, c), device) for h, c in sizes]
+    expected = [ttnn.to_torch(y) for y in head(inputs)]
+    for mode in ("0", "1", "always", "always"):
+        monkeypatch.setenv("TT_CONV_FLAT_SIDE_BY_SIDE", mode)
+        with ttnn.conv2d_sequence():
+            outputs = head(inputs)
+        for a, b in zip(expected, outputs):
+            assert torch.equal(a, ttnn.to_torch(b))
+
+
+@pytest.mark.parametrize("mode", ["1", "always"])
+def test_sequence_side_by_side_keeps_the_order(device, monkeypatch, mode):
+    # Convs that write what an earlier one reads, or the same channels, or read what an earlier one wrote.
+    torch.manual_seed(0)
+    h = 10
+    convs = [Conv(device, h, h, 32, 32, kernel=1 + 2 * (i % 2)) for i in range(8)]
+    data = torch.randn(1, 1, h * h, 160)
+
+    def run():
+        x, y = _to_device(data, device), _to_device(data, device)
+        convs[0](x, input_channel_offset=0, output_tensor=y, output_channel_offset=32)
+        convs[1](x, input_channel_offset=32, output_tensor=x, output_channel_offset=0)  # what the first one reads
+        convs[2](x, input_channel_offset=64, output_tensor=y, output_channel_offset=32)  # where the first one writes
+        convs[3](x, input_channel_offset=0, output_tensor=y, output_channel_offset=64)  # what the second one wrote
+        convs[4](y, input_channel_offset=96, output_tensor=x, output_channel_offset=96)
+        convs[5](y, input_channel_offset=128, output_tensor=y, output_channel_offset=96)  # what the fifth one reads
+        convs[6](
+            x,
+            input_channel_offset=128,
+            residual_tensor=y,
+            residual_channel_offset=96,
+            output_tensor=y,
+            output_channel_offset=0,
+        )
+        convs[7](x, input_channel_offset=96, output_tensor=y, output_channel_offset=128)
+        return x, y
+
+    expected = [ttnn.to_torch(t) for t in run()]
+    monkeypatch.setenv("TT_CONV_FLAT_SIDE_BY_SIDE", mode)
+    with ttnn.conv2d_sequence():
+        outputs = run()
+    for a, b in zip(expected, outputs):
+        assert torch.equal(a, ttnn.to_torch(b))
+
+
 def test_sequence_order_with_other_operations(device):
     # Other operations, reads, writes and deallocation inside a sequence see the convs before them, and those after.
     torch.manual_seed(0)

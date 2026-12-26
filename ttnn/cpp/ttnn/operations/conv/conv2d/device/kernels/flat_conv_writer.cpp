@@ -276,17 +276,17 @@ private:
 
 void kernel_main() {
     Writer writer;
-    writer.send_weights<Step<0>::Cfg>(0);
-    [&]<uint32_t... S>(std::integer_sequence<uint32_t, S...>) {
-        auto run = [&]<uint32_t STEP>() {
-            using Cfg = typename Step<STEP>::Cfg;
-            writer.begin<Cfg>(STEP, Step<STEP>::SRC_WT);
-            if constexpr (STEP + 1 < NUM_STEPS) {
-                writer.send_weights<typename Step<STEP + 1>::Cfg>(STEP + 1);
-            }
-            writer.end<Cfg>(STEP, Step<STEP>::DST_WT);
-        };
-        (run.template operator()<S>(), ...);
-    }(std::make_integer_sequence<uint32_t, NUM_STEPS>{});
+    with_part<0>([&]<typename Part>() __attribute__((always_inline)) { writer.send_weights<typename Part::Cfg>(0); });
+    for_each_step([&]<uint32_t STEP>() __attribute__((always_inline)) {
+        with_part<STEP>([&]<typename Part>()
+                            __attribute__((always_inline)) { writer.begin<typename Part::Cfg>(STEP, Part::SRC_WT); });
+        if constexpr (STEP + 1 < NUM_STEPS) {
+            with_part<STEP + 1>([&]<typename Part>() __attribute__((always_inline)) {
+                writer.send_weights<typename Part::Cfg>(STEP + 1);
+            });
+        }
+        with_part<STEP>([&]<typename Part>()
+                            __attribute__((always_inline)) { writer.end<typename Part::Cfg>(STEP, Part::DST_WT); });
+    });
     noc_async_atomic_barrier();
 }

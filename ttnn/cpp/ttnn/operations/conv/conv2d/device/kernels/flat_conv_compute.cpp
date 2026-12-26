@@ -34,9 +34,9 @@ struct Compute {
     uint32_t out_rows = 0;
     uint32_t pack_run = 0;  // tiles per run of the packer's MOP; 0: not known
 
-    template <typename Step>
+    template <typename Part>
     FORCE_INLINE void run(uint32_t step) {
-        run_step<typename Step::Cfg>(step);
+        run_step<typename Part::Cfg>(step);
     }
 
 private:
@@ -819,7 +819,9 @@ void kernel_main() {
     SFPU_OP_INIT_ACTIVATION
 #endif
     Compute compute;
-    run_steps(compute);
+    for_each_step([&]<uint32_t STEP>() __attribute__((always_inline)) {
+        with_part<STEP>([&]<typename Part>() __attribute__((always_inline)) { compute.run<Part>(STEP); });
+    });
 #ifdef FLAT_SILU
     PACK((flat_silu::restore_constants()));
 #endif

@@ -11,9 +11,9 @@
 struct Reader {
     const FlatRegion region;
 
-    template <typename Step>
+    template <typename Part>
     FORCE_INLINE void run(uint32_t step) {
-        run_step<typename Step::Cfg>(step, Step::SRC_WT, Step::RES_WT);
+        run_step<typename Part::Cfg>(step, Part::SRC_WT, Part::RES_WT);
         if (ZERO_TILES > 0 && step == 0) {
             make_own_zeros(region.zeros());
         }
@@ -255,5 +255,7 @@ private:
 
 void kernel_main() {
     Reader reader;
-    run_steps(reader);
+    for_each_step([&]<uint32_t STEP>() __attribute__((always_inline)) {
+        with_part<STEP>([&]<typename Part>() __attribute__((always_inline)) { reader.run<Part>(STEP); });
+    });
 }

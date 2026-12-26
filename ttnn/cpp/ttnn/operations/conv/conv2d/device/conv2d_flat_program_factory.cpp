@@ -30,7 +30,7 @@ constexpr uint32_t FLAT_TILE_BYTES = 2048;
 constexpr uint32_t FLAT_DST_TILES = 8;
 constexpr uint32_t FLAT_FACE_BYTES = 512;
 constexpr uint32_t FLAT_MAX_WEIGHT_SLICES = 8;  // MAX_WEIGHT_SLICES in kernels/flat_conv_common.hpp
-constexpr uint32_t FLAT_STEP_RT_ARGS = 23;      // FlatStepArg in kernels/flat_conv_args.hpp
+constexpr uint32_t FLAT_STEP_RT_ARGS = 24;      // FlatStepArg in kernels/flat_conv_args.hpp
 constexpr uint32_t FLAT_MOST_TILE_PITCH = 255;  // MOST_PITCH in kernels/flat_conv_planes.hpp
 
 // kernels/flat_conv_silu.hpp instead of the LLK's SiLU.  TT_CONV_FLAT_SILU=0 turns it off.
@@ -141,24 +141,17 @@ PairsRead pairs_read(const Conv2dFlatLayout::Core& c, uint32_t out_height, uint3
 }
 }  // namespace
 
-Conv2dFlatLayout conv2d_flat_layout(
-    CoreCoord grid,
-    uint32_t input_height,
-    uint32_t input_width,
-    uint32_t kernel,
-    uint32_t stride,
-    uint32_t scale_w,
-    uint32_t in_channels,
-    uint32_t out_channels,
-    uint32_t input_channel_offset,
-    bool has_residual,
-    uint32_t groups,
-    uint32_t chunk_rows,
-    uint32_t fidelity_phases,
-    Conv2dFlatFeatures features) {
+Conv2dFlatLayout conv2d_flat_layout(CoreCoord grid, const Conv2dFlatStep& step, Conv2dFlatFeatures features) {
+    if (step.grid_rows != 0) {
+        grid.y = step.grid_rows;
+    }
+    const uint32_t kernel = step.kernel, stride = step.stride, scale_w = step.scale_w, groups = step.groups;
+    const uint32_t in_channels = step.in_channels, out_channels = step.out_channels;
+    const uint32_t input_channel_offset = step.input_channel_offset;
+    const bool has_residual = step.residual.has_value();
     constexpr int32_t T = tt::constants::TILE_HEIGHT, FACE = tt::constants::FACE_HEIGHT;
     const bool upsample = kernel == CONV2D_FLAT_UPSAMPLE;
-    const int32_t H = input_height, W = input_width;
+    const int32_t H = step.input_height, W = step.input_width;
     const int32_t OH = upsample ? H * stride : H / stride, OW = upsample ? W * scale_w : W / stride;
     const uint32_t in_tile_rows = tt::div_up(H * W, T);
     const uint32_t kt = tt::div_up(out_channels, tt::constants::TILE_WIDTH);
@@ -181,7 +174,7 @@ Conv2dFlatLayout conv2d_flat_layout(
         out_face_rows = tt::round_up(out_face_rows, 2);
     }
     l.rows = tt::div_up(l.face_rows, 2);
-    l.chunk_rows = chunk_rows == 0 ? l.rows : std::min(chunk_rows, l.rows);
+    l.chunk_rows = step.chunk_rows == 0 ? l.rows : std::min(step.chunk_rows, l.rows);
     // The residual tiles of a chunk are read, row by row, to where the packer will write.
     l.residual_in_output = has_residual && features.packer_residual;
     const bool packer_activation = features.packer_activation && (!has_residual || l.residual_in_output);
@@ -213,7 +206,7 @@ Conv2dFlatLayout conv2d_flat_layout(
                 w,
                 kernel * kernel * in_halves,
                 core_out_halves,
-                fidelity_phases,
+                step.fidelity_phases,
                 packer_activation ? tt::div_up(out_halves, l.groups) : 0);
             if (clks < l.multiply_clks) {
                 l.multiply_clks = clks;
@@ -227,7 +220,6 @@ Conv2dFlatLayout conv2d_flat_layout(
     for (uint32_t g = 0; g < l.groups; ++g) {
         for (uint32_t i = 0; i < l.group_cores; ++i) {
             Conv2dFlatLayout::Core c;
-            c.coord = CoreCoord(i % grid.x, g * l.group_grid_rows + i / grid.x);
             c.group = g;
             c.index = i;
             if (i * l.face_rows < out_face_rows) {
@@ -322,21 +314,7 @@ Conv2dFlatLayout conv2d_flat_layout(
     if (kernel == 3 && !l.in_planes && l.face_rows % 2 != 0) {
         // Too much for the counters of the unpacker.  The tilizer makes whole tiles.
         features.planes = false;
-        return conv2d_flat_layout(
-            grid,
-            input_height,
-            input_width,
-            kernel,
-            stride,
-            scale_w,
-            in_channels,
-            out_channels,
-            input_channel_offset,
-            has_residual,
-            groups,
-            chunk_rows,
-            fidelity_phases,
-            features);
+        return conv2d_flat_layout(grid, step, features);
     }
     l.cb_out_tiles = l.chunk_rows * l.cols;
     l.cb_ready_tiles = kernel == 1 ? 0 : 1;
@@ -346,17 +324,6 @@ Conv2dFlatLayout conv2d_flat_layout(
                  (l.cb_src_tiles + l.cb_f_tiles + 2 * l.cb_ready_tiles + l.cb_act_tiles + l.cb_weights_tiles +
                   l.cb_bias_tiles + l.cb_residual_tiles + l.cb_out_tiles);
     return l;
-}
-
-std::vector<uint32_t> conv2d_flat_group_counts(CoreCoord grid, uint32_t out_channels) {
-    const uint32_t kt = tt::div_up(out_channels, tt::constants::TILE_WIDTH);
-    std::vector<uint32_t> counts;
-    for (uint32_t groups = 1; groups <= std::min<uint32_t>(grid.y, kt); ++groups) {
-        if (kt % groups == 0) {
-            counts.push_back(groups);
-        }
-    }
-    return counts;
 }
 
 Conv2dFlatFeatures conv2d_flat_features(
@@ -370,7 +337,7 @@ Conv2dFlatFeatures conv2d_flat_features(
         .half_rows = split_tile_rows(arch)};
 }
 
-uint64_t conv2d_flat_cycles(const Conv2dFlatLayout& l, tt::ARCH arch) {
+Conv2dFlatCycles conv2d_flat_cycles(const Conv2dFlatLayout& l, tt::ARCH arch) {
     // Peak DRAM bytes per clock of the chip, one tile through a core's NoC port, one DRAM round trip.
     const uint64_t dram_bytes_per_clk = arch == tt::ARCH::BLACKHOLE ? 380 : 288;
     constexpr uint64_t TILE_CLKS = 32, ROUND_TRIP_CLKS = 700, READ_ROWS = 4;
@@ -380,10 +347,56 @@ uint64_t conv2d_flat_cycles(const Conv2dFlatLayout& l, tt::ARCH arch) {
         rows_read += tile_rows;
         most_rows_read = std::max<uint64_t>(most_rows_read, tile_rows);
     }
-    const uint64_t read = std::max(
-        rows_read * l.ct * FLAT_TILE_BYTES / dram_bytes_per_clk,
-        tt::div_up(most_rows_read, READ_ROWS) * ROUND_TRIP_CLKS + most_rows_read * l.ct * TILE_CLKS);
-    return read + l.multiply_clks;
+    return {
+        .dram = rows_read * l.ct * FLAT_TILE_BYTES / dram_bytes_per_clk,
+        .core = tt::div_up(most_rows_read, READ_ROWS) * ROUND_TRIP_CLKS + most_rows_read * l.ct * TILE_CLKS,
+        .multiply = l.multiply_clks};
+}
+
+std::optional<Conv2dFlatLayout> conv2d_flat_choose_layout(
+    tt::tt_metal::distributed::MeshDevice* device, Conv2dFlatStep& step, uint64_t l1_size, uint64_t l1_free) {
+    const CoreCoord grid = device->compute_with_storage_grid_size();
+    const auto features = conv2d_flat_features(device->arch(), step.activation);
+    auto fitting_layout = [&](uint32_t groups, uint64_t budget) {
+        step.groups = groups;
+        step.chunk_rows = 0;
+        auto l = conv2d_flat_layout(grid, step, features);
+        while (l.l1_bytes > budget && l.chunk_rows > 1) {
+            step.chunk_rows = tt::div_up(l.chunk_rows, 2);
+            l = conv2d_flat_layout(grid, step, features);
+        }
+        return l.l1_bytes <= budget ? std::optional(l) : std::nullopt;
+    };
+    const uint32_t kt = tt::div_up(step.out_channels, tt::constants::TILE_WIDTH);
+    const uint32_t grid_rows = step.grid_rows != 0 ? step.grid_rows : grid.y;
+    std::optional<Conv2dFlatLayout> best;
+    uint64_t best_cycles = 0;
+    for (const uint64_t budget : {l1_size * 3 / 4, l1_size}) {
+        for (uint32_t groups = 1; groups <= std::min(grid_rows, kt); ++groups) {
+            if (kt % groups != 0) {
+                continue;
+            }
+            auto l = fitting_layout(groups, budget);
+            if (l.has_value()) {
+                const uint64_t cycles = conv2d_flat_cycles(*l, device->arch()).total();
+                if (!best.has_value() || cycles < best_cycles) {
+                    best = std::move(l);
+                    best_cycles = cycles;
+                }
+            }
+        }
+        if (best.has_value()) {
+            break;
+        }
+    }
+    if (best.has_value() && best->l1_bytes > l1_free) {
+        best = fitting_layout(best->groups, l1_free);
+    }
+    if (best.has_value()) {
+        step.groups = best->groups;
+        step.chunk_rows = best->chunk_rows;
+    }
+    return best;
 }
 
 namespace {
@@ -392,20 +405,7 @@ constexpr uint32_t NUM_FLAT_CBS = 9;  // FlatCb in kernels/flat_conv_args.hpp
 Conv2dFlatLayout layout_of(const Conv2dFlatStep& step, const Tensor& input) {
     const auto* device = input.device();
     return conv2d_flat_layout(
-        device->compute_with_storage_grid_size(),
-        step.input_height,
-        step.input_width,
-        step.kernel,
-        step.stride,
-        step.scale_w,
-        step.in_channels,
-        step.out_channels,
-        step.input_channel_offset,
-        step.residual.has_value(),
-        step.groups,
-        step.chunk_rows,
-        step.fidelity_phases,
-        conv2d_flat_features(device->arch(), step.activation));
+        device->compute_with_storage_grid_size(), step, conv2d_flat_features(device->arch(), step.activation));
 }
 
 // The same for a step whose activations are multiplied from planes: of its rows of faces those of whole tiles, so that
@@ -559,19 +559,20 @@ struct FlatRegionSize {
 FlatRegionSize region_size(const std::vector<Conv2dFlatStep>& steps, const std::vector<Conv2dFlatLayout>& layouts) {
     FlatRegionSize size;
     uint64_t others = 0;
+    bool first_step = true;
     for (size_t s = 0; s < steps.size(); ++s) {
+        first_step = first_step && (s == 0 || steps[s].beside_previous);
         const auto& l = layouts[s];
         const uint32_t w = l.cb_weights_tiles + l.cb_bias_tiles;
         size.weight_area_tiles = std::max(size.weight_area_tiles, w);
         others = std::max(others, l.l1_bytes - uint64_t{w} * FLAT_TILE_BYTES);
-        if (s > 0 && steps[s].kernel != 1) {
+        if (!first_step && steps[s].kernel != 1) {
             // At most a row and two pixels at a time (flat_span, make_images_stride2); an upsample: under a tile row.
             const uint32_t sticks = steps[s].kernel == 3 ? steps[s].input_width + 2 : tt::constants::TILE_HEIGHT;
             size.zero_tiles = std::max(size.zero_tiles, tt::div_up(sticks * l.ct * 64, FLAT_TILE_BYTES));
         }
     }
-    size.bytes =
-        (uint64_t{steps.size() > 1 ? 2u : 1u} * size.weight_area_tiles + size.zero_tiles) * FLAT_TILE_BYTES + others;
+    size.bytes = (uint64_t{first_step ? 1u : 2u} * size.weight_area_tiles + size.zero_tiles) * FLAT_TILE_BYTES + others;
     return size;
 }
 }  // namespace
@@ -622,10 +623,16 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
     std::vector<Conv2dFlatLayout> layouts;
     std::vector<std::vector<uint32_t>> configs;
     std::vector<uint32_t> config_index;
+    // The steps as the kernels count them: args.steps[begin, end), side by side.
+    std::vector<std::pair<size_t, size_t>> kernel_steps;
     uint32_t grid_rows = 0;
     for (const auto& step : args.steps) {
+        if (!step.beside_previous) {
+            kernel_steps.emplace_back(layouts.size(), layouts.size());
+        }
+        ++kernel_steps.back().second;
         const auto& l = layouts.emplace_back(layout_of(step, tensors[step.input]));
-        grid_rows = std::max(grid_rows, l.groups * l.group_grid_rows);
+        grid_rows = std::max(grid_rows, step.first_grid_row + l.groups * l.group_grid_rows);
         auto config = config_of(step, l);
         const auto it = std::find(configs.begin(), configs.end(), config);
         config_index.push_back(it - configs.begin());
@@ -663,19 +670,22 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
     std::vector<uint32_t> accessor;
     TensorAccessorArgs(*tensors[0].buffer()).append_to(accessor);  // the same for every DRAM-interleaved tensor
     std::vector<uint32_t> compile_time_args = {
-        static_cast<uint32_t>(args.steps.size()),
+        static_cast<uint32_t>(kernel_steps.size()),
         static_cast<uint32_t>(configs.size()),
         num_cores,
         region.weight_area_tiles,
         region.zero_tiles,
-        static_cast<uint32_t>(accessor.size())};
+        static_cast<uint32_t>(accessor.size()),
+        static_cast<uint32_t>(args.steps.size())};
     compile_time_args.insert(compile_time_args.end(), accessor.begin(), accessor.end());
     auto width = [&](uint32_t tensor) -> uint32_t { return tensors[tensor].padded_shape()[-1] / TW; };
-    for (size_t s = 0; s < args.steps.size(); ++s) {  // Step in kernels/flat_conv_args.hpp
-        const auto& step = args.steps[s];
-        compile_time_args.insert(
-            compile_time_args.end(),
-            {config_index[s], width(step.input), step.residual ? width(*step.residual) : 0, width(step.output)});
+    for (uint32_t k = 0; k < kernel_steps.size(); ++k) {
+        for (size_t s = kernel_steps[k].first; s < kernel_steps[k].second; ++s) {  // Part in kernels/flat_conv_args.hpp
+            const auto& step = args.steps[s];
+            compile_time_args.insert(
+                compile_time_args.end(),
+                {k, config_index[s], width(step.input), step.residual ? width(*step.residual) : 0, width(step.output)});
+        }
     }
     for (const auto& config : configs) {
         compile_time_args.insert(compile_time_args.end(), config.begin(), config.end());
@@ -739,12 +749,19 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
             uint32_t{i == 0}, static_cast<uint32_t>(first_core.x), static_cast<uint32_t>(first_core.y)};
         rt.insert(rt.end(), everyone.begin(), everyone.end());
         std::vector<uint32_t> compute_rt(rt.size(), 0);
-        for (size_t s = 0; s < args.steps.size(); ++s) {
+        for (size_t k = 0; k < kernel_steps.size(); ++k) {
+            const auto [begin, end] = kernel_steps[k];
+            size_t s = end - 1;  // the part on this row of the grid
+            while (s > begin && args.steps[s].first_grid_row > coord.y) {
+                --s;
+            }
             const auto& step = args.steps[s];
             const auto& l = layouts[s];
+            const size_t core = i - step.first_grid_row * grid.x;
             // Cores the step has no use for only take part in the barrier.
-            const auto c = i < l.cores.size() ? l.cores[i] : Conv2dFlatLayout::Core{.index = FLAT_MAX_WEIGHT_SLICES};
-            const std::array<uint32_t, 9> work = {
+            const auto c =
+                core < l.cores.size() ? l.cores[core] : Conv2dFlatLayout::Core{.index = FLAT_MAX_WEIGHT_SLICES};
+            const std::array<uint32_t, 10> work = {
                 static_cast<uint32_t>(c.f0),
                 c.v0,
                 c.nv,
@@ -753,7 +770,8 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
                 static_cast<uint32_t>(c.i0),
                 c.in,
                 c.group * l.cols,
-                reader_rows(step, l, c, s == 0 && c.index < weight_slices(step, l))};
+                static_cast<uint32_t>(s - begin),
+                reader_rows(step, l, c, k == 0 && c.index < weight_slices(step, l))};
             rt.insert(rt.end(), work.begin(), work.end());
             compute_rt.insert(compute_rt.end(), work.begin(), work.end());
             compute_rt.resize(rt.size() - work.size() + FLAT_STEP_RT_ARGS, 0);
@@ -767,7 +785,7 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
             rt.emplace_back(step.output_channel_offset / TW);
             rt.emplace_back(c.index);
             rt.emplace_back(l.group_cores - 1);
-            const auto group = rectangle(c.group * l.group_grid_rows, l.group_grid_rows);
+            const auto group = rectangle(step.first_grid_row + c.group * l.group_grid_rows, l.group_grid_rows);
             rt.insert(rt.end(), group.begin(), group.end());
         }
         reader.emplace_runtime_args(coord, rt);
