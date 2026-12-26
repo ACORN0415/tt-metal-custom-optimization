@@ -30,7 +30,6 @@ constexpr uint32_t FLAT_TILE_BYTES = 2048;
 constexpr uint32_t FLAT_DST_TILES = 8;
 constexpr uint32_t FLAT_FACE_BYTES = 512;
 constexpr uint32_t FLAT_MAX_WEIGHT_SLICES = 8;  // MAX_WEIGHT_SLICES in kernels/flat_conv_common.hpp
-constexpr uint32_t FLAT_STEP_RT_ARGS = 24;      // FlatStepArg in kernels/flat_conv_args.hpp
 constexpr uint32_t FLAT_MOST_TILE_PITCH = 255;  // MOST_PITCH in kernels/flat_conv_planes.hpp
 
 // kernels/flat_conv_silu.hpp instead of the LLK's SiLU.  TT_CONV_FLAT_SILU=0 turns it off.
@@ -64,40 +63,80 @@ bool split_tile_rows(tt::ARCH arch) {
     return arch == tt::ARCH::BLACKHOLE && (env == nullptr || std::string(env) != "0");
 }
 
-// Clocks of a core on silicon to multiply, activate and pack its output: `cols` tiles wide, `face_rows` rows of 16
-// pixels in rows of tiles of which the first or the last one may be a half, h x w tiles at a time (h less at the end of
-// a chunk).  DST is double-buffered: while the math engine multiplies a subblock, the pack thread works on the one
-// before it.  So small subblocks keep both of them busy sooner, but the unpackers have more to do: a weight tile for
-// every output tile if w >= h, else one for every h of them, and an activation tile for every w output tiles or for
-// every one. They read 64 bytes of L1 per clock together.  In tile halves (16 channels): in_halves of activations for
-// every output tile, out_halves per output row, and activation_halves of those for the pack thread to activate.
+// What there is to multiply for a step, in tile halves (16 channels): in_halves of activations for every output tile,
+// out_halves per output row of a core, and activation_halves of those for the pack thread to activate.
+struct Multiplication {
+    uint32_t in_halves, out_halves, activation_halves, fidelity_phases;
+};
+// Clocks of a core on silicon to multiply, activate and pack its output, `cols` tiles wide and the rows of faces
+// [first, end), in the order of its subblocks.  DST is double-buffered: while the math engine multiplies a subblock,
+// the pack thread works on the one before it.  So small subblocks keep both of them busy sooner, but the unpackers have
+// more to do: a weight tile for every output tile if w >= h, else one for every h of them, and an activation tile for
+// every w output tiles or for every one.  Together they read up to 80 bytes of L1 per clock.
 uint64_t multiply_clks(
-    uint32_t face_rows,
-    uint32_t chunk_rows,
-    uint32_t cols,
+    const Multiplication& work,
+    const Conv2dFlatLayout::Core& core,
     uint32_t h,
     uint32_t w,
-    uint32_t in_halves,
-    uint32_t out_halves,
-    uint32_t fidelity_phases,
-    uint32_t activation_halves) {
-    constexpr uint64_t UNPACK_CLKS = FLAT_TILE_BYTES / 64, PHASE_CLKS = 16, PACK_CLKS = 32;
-    // Per subblock: on the math thread, the bias, and setting up the math engine for it and back; on the pack thread,
-    // taking DST over and the output address.
-    constexpr uint64_t SUBBLOCK_CLKS = 150, SUBBLOCK_PACK_CLKS = 40;
-    const uint32_t rows = tt::div_up(face_rows, 2);
-    const uint64_t tiles = uint64_t{rows} * cols;
-    const uint64_t subblocks =
-        uint64_t{rows / chunk_rows * tt::div_up(chunk_rows, h) + tt::div_up(rows % chunk_rows, h)} * (cols / w);
-    const uint64_t weights = tiles * (w >= h ? UNPACK_CLKS : UNPACK_CLKS / h);
-    const uint64_t activations = uint64_t{face_rows} * cols * (w >= h ? UNPACK_CLKS / w : UNPACK_CLKS) / 2;
-    // A product of two halves takes a quarter of the MVMULs of two tiles.
-    const uint64_t math =
-        in_halves * std::max(face_rows * out_halves * PHASE_CLKS * fidelity_phases / 8, (weights + activations) / 2);
-    const uint64_t pack = tiles * PACK_CLKS + uint64_t{face_rows} * activation_halves * silu_half_clks() / 2;
-    return std::max(
-        math + subblocks * SUBBLOCK_CLKS + pack / subblocks + SUBBLOCK_PACK_CLKS,
-        h * w * math / tiles + SUBBLOCK_CLKS + pack + subblocks * SUBBLOCK_PACK_CLKS);
+    uint32_t chunk_rows,
+    uint32_t cols) {
+    constexpr uint64_t UNPACK_BYTES = 80, PHASE_CLKS = 16, PACK_CLKS = 32;
+    // Per subblock: on the math thread, setting up the math engine for the bias and back, and for every tile the bias;
+    // on the pack thread, taking DST over and the output address.
+    constexpr uint64_t SUBBLOCK_CLKS = 80, BIAS_CLKS = 24, SUBBLOCK_PACK_CLKS = 40;
+    const uint32_t rows = core.tile_rows(), t0 = core.first / 2;
+    uint64_t multiplied = 0, packed = 0, packed_before = 0;  // when; the last one: the subblock before the last
+    const auto add = [&](uint32_t row, uint32_t h) {
+        const uint32_t faces = std::min(core.end, (t0 + row + h) * 2) - std::max(core.first, (t0 + row) * 2);
+        for (uint32_t c = 0; c < cols; c += w) {
+            const auto halves = [&](uint32_t of_row) { return std::min(2 * w, of_row - std::min(of_row, 2 * c)); };
+            // A product of two halves takes a quarter of the MVMULs of two tiles.
+            const uint64_t multiply = uint64_t{faces} * halves(work.out_halves) * PHASE_CLKS * work.fidelity_phases / 8;
+            const uint64_t unpack = (uint64_t{w >= h ? h * w : w} * FLAT_TILE_BYTES / 2 +
+                                     uint64_t{faces} * (w >= h ? 1 : w) * FLAT_FACE_BYTES) /
+                                    UNPACK_BYTES;
+            multiplied = std::max(multiplied, packed_before) + work.in_halves * std::max(multiply, unpack) +
+                         SUBBLOCK_CLKS + h * w * BIAS_CLKS;
+            packed_before = packed;
+            packed = std::max(packed, multiplied) + h * w * PACK_CLKS +
+                     uint64_t{faces} * halves(work.activation_halves) * silu_half_clks() / 2 + SUBBLOCK_PACK_CLKS;
+        }
+    };
+    for (uint32_t done = 0, n = 0; done < rows; done += n) {
+        n = done == 0 ? core.first_rows : std::min({h, rows - done, chunk_rows - done % chunk_rows});
+        add(!core.last_rows_first ? done : done == 0 ? rows - n : done - core.first_rows, n);
+    }
+    return packed;
+}
+// Sets the order of the core's subblocks, h x w tiles at the most, to the fastest one, and returns its clocks.
+uint64_t order_subblocks(
+    const Multiplication& work,
+    Conv2dFlatLayout::Core& core,
+    uint32_t h,
+    uint32_t w,
+    uint32_t chunk_rows,
+    uint32_t cols,
+    bool any_order) {
+    const uint32_t rows = core.tile_rows(), most = std::min({h, rows, chunk_rows});
+    auto best = core;
+    uint64_t least = std::numeric_limits<uint64_t>::max();
+    // First the order from the top, the rows that are left over at the end, which every step can have.
+    for (uint32_t first = most; first > 0 && (first == most || rows <= chunk_rows); --first) {
+        for (const bool from_below : {false, true}) {
+            if (from_below && (!any_order || rows > chunk_rows || first == rows)) {
+                continue;
+            }
+            core.first_rows = first;
+            core.last_rows_first = from_below;
+            const uint64_t clks = multiply_clks(work, core, h, w, chunk_rows, cols);
+            if (clks < least) {
+                least = clks;
+                best = core;
+            }
+        }
+    }
+    core = best;
+    return least;
 }
 
 int32_t floor_div(int32_t a, int32_t b) { return a >= 0 ? a / b : -((-a + b - 1) / b); }
@@ -192,22 +231,26 @@ Conv2dFlatLayout conv2d_flat_layout(CoreCoord grid, const Conv2dFlatStep& step, 
     }
     constexpr uint32_t READ_ROWS = 4;
     const uint32_t most_h = std::min(l.chunk_rows, kernel == 1 && l.rows > READ_ROWS ? tt::div_up(l.rows, 4) : l.rows);
+    const Multiplication work{
+        kernel * kernel * in_halves,
+        core_out_halves,
+        packer_activation ? tt::div_up(out_halves, l.groups) : 0,
+        step.fidelity_phases};
+    const bool any_order = kernel == 3 && features.planes;  // SubblockRows in kernels/flat_conv_args.hpp
     l.multiply_clks = std::numeric_limits<uint64_t>::max();
     for (uint32_t w = 1; w <= std::min(l.cols, FLAT_DST_TILES); ++w) {
         for (uint32_t h = 1; l.cols % w == 0 && h <= std::min(FLAT_DST_TILES / w, most_h); ++h) {
             if (l.residual_in_output && h > 1 && w < l.cols) {
                 continue;  // the output tiles are not in the order of the residual tiles
             }
-            const uint64_t clks = multiply_clks(
-                l.face_rows,
-                l.chunk_rows,
-                l.cols,
-                h,
-                w,
-                kernel * kernel * in_halves,
-                core_out_halves,
-                step.fidelity_phases,
-                packer_activation ? tt::div_up(out_halves, l.groups) : 0);
+            // The cores differ in which of their ends is in the middle of a tile.
+            uint64_t clks = 0;
+            for (uint32_t i = 0; i < std::min(l.group_cores, 2u) && i * l.face_rows < out_face_rows; ++i) {
+                Conv2dFlatLayout::Core c;
+                c.first = i * l.face_rows;
+                c.end = std::min(c.first + l.face_rows, out_face_rows);
+                clks = std::max(clks, order_subblocks(work, c, h, w, l.chunk_rows, l.cols, any_order));
+            }
             if (clks < l.multiply_clks) {
                 l.multiply_clks = clks;
                 l.subblock_h = h;
@@ -225,6 +268,7 @@ Conv2dFlatLayout conv2d_flat_layout(CoreCoord grid, const Conv2dFlatStep& step, 
             if (i * l.face_rows < out_face_rows) {
                 c.first = i * l.face_rows;
                 c.end = std::min(c.first + l.face_rows, out_face_rows);
+                order_subblocks(work, c, l.subblock_h, l.subblock_w, l.chunk_rows, l.cols, any_order);
                 const int32_t p0 = c.first * FACE, p1 = c.end * FACE;
                 if (kernel == 1) {
                     c.v0 = c.first / 2;
@@ -749,11 +793,12 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
     const auto everyone = rectangle(0, grid_rows);
     for (uint32_t i = 0; i < num_cores; ++i) {
         const CoreCoord coord(i % grid.x, i / grid.x);
-        // FlatProgramArg, then FlatStepArg for every step (kernels/flat_conv_args.hpp).
+        // For the writer FlatProgramArg, then FlatStepArg for every step (kernels/flat_conv_args.hpp).
         std::vector<std::variant<uint32_t, Buffer*>> rt = {
             uint32_t{i == 0}, static_cast<uint32_t>(first_core.x), static_cast<uint32_t>(first_core.y)};
         rt.insert(rt.end(), everyone.begin(), everyone.end());
-        std::vector<uint32_t> compute_rt(rt.size(), 0);
+        std::vector<std::variant<uint32_t, Buffer*>> reader_rt;
+        std::vector<uint32_t> compute_rt;
         for (size_t k = 0; k < kernel_steps.size(); ++k) {
             const auto [begin, end] = kernel_steps[k];
             size_t s = end - 1;  // the part on this row of the grid
@@ -766,7 +811,7 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
             // Cores the step has no use for only take part in the barrier.
             const auto c =
                 core < l.cores.size() ? l.cores[core] : Conv2dFlatLayout::Core{.index = FLAT_MAX_WEIGHT_SLICES};
-            const std::array<uint32_t, 10> work = {
+            const std::array<uint32_t, 11> work = {
                 static_cast<uint32_t>(c.f0),
                 c.v0,
                 c.nv,
@@ -776,14 +821,17 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
                 c.in,
                 c.group * l.cols,
                 static_cast<uint32_t>(s - begin),
+                c.first_rows + (c.last_rows_first ? 256 : 0),
                 reader_rows(step, l, c, k == 0 && c.index < weight_slices(step, l), i == 0)};
-            rt.insert(rt.end(), work.begin(), work.end());
-            compute_rt.insert(compute_rt.end(), work.begin(), work.end());
-            compute_rt.resize(rt.size() - work.size() + FLAT_STEP_RT_ARGS, 0);
-            rt.emplace_back(tensors[step.input].buffer());
-            rt.emplace_back(step.input_channel_offset / TW);
-            rt.emplace_back(tensors[step.residual.value_or(step.input)].buffer());
-            rt.emplace_back(step.residual_channel_offset / 16);
+            // FlatStepArg: all kernels need the first ones, the reader some more, the writer all.
+            compute_rt.insert(compute_rt.end(), work.begin(), work.end() - 1);
+            for (auto* const args_of : {&reader_rt, &rt}) {
+                args_of->insert(args_of->end(), work.begin(), work.end());
+                args_of->emplace_back(tensors[step.input].buffer());
+                args_of->emplace_back(step.input_channel_offset / TW);
+                args_of->emplace_back(tensors[step.residual.value_or(step.input)].buffer());
+                args_of->emplace_back(step.residual_channel_offset / 16);
+            }
             rt.emplace_back(tensors[step.weights].buffer());
             rt.emplace_back(tensors[step.bias.value_or(step.weights)].buffer());
             rt.emplace_back(tensors[step.output].buffer());
@@ -793,7 +841,7 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
             const auto group = rectangle(step.first_grid_row + c.group * l.group_grid_rows, l.group_grid_rows);
             rt.insert(rt.end(), group.begin(), group.end());
         }
-        reader.emplace_runtime_args(coord, rt);
+        reader.emplace_runtime_args(coord, reader_rt);
         writer.emplace_runtime_args(coord, rt);
         compute.runtime_args.emplace_back(coord, compute_rt);
     }

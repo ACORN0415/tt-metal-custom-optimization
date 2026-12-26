@@ -48,6 +48,25 @@ inline void record() {
     });
 }
 
+// All of init() that depends on the rows of a subblock.
+template <uint32_t W>
+FORCE_INLINE void set_rows(uint32_t h) {
+    constexpr addr_mod_t::addr_mod_src_t CLEAR{.incr = 0, .clr = 1, .cr = 1};
+    // Along a row, or down a column (W < h).
+    constexpr auto next_tile = [](int16_t tiles) {
+        return addr_mod_t{
+            .srca = CLEAR,
+            .srcb = CLEAR,
+            .dest = {.incr = static_cast<int16_t>(tiles * 64), .clr = 0, .cr = 1},
+            .fidelity = {.incr = 0, .clr = 1}};
+    };
+    if (W >= h) {
+        next_tile(1).set(NEXT_TILE);
+    } else {
+        next_tile(W).set(NEXT_TILE);
+    }
+}
+
 // Whenever something else has used the address modes, for blocks of h x W tiles.  PLANES: the lower faces of SrcB come
 // right behind the upper ones (flat_conv_planes.hpp), B0 B2 B1 B3.
 template <uint32_t W, bool PLANES>
@@ -64,19 +83,7 @@ inline void init(uint32_t h) {
         .set(RIGHT_CHANNELS);
     addr_mod_t{.srca = CLEAR, .srcb = CLEAR, .dest = {.incr = 0, .clr = 0, .cr = 1}, .fidelity = {.incr = 1}}.set(
         NEXT_PHASE);
-    // Along a row, or down a column (W < h).
-    constexpr auto next_tile = [](int16_t tiles) {
-        return addr_mod_t{
-            .srca = CLEAR,
-            .srcb = CLEAR,
-            .dest = {.incr = static_cast<int16_t>(tiles * 64), .clr = 0, .cr = 1},
-            .fidelity = {.incr = 0, .clr = 1}};
-    };
-    if (W >= h) {
-        next_tile(1).set(NEXT_TILE);
-    } else {
-        next_tile(W).set(NEXT_TILE);
-    }
+    set_rows<W>(h);
     math::reset_counters(p_setrwc::SET_ABD_F);
     math::_configure_default_zero_flag_state_();
 }

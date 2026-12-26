@@ -178,8 +178,8 @@ private:
             volatile tt_reg_ptr uint32_t* const received = get_cb_tiles_received_ptr(CB_OUT);
             uint16_t ready = *get_cb_tiles_acked_ptr(CB_OUT);
             uint32_t src = cb_start;
-            for (uint32_t r = 0; r < g.nt; r += SUBBLOCK_H) {
-                const uint32_t h = g.nt - r < SUBBLOCK_H ? g.nt - r : SUBBLOCK_H;
+            for (SubblockRows<Cfg> rows(g, g.nt); rows.left > 0; rows.next()) {
+                const uint32_t r = rows.row, h = rows.rows;
                 for (uint32_t c = 0; c < KC; c += SUBBLOCK_W) {
                     const uint32_t page = first_page + r * dst_wt + c;
                     const TilePage at = find_page(out, page);  // before waiting

@@ -117,7 +117,9 @@ private:
             }
             // Before waiting for anything.
             finish_operation();
-            init_multiply<Cfg>(rows < SUBBLOCK_H ? rows : SUBBLOCK_H);
+            SubblockRows<Cfg> subblocks(g, rows);
+            uint32_t set_up = subblocks.rows;
+            init_multiply<Cfg>(set_up);
             pack_run = 0;
             if constexpr (Cfg::HAS_ACTIVATION) {
                 init_activation<ADDS_RESIDUAL<Cfg>>();
@@ -125,16 +127,19 @@ private:
             if constexpr (Cfg::RESIDUAL_IN_OUTPUT) {
                 pack_reconfig_l1_acc(1);
             }
-            for (uint32_t r = 0; r < rows; r += SUBBLOCK_H) {
-                const uint32_t h = rows - r < SUBBLOCK_H ? rows - r : SUBBLOCK_H;
+            for (; subblocks.left > 0; subblocks.next()) {
+                const uint32_t r = subblocks.row, h = subblocks.rows;
                 for (uint32_t c = 0; c < KC; c += SUBBLOCK_W) {
-                    if (r + c > 0 && (!KEEPS_SET_UP<Cfg> || (c == 0 && h != SUBBLOCK_H))) {
+                    const bool first = c == 0 && subblocks.left == rows;
+                    if (!first && !KEEPS_SET_UP<Cfg>) {
                         init_multiply<Cfg>(h);
+                    } else if (h != set_up) {
+                        set_rows<Cfg>(h);
                     }
-                    const bool first = r + c == 0;
+                    set_up = h;
                     // Called when the unpacker has nothing else left to do before the subblock's first product.
                     const auto wait = [&]() __attribute__((always_inline)) {
-                        if (chunk + r + c == 0) {
+                        if (chunk == 0 && first) {
                             wait_for_operands<Cfg>();
                         }
                         if constexpr (!Cfg::IN_PLANES) {
@@ -538,6 +543,20 @@ private:
         matmul_block_init(ACT, CB_WEIGHTS, false, Cfg::SUBBLOCK_W, h, act_width<Cfg>());
 #endif
     }
+    // The same after init_multiply() for subblocks of another height.
+    template <typename Cfg>
+    static FORCE_INLINE void set_rows(uint32_t h) {
+#ifdef ARCH_BLACKHOLE
+        if constexpr (Cfg::IN_PLANES || UNPACKS_TILES<Cfg>) {
+            MATH((flat_math::set_rows<Cfg::SUBBLOCK_W>(h)));
+            if constexpr (Cfg::IN_PLANES) {
+                UNPACK((flat_planes::set_rows(h, Cfg::SUBBLOCK_W)));
+            }
+            return;
+        }
+#endif
+        init_multiply<Cfg>(h);
+    }
     // The packer adds the output to the residual in CB_OUT, so this chunk's must be there.  It cannot begin before the
     // first subblock has been multiplied: early enough before the last product of it.
     template <typename Cfg>
@@ -817,7 +836,7 @@ private:
 #ifdef ARCH_BLACKHOLE
             SFPU_OP_INIT_ACTIVATION  // it may have recorded something where flat_math::record() has since
 #endif
-            for (uint32_t i = 0; i < tiles; ++i) {
+                for (uint32_t i = 0; i < tiles; ++i) {
                 SFPU_OP_FUNC_ACTIVATION
             }
         }

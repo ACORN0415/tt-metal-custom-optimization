@@ -10,7 +10,7 @@
 //
 // Compile time: a header, then the configuration index of every part, then the configurations: parts that differ
 // only in runtime arguments (addresses, channel offsets, the core's share of the work) share one, and its code.
-// Runtime: PROGRAM_RT_ARGS words, then STEP_RT_ARGS words per step, about the core's part of it.
+// Runtime: for the writer PROGRAM_RT_ARGS words, then STEP_RT_ARGS words per step, about the core's part of it.
 //
 // All steps use the same circular buffer ids over one L1 region; at the start of a step every RISC points its own
 // view of them at the places the step's configuration gives.  That is safe because no RISC of any core still uses the
@@ -127,7 +127,7 @@ enum FlatProgramArg : uint32_t {
     ARG_ALL_Y1,
     PROGRAM_RT_ARGS
 };
-// Words of a step.  The compute kernel reads the first nine.
+// Words of a step.
 enum FlatStepArg : uint32_t {
     ARG_F0,  // first pixel of F (stride 1: may be negative, for zero rows above the image)
     ARG_V0,  // input tile rows [v0, v0 + nv) are read; IN_PLANES: rows of faces, 16 pixels
@@ -136,15 +136,19 @@ enum FlatStepArg : uint32_t {
     ARG_END,
     ARG_I0,  // stride 2: the images hold output rows [i0, i0 + in)
     ARG_IN,
-    ARG_K0,           // first output tile column of this core
-    ARG_PART,         // which part of the step the core has: 0 is the first one
-    ARG_READER_ROWS,  // of the nv rows, how many the reader reads; the writer reads the rest.  Stride 2 and IN_PLANES:
-                      // how many pixels, of PairSpan
+    ARG_K0,         // first output tile column of this core
+    ARG_PART,       // which part of the step the core has: 0 is the first one
+    ARG_SUBBLOCKS,  // rows of the first subblock, with HOLDS_OUTPUT; + 256: they are the last ones of the core
+    COMPUTE_STEP_RT_ARGS,
+    // Of the nv rows, how many the reader reads; the writer reads the rest.  Stride 2 and IN_PLANES: how many pixels,
+    // of PairSpan.
+    ARG_READER_ROWS = COMPUTE_STEP_RT_ARGS,
     ARG_IN_ADDR,
     ARG_IN_C0,  // first input tile column read
     ARG_RES_ADDR,
     ARG_RES_HALF0,  // first residual channel / 16
-    ARG_WEIGHTS_ADDR,
+    READER_STEP_RT_ARGS,
+    ARG_WEIGHTS_ADDR = READER_STEP_RT_ARGS,
     ARG_BIAS_ADDR,
     ARG_OUT_ADDR,
     ARG_OUT_C0,  // first output tile column written
@@ -154,11 +158,19 @@ enum FlatStepArg : uint32_t {
     ARG_Y0,
     ARG_X1,
     ARG_Y1,
-    STEP_RT_ARGS
+    WRITER_STEP_RT_ARGS
 };
+// A kernel gets the words up to its last one, and only the writer those of the program.
+#if defined(COMPILE_FOR_TRISC)
+constexpr uint32_t STEP_RT_BASE = 0, STEP_RT_ARGS = COMPUTE_STEP_RT_ARGS;
+#elif defined(COMPILE_FOR_NCRISC)
+constexpr uint32_t STEP_RT_BASE = 0, STEP_RT_ARGS = READER_STEP_RT_ARGS;
+#else
+constexpr uint32_t STEP_RT_BASE = PROGRAM_RT_ARGS, STEP_RT_ARGS = WRITER_STEP_RT_ARGS;
+#endif
 template <typename T = uint32_t>
 FORCE_INLINE T step_arg(uint32_t step, uint32_t i) {
-    return static_cast<T>(get_arg_val<uint32_t>(PROGRAM_RT_ARGS + step * STEP_RT_ARGS + i));
+    return static_cast<T>(get_arg_val<uint32_t>(STEP_RT_BASE + step * STEP_RT_ARGS + i));
 }
 
 struct FlatGeometry {
@@ -168,6 +180,8 @@ struct FlatGeometry {
     int32_t i0;
     uint32_t in;
     uint32_t t0, nt;  // the tile rows they are in
+    uint32_t first_rows;
+    bool last_rows_first;  // of SubblockRows
 
     // Only the lower half of tile row t0, the upper half of the last one: the other one belongs to another core.  In L1
     // and in DST the core's half is the upper one, and in the lower one there is nothing.  Only with Config::HALF_ROWS.
@@ -176,6 +190,7 @@ struct FlatGeometry {
 };
 FORCE_INLINE FlatGeometry flat_geometry(uint32_t step) {
     const uint32_t first = step_arg(step, ARG_FIRST), end = step_arg(step, ARG_END), t0 = first / 2;
+    const uint32_t subblocks = step_arg(step, ARG_SUBBLOCKS);
     return {
         step_arg<int32_t>(step, ARG_F0),
         step_arg(step, ARG_V0),
@@ -185,8 +200,46 @@ FORCE_INLINE FlatGeometry flat_geometry(uint32_t step) {
         step_arg<int32_t>(step, ARG_I0),
         step_arg(step, ARG_IN),
         t0,
-        (end + 1) / 2 - t0};
+        (end + 1) / 2 - t0,
+        subblocks % 256,
+        subblocks >= 256};
 }
+
+// Rows of tiles [row, row + rows) of a chunk of `chunk` rows of a core's output are multiplied, then packed, together:
+// a row of subblocks.  In the order that the host has chosen for the core (Conv2dFlatLayout::Core in
+// conv2d_flat_device_operation.hpp).  `left` rows, these included, are still to be done.
+template <typename Cfg>
+struct SubblockRows {
+    const uint32_t chunk;
+    uint32_t left, row, rows;
+
+    FORCE_INLINE SubblockRows(const FlatGeometry& g, uint32_t chunk) :
+        chunk(chunk), left(chunk), row(0), rows(at_most(chunk)) {
+        if constexpr (Cfg::HOLDS_OUTPUT) {
+            rows = at_most(g.first_rows);
+            if (ANY_ORDER && g.last_rows_first) {
+                row = chunk - rows;
+            }
+        }
+    }
+    FORCE_INLINE void next() {
+        left -= rows;
+        row += rows;
+        if (ANY_ORDER && row == chunk) {
+            row = 0;
+        }
+        rows = at_most(left);
+    }
+
+private:
+    // Only planes are there as a whole when the first subblock is multiplied.
+    static constexpr bool ANY_ORDER = Cfg::HOLDS_OUTPUT && Cfg::IN_PLANES;
+    // Of n > 0 rows.  A constant if it can be one: the products are made for it.
+    static FORCE_INLINE uint32_t at_most(uint32_t n) {
+        constexpr uint32_t H = Cfg::SUBBLOCK_H;
+        return H == 1 || n > H ? H : n;
+    }
+};
 
 // The compute kernel's view of the circular buffers for a step.  (The data-movement kernels only use their counters and
 // take the addresses from FlatRegion.)  The counters carry on: at the end of a step everything that was pushed has

@@ -107,6 +107,11 @@ inline void init_unpack(uint32_t h, uint32_t w) {
     });
 }
 
+// All of init_unpack() that depends on the rows of a subblock.
+inline void set_rows(uint32_t h, uint32_t w) {
+    ckernel::load_replay_buf(WEIGHT_TILES, w + 2, [h, w] { record_weight_tiles(w, h == 1); });
+}
+
 // The pixels of the activation tiles of a product that are zero: `first` (counted from the start of the first tile) and
 // every W-th one after it.  Counters for where zeros are, from there.
 struct RowEnds {

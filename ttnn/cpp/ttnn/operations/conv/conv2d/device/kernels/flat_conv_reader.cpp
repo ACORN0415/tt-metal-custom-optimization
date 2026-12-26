@@ -239,43 +239,49 @@ private:
         }
         const uint32_t address = step_arg(step, ARG_RES_ADDR);
         const uint32_t half0 = step_arg(step, ARG_RES_HALF0), k0 = step_arg(step, ARG_K0);
-        uint32_t dst = region.at<Cfg, Cfg::RESIDUAL_IN_OUTPUT ? CB_OUT : CB_RESIDUAL>();
-        const bool from_lower_half = Cfg::HALF_ROWS && r0 == 0 && g.from_lower_half();
-        // Of the last tile column there may be only the first half in the output: zeros in the second one.
-        const auto zero_last_half = [&](uint32_t begin, uint32_t rows) {
-            constexpr uint32_t ROW = KC * TILE_BYTES;
-            if (2 * (k0 + KC) > Cfg::OUT_HALVES) {
-                const uint32_t first = begin + ROW - 3 * FACE_BYTES, end = begin + rows * ROW;
-                zero_chunks(first, end, ROW, FACE_BYTES);
-                zero_chunks(first + 2 * FACE_BYTES, end, ROW, FACE_BYTES);
-            }
-        };
-        const uint32_t begin = dst, rows = nt;
-        if (half0 % 2 == 0) {  // whole tiles
-            uint32_t page = (g.t0 + r0) * res_wt + half0 / 2 + k0;
+        constexpr uint32_t ROW = KC * TILE_BYTES;
+        const uint32_t begin = region.at<Cfg, Cfg::RESIDUAL_IN_OUTPUT ? CB_OUT : CB_RESIDUAL>(), end = begin + nt * ROW;
+        const bool whole_tiles = half0 % 2 == 0;
+        if (whole_tiles) {
             begin_read_tiles();
+        }
+        uint32_t row = r0, rows = nt;
+        if constexpr (Cfg::RESIDUAL_IN_OUTPUT && Cfg::HOLDS_OUTPUT) {
+            // In the order of the output: the first subblock may have the last rows.
+            const SubblockRows<Cfg> first(g, nt);
+            if (first.row > 0) {
+                row = first.row;
+                rows = first.rows;
+            }
+        }
+        for (uint32_t dst = begin; dst < end; row = 0, rows = (end - dst) / ROW) {
+            uint32_t page = (g.t0 + row) * res_wt + half0 / 2 + k0;
+            const bool from_lower_half = Cfg::HALF_ROWS && row == 0 && g.from_lower_half();
+            if (!whole_tiles) {
+                const uint32_t halves = 2 * (k0 + KC) > Cfg::OUT_HALVES ? 2 * KC - 1 : 2 * KC;
+                read_shifted_residual<Cfg::HALF_ROWS>(address, page, res_wt, rows, halves, dst, ROW, from_lower_half);
+                dst += rows * ROW;
+                continue;
+            }
             if (from_lower_half) {
                 move_half_tiles<false>(find_page(address, page), true, KC, dst);
                 page += res_wt;
-                dst += KC * TILE_BYTES;
-                --nt;
+                dst += ROW;
+                --rows;
             }
-            if (!Cfg::HALF_ROWS || nt > 0) {
-                read_tiles(address, page, res_wt, nt, KC, dst);
+            if (!Cfg::HALF_ROWS || rows > 0) {
+                read_tiles(address, page, res_wt, rows, KC, dst);
+                dst += rows * ROW;
             }
-            noc_async_read_barrier();
-            zero_last_half(begin, rows);
-        } else {
-            read_shifted_residual<Cfg::HALF_ROWS>(
-                address,
-                (g.t0 + r0) * res_wt + half0 / 2 + k0,
-                res_wt,
-                nt,
-                2 * (k0 + KC) > Cfg::OUT_HALVES ? 2 * KC - 1 : 2 * KC,
-                dst,
-                KC * TILE_BYTES,
-                from_lower_half);
-            zero_last_half(begin, rows);
+        }
+        // Of the last tile column there may be only the first half in the output: zeros in the second one.
+        if (2 * (k0 + KC) > Cfg::OUT_HALVES) {
+            if (whole_tiles) {
+                noc_async_read_barrier();
+            }
+            const uint32_t first = begin + ROW - 3 * FACE_BYTES;
+            zero_chunks(first, end, ROW, FACE_BYTES);
+            zero_chunks(first + 2 * FACE_BYTES, end, ROW, FACE_BYTES);
         }
         noc_async_read_barrier();
         push_tiles(CB_RESIDUAL, TILES);

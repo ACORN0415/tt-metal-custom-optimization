@@ -110,6 +110,10 @@ struct Conv2dFlatLayout {
         uint32_t v0 = 0, nv = 0, first = 0, end = 0;
         int32_t i0 = 0;
         uint32_t in = 0;
+        // The order of its subblocks: rows of the first one, whether those are its last rows; then the others from the
+        // top, at the end the rows that are left over.
+        uint32_t first_rows = 1;
+        bool last_rows_first = false;
         // The output tile rows [first / 2, end / 2 rounded up).
         uint32_t tile_rows() const { return (end + 1) / 2 - first / 2; }
     };
