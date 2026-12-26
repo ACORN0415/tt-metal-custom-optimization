@@ -148,10 +148,17 @@ Conv2dFlatCycles conv2d_flat_cycles(const Conv2dFlatLayout& layout, tt::ARCH arc
 std::optional<Conv2dFlatLayout> conv2d_flat_choose_layout(
     tt::tt_metal::distributed::MeshDevice* device, Conv2dFlatStep& step, uint64_t l1_size, uint64_t l1_free);
 
-// The steps of a program, in an order and on cores that let those run side by side that do not depend on each other,
-// where that looks faster (conv2d_flat_schedule.cpp).
-std::vector<Conv2dFlatStep> conv2d_flat_schedule(
-    const Conv2dFlatParams& params, const Conv2dFlatInputs& tensors, uint64_t l1_size, uint64_t l1_free);
+// Of any two steps, whether their order matters.  Empty: they have to stay as they are.
+using Conv2dFlatConflicts = std::vector<std::vector<uint32_t>>;
+Conv2dFlatConflicts conv2d_flat_conflicts(const Conv2dFlatParams& params, const Conv2dFlatInputs& tensors);
+// The steps, each with its index, in an order and on cores that let those run side by side that do not depend on each
+// other, where that looks faster (conv2d_flat_schedule.cpp).
+std::vector<std::pair<uint32_t, Conv2dFlatStep>> conv2d_flat_schedule(
+    const Conv2dFlatParams& params,
+    const Conv2dFlatInputs& tensors,
+    const Conv2dFlatConflicts& conflicts,
+    uint64_t l1_size,
+    uint64_t l1_free);
 
 // [1, 9, C, K] ([1, 1, C, K] for a 1x1 conv, as a matmul would take them), or [9, 1, C, K] when the input window starts in the middle of a tile; C is the width of the
 // tile-aligned input window (the channels outside the window have zero weights).

@@ -847,6 +847,35 @@ def test_sequence_side_by_side_keeps_the_order(device, monkeypatch, mode):
         assert torch.equal(a, ttnn.to_torch(b))
 
 
+def test_long_sequence(device, monkeypatch):
+    # More convs than are collected before the first program is launched, with programs that do not take them in order.
+    torch.manual_seed(0)
+    h = 8
+    convs = [Conv(device, h, h, 32, 32), Conv(device, h, h, 64, 32), Conv(device, h, h, 32, 64, kernel=1)]
+    data = [torch.randn(1, 1, h * h, 256) for _ in range(2)]
+    windows = []  # conv, input tensor and offset, output tensor and offset
+    while len(windows) < 60:
+        i, source, a, target, b = (int(torch.randint(n, ())) for n in (3, 2, 7, 2, 7))
+        if source != target or abs(a - b) > 1:
+            windows.append((convs[i], source, 32 * a, target, 32 * b))
+
+    def run():
+        tensors = [_to_device(d, device) for d in data]
+        for conv, source, a, target, b in windows:
+            conv(
+                tensors[source], input_channel_offset=a, output_tensor=tensors[target], output_channel_offset=b
+            )
+        return tensors
+
+    expected = [ttnn.to_torch(t) for t in run()]
+    for mode in ("0", "1", "always"):
+        monkeypatch.setenv("TT_CONV_FLAT_SIDE_BY_SIDE", mode)
+        with ttnn.conv2d_sequence():
+            outputs = run()
+        for a, b in zip(expected, outputs):
+            assert torch.equal(a, ttnn.to_torch(b))
+
+
 def test_sequence_order_with_other_operations(device):
     # Other operations, reads, writes and deallocation inside a sequence see the convs before them, and those after.
     torch.manual_seed(0)
