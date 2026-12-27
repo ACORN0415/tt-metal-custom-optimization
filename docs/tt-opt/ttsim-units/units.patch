@@ -1,0 +1,407 @@
+--- a/src/libttsim.cpp
++++ b/src/libttsim.cpp
+@@ -219,11 +219,13 @@
+     return NUM_T_TILES;
+ }
+ 
++bool units_busy(const TensixState *p_tensix);
+ static bool t_tile_active(const TensixTile *p_tile) {
+     uint32_t active = p_tile->rv32_cores_active;
+     for (uint32_t tensix_id = 0; tensix_id < std::size(p_tile->tensix); tensix_id++) {
+         active |= p_tile->tensix[tensix_id].inst_pipes_active;
+         active |= p_tile->tensix[tensix_id].expand_pipes_active;
++        active |= units_busy(&p_tile->tensix[tensix_id]);
+     }
+     return active;
+ }
+@@ -233,7 +235,7 @@
+     const char *value = getenv(name);
+     return value ? uint32_t(atoi(value)) : fallback;
+ }
+-static const bool s_one_round = env_u32("TTSIM_ROUNDS", 0) != 0;
++static const bool s_one_round = (env_u32("TTSIM_ROUNDS", 0) != 0) || (env_u32("TTSIM_UNITS", 0) != 0);
+ static const uint32_t s_pause_clocks = env_u32("TTSIM_PAUSE_CLOCKS", 256);
+ #define PAUSE_CLOCKS s_pause_clocks // a core that executes PAUSE sits out the clocks up to the next multiple of this
+ 
+@@ -268,6 +270,7 @@
+             [[maybe_unused]] bool any_tensix = false;
+             for (uint32_t tensix_id = 0; tensix_id < std::size(p_tile->tensix); tensix_id++) {
+                 TensixState *p_tensix = &p_tile->tensix[tensix_id];
++                units_step(p_tensix);
+                 for (uint32_t pipe_mask = p_tensix->expand_pipes_active; pipe_mask; pipe_mask &= pipe_mask - 1) {
+                     tensix_frontend_step(p_tensix, __builtin_ctz(pipe_mask));
+                 }
+@@ -312,6 +315,7 @@
+ 
+ extern "C" API_EXPORT void libttsim_clock(uint32_t n_clocks) {
+     FpEnvGuard fpenv_guard;
++    TTSIM_VERIFY((g_num_chips == 1) || !env_u32("TTSIM_UNITS", 0), UnsupportedFunctionality, "TTSIM_UNITS with %d chips", g_num_chips);
+     TTSIM_VERIFY(s_ttsim_running, ConfigurationError, "sim is not running");
+     uint32_t saved_chip_id = g_current_chip_id;
+     for (uint32_t i = 0; i < n_clocks; i++) {
+--- a/src/sim.h
++++ b/src/sim.h
+@@ -658,6 +658,7 @@
+ void tc_remap_cross(uint32_t tile_id, uint32_t client, uint32_t counter, uint32_t index, uint32_t data);
+ void tc_remap_check_view(uint32_t tile_id, uint32_t client, uint32_t counter, bool reset);
+ bool tensix_decode_and_execute(TensixState *p_tensix, uint32_t pipe, uint32_t inst);
++bool units_step(TensixState *p_tensix);
+ 
+ uint32_t sfpu_mad(uint32_t a, uint32_t b, uint32_t c);
+ 
+--- a/src/tensix.cpp
++++ b/src/tensix.cpp
+@@ -7,6 +7,9 @@
+ // https://github.com/tenstorrent/tt-llk/blob/main/tt_llk_blackhole/instructions/assembly.yaml
+ 
+ #include "sim.h"
++#include <cstdlib>
++#include <cstdio>
++#include <algorithm>
+ #include "simd.h"
+ #include "tensix_decode.h" // generated
+ #include <algorithm>
+@@ -670,6 +673,93 @@
+     return p_tensix->thread[pipe].CFG_STATE_ID_StateID;
+ }
+ 
++// Units mode (TTSIM_UNITS=1, implies TTSIM_ROUNDS=1), local extension: how long the unpackers, the packer, the matrix
++// unit and the SFPU take.  From tt-isa-documentation:
++//  - UNPACR_Regular.md, Performance: two clocks for the address, in which the thread issues nothing and no other UNPACR
++//    starts, then the bytes from L1; both unpackers at it get half of that each
++//  - L1.md, Packers: 4 x 16 bytes a clock; accumulating into L1, that every other clock
++//  - Dst.md, Blackhole: an 8x16 block that the matrix unit writes can not be read for the next five clocks; one client at a
++//    time in each half of Dst, the SFPU for seven clocks from each load or store
++//  - SFPMAD.md, SFPSWAP.md, SFPSHFT2.md: automatic stalls.  What these miss (SFPMAD.md, CAUTION) is reported
++// Assumed:
++//  - 128 bytes a clock for an unpacker (TTSIM_UNPACK_ONE, _EACH).  The documentation has 64 in that Performance section and
++//    80 for both in L1.md, but Blackhole at "x4 2x" in the functional model of UNPACR.  BFLOAT16 products at HiFi2 take 35.5
++//    clocks on a p150 (tt-metal, GEMM_FLOPS.md): 64 would be 40, so it is 72 or more, and nothing tells how much more
++//  - an unpacker takes a second UNPACR while it is busy with one, and none that has to wait for its Src bank: it does
++//    not read ahead then, as a real one does
++// The data itself moves when the instruction is issued, as always; only the hand-over (Src bank valid, STALLWAIT) is late.
++namespace units {
++static uint32_t env(const char *name, uint32_t fallback) { const char *v = getenv(name); return v ? uint32_t(atoi(v)) : fallback; }
++static const bool on = env("TTSIM_UNITS", 0) != 0;
++static const uint32_t UNPACK_ONE = env("TTSIM_UNPACK_ONE", 128), UNPACK_EACH = env("TTSIM_UNPACK_EACH", 64), PACK = env("TTSIM_PACK", 64);
++static const uint32_t UNPACK_ADDR = env("TTSIM_UNPACK_ADDR", 2), DST_BLOCK = env("TTSIM_DST_BLOCK", 5), SFPU_HOLD = env("TTSIM_SFPU_HOLD", 7);
++static const bool HALVES = env("TTSIM_DST_HALVES", 1) != 0, SFPU_STALLS = env("TTSIM_SFPU_STALLS", 1) != 0;
++enum Client : uint8_t { NONE, FPU, SFPU, PACKER };
++struct Queue { uint32_t n, left[2]; uint64_t after[2]; uint8_t handover[2]; }; // work accepted, in order, each for the clocks after `after`; handover: 1 + the Src bank, or 0
++struct State {
++    uint64_t thread[TENSIX_INST_PIPES], addr, fpu_done, sfpu_done, fpu_issued, sfpu_issued;
++    Queue unp[2], pack;
++    uint8_t pack_half[2];
++    uint64_t block[DST_ROWS / 8], half[2];
++    Client client[2];
++    uint32_t sfpu_late;  // LRegs that the SFPU instruction issued at sfpu_issued writes a clock late; ~0u: all of the SFPU waits
++};
++static State states[NUM_T_TILES];
++struct Stats { uint64_t by_pipe[TENSIX_INST_PIPES], stall_by_pipe[TENSIX_INST_PIPES], bytes[2], tiles[2], both, fpu, sfpu, mvmul, hazards, unpack[2], pack, sfpu_stall, block_stall, half_stall[4], unpack_wait; };
++static Stats stats;
++static struct Report {
++    ~Report() {
++        if (on) {
++            fprintf(stderr, "UNITS: sfpu t1 %lu+%lu t2 %lu+%lu bytes %lu %lu handovers %lu %lu both %lu fpu %lu mvmul %lu sfpu %lu; busy clocks unpack %lu %lu pack %lu; stalls sfpu %lu (missed %lu) dst block %lu dst half fpu %lu sfpu %lu packer %lu\n",
++                stats.by_pipe[1], stats.stall_by_pipe[1], stats.by_pipe[2], stats.stall_by_pipe[2], stats.bytes[0], stats.bytes[1], stats.tiles[0], stats.tiles[1], stats.both, stats.fpu, stats.mvmul, stats.sfpu, stats.unpack[0], stats.unpack[1], stats.pack, stats.sfpu_stall, stats.hazards, stats.block_stall, stats.half_stall[FPU], stats.half_stall[SFPU], stats.half_stall[PACKER]);
++        }
++    }
++} report;
++static State &of(const TensixState *p_tensix) { return states[p_tensix->tile_id]; }
++static void push(Queue &q, uint32_t bytes, uint64_t after, uint32_t handover) {
++    q.left[q.n] = bytes; q.after[q.n] = after; q.handover[q.n] = uint8_t(handover); q.n++;
++}
++static bool works(const Queue &q) { return q.n && (g_clock > q.after[0]); }
++static uint32_t pop(Queue &q) {
++    uint32_t handover = q.handover[0];
++    q.left[0] = q.left[1]; q.after[0] = q.after[1]; q.handover[0] = q.handover[1]; q.n--;
++    return handover;
++}
++static bool half_free(State &s, uint32_t half, Client client) {
++    if (HALVES && s.client[half] != client && g_clock < s.half[half]) { stats.half_stall[client]++; return false; }
++    return true;
++}
++static void hold_half(State &s, uint32_t half, Client client, uint64_t until) { s.client[half] = client; s.half[half] = until; }
++}
++bool units_busy(const TensixState *p_tensix) {
++    const units::State &s = units::of(p_tensix);
++    return s.unp[0].n || s.unp[1].n || s.pack.n;
++}
++bool units_step(TensixState *p_tensix) {
++    if (!units::on) { return false; }
++    units::State &s = units::of(p_tensix);
++    const bool works[2] = {units::works(s.unp[0]), units::works(s.unp[1])};
++    uint32_t rate = (works[0] && works[1]) ? units::UNPACK_EACH : units::UNPACK_ONE;
++    units::stats.both += works[0] && works[1];
++    for (uint32_t u = 0; u < 2; u++) {
++        if (!works[u]) { continue; }
++        units::stats.unpack[u]++;
++        s.unp[u].left[0] -= std::min(rate, s.unp[u].left[0]);
++        if (!s.unp[u].left[0]) {
++            if (uint32_t bank = units::pop(s.unp[u])) {
++                (u ? p_tensix->src_b_valid : p_tensix->src_a_valid) |= 1u << (bank - 1);
++            }
++        }
++    }
++    if (s.pack.n) {
++        units::stats.pack++;
++        units::hold_half(s, s.pack_half[0], units::PACKER, g_clock + 1);
++        s.pack.left[0] -= std::min(units::PACK, s.pack.left[0]);
++        if (!s.pack.left[0]) { units::pop(s.pack); s.pack_half[0] = s.pack_half[1]; }
++    }
++    return true;
++}
++
+ static inline uint32_t math_dest_offset(const TensixState *p_tensix, const TensixConfigState *p_config, uint32_t pipe) {
+     return p_tensix->thread[pipe].DEST_TARGET_REG_CFG_MATH_Offset;
+ }
+@@ -2437,6 +2527,14 @@
+ }
+ 
+ TENSIX_EXECUTE_PACR() {
++    uint32_t units_half = 0;
++    if (units::on) {
++        units::State &s = units::of(p_tensix);
++        units_half = (p_tensix->DEST_TARGET_REG_CFG_PACK_SEC0_Offset & (DST_ROWS / 2)) != 0;
++        if ((s.pack.n == 2) || !units::half_free(s, units_half, units::PACKER)) {
++            return false;
++        }
++    }
+ #if TT_ARCH_VERSION == 1
+     TTSIM_VERIFY(!flush, UnsupportedFunctionality, "flush=%d", flush);
+     TTSIM_VERIFY(!ctxt_ctrl, UnsupportedFunctionality, "ctxt_ctrl=%d", ctxt_ctrl);
+@@ -3273,6 +3371,12 @@
+                 ((intermediate_format == 0) || (intermediate_format == 8));
+     p_tensix->pack_held_pipe = held ? pipe + 1 : 0;
+ #endif
++    if (units::on) {
++        units::State &s = units::of(p_tensix);
++        s.pack_half[s.pack.n] = uint8_t(units_half);
++        units::push(s.pack, std::max(1u, (count * dst_element_size_bits + 7) / 8) * (pack_l1_acc ? 2 : 1), g_clock, 0);
++        units::hold_half(s, units_half, units::PACKER, g_clock + 1);
++    }
+     return true;
+ }
+ 
+@@ -3305,6 +3409,13 @@
+ 
+     uint32_t src_bank = unpack_block_selection ? p_tensix->src_b_unpack_bank : p_tensix->src_a_unpack_bank;
+     uint32_t src_valid = unpack_block_selection ? p_tensix->src_b_valid : p_tensix->src_a_valid;
++    if (units::on) {
++        const units::State &s = units::of(p_tensix);
++        const units::Queue &q = s.unp[unpack_block_selection];
++        if ((g_clock < s.addr) || (q.n == 2) || (q.n && (q.handover[0] == src_bank + 1))) {
++            return false;
++        }
++    }
+     if (src_valid & (1 << src_bank)) {
+         return false; // stall until not valid
+     }
+@@ -3815,16 +3926,23 @@
+         increment(p_xy_ctrl); // the context's counters advance too
+     }
+ 
++    if (units::on) {
++        units::State &s = units::of(p_tensix);
++        s.addr = s.thread[pipe] = g_clock + units::UNPACK_ADDR;
++        units::stats.bytes[unpack_block_selection] += (count * in_element_size_bits + 7) / 8;
++        units::stats.tiles[unpack_block_selection] += set_dat_valid;
++        units::push(s.unp[unpack_block_selection], std::max(1u, (count * in_element_size_bits + 7) / 8), g_clock + units::UNPACK_ADDR - 1, set_dat_valid ? src_bank + 1 : 0);
++    }
+     if (set_dat_valid) {
+         if (unpack_block_selection) {
+             TTSIM_VERIFY(!(p_tensix->src_b_valid & (1 << src_bank)), NonContractualBehavior, "SrcB bank is already valid");
+-            p_tensix->src_b_valid |= 1 << src_bank;
++            p_tensix->src_b_valid |= units::on ? 0 : 1 << src_bank;
+             p_tensix->src_b_unpack_bank ^= 1;
+             // Note: SRCB_SET_Base (thread_cfg4/6) is not instantiated and errors on write; always 0
+         } else {
+             TTSIM_VERIFY(!(p_tensix->src_a_valid & (1 << src_bank)), NonContractualBehavior, "SrcA bank is already valid");
+             TTSIM_VERIFY(!p_tensix->src_a_wr_to_dst, UndefinedBehavior, "SrcA set valid after unpack to Dst (HW erratum TEN-3868)");
+-            p_tensix->src_a_valid |= 1 << src_bank;
++            p_tensix->src_a_valid |= units::on ? 0 : 1 << src_bank;
+             p_tensix->src_a_unpack_bank ^= 1;
+             TTSIM_VERIFY(!p_tensix->thread[pipe].SRCA_SET_Base, UnsupportedFunctionality, "SRCA_SET_Base");
+         }
+@@ -3866,6 +3984,9 @@
+     // (STALLWAIT C1 or C2) between the two. Not checked (timing)
+ #endif
+ 
++    if (units::on && units::of(p_tensix).unp[unpack_block_selection].n) {
++        return false;
++    }
+     uint32_t unpack_bank = unpack_block_selection ? p_tensix->src_b_unpack_bank : p_tensix->src_a_unpack_bank;
+     if (stall_and_clear) {
+         uint32_t matrix_bank = unpack_block_selection ? p_tensix->src_b_matrix_bank : p_tensix->src_a_matrix_bank;
+@@ -5737,6 +5858,13 @@
+ TENSIX_EXECUTE_STALLWAIT() {
+     TTSIM_VERIFY(wait_res, UnsupportedFunctionality, "wait_res=0x%x", wait_res);
+     TTSIM_VERIFY(stall_res, UnsupportedFunctionality, "stall_res=0x%x", stall_res);
++    if (units::on) {
++        const units::State &s = units::of(p_tensix);
++        if (((wait_res & 0x2) && s.unp[0].n) || ((wait_res & 0x4) && s.unp[1].n) || ((wait_res & 0x8) && s.pack.n) ||
++            ((wait_res & 0x10) && (g_clock < s.fpu_done)) || ((wait_res & 0x800) && (g_clock < s.sfpu_done))) {
++            return false;
++        }
++    }
+     // Waiting for an unpacker waits for this thread's writes to Src through it
+     if (wait_res & 0x2) {
+         p_tensix->src_unpacked[0][pipe] = 0;
+@@ -6079,9 +6207,156 @@
+     return true;
+ }
+ 
++static bool tensix_issue(TensixState *p_tensix, uint32_t pipe, uint32_t inst) {
++    return tensix_execute_inst(p_tensix, pipe, inst);
++}
++
++// LRegs that an SFPU instruction reads in its first clock, and those that the stalling logic takes it to read (SFPMAD.md,
++// Instruction scheduling)
++static uint32_t units_sfpu_reads(uint32_t inst, bool as_seen) {
++    uint32_t opcode = bits<31,24>(inst), mod1 = bits<3,0>(inst), mod0 = bits<19,16>(inst);
++    uint32_t vd = 1u << bits<7,4>(inst), vc = 1u << bits<11,8>(inst), vb = 1u << bits<15,12>(inst), loaded = 1u << bits<23,20>(inst);
++    switch (opcode) {
++        case TENSIX_OPCODE_SFPLOAD: return (!as_seen && ((mod0 == 8) || (mod0 == 9) || (mod0 == 10) || (mod0 == 11))) ? loaded : 0;
++        case TENSIX_OPCODE_SFPLOADI: return (!as_seen && ((mod0 == 8) || (mod0 == 10))) ? loaded : 0;
++        case TENSIX_OPCODE_SFPLOADMACRO: case TENSIX_OPCODE_SFPNOP: case TENSIX_OPCODE_SFPENCC: case TENSIX_OPCODE_SFPPUSHC:
++        case TENSIX_OPCODE_SFPPOPC: case TENSIX_OPCODE_SFPCOMPC:
++            return 0;
++        case TENSIX_OPCODE_SFPCONFIG: return as_seen ? 0 : 1;
++        case TENSIX_OPCODE_SFPSTORE: return loaded;
++        case TENSIX_OPCODE_SFPMAD: case TENSIX_OPCODE_SFPADD: case TENSIX_OPCODE_SFPMUL: case TENSIX_OPCODE_SFPMUL24:
++            return ((opcode == TENSIX_OPCODE_SFPMAD) && (mod1 & 4)) ? 0xFF : vc | vb | (1u << bits<19,16>(inst));
++        case TENSIX_OPCODE_SFPMULI: case TENSIX_OPCODE_SFPADDI: return vd;
++        case TENSIX_OPCODE_SFPLUT: return 0xF;
++        case TENSIX_OPCODE_SFPLUTFP32: return 0x7F;
++        case TENSIX_OPCODE_SFP_STOCH_RND: return vc | vb;
++        case TENSIX_OPCODE_SFPSWAP: return (as_seen && mod1) ? 0 : (vc | vd);
++        case TENSIX_OPCODE_SFPSHFT2: return (mod1 >= 5) ? (vc | (as_seen ? vd : vb)) : ((mod1 >= 2) && as_seen) ? 0 : 0xFF;
++        case TENSIX_OPCODE_SFPTRANSP: return 0xFF;
++        case TENSIX_OPCODE_SFPSETEXP: case TENSIX_OPCODE_SFPSETMAN: case TENSIX_OPCODE_SFPSETSGN:
++            return (((mod1 & 1) != 0) == as_seen) ? (vc | vd) : vc;
++        case TENSIX_OPCODE_SFPIADD: return (as_seen || (mod1 & 1)) ? vc : (vc | vd);
++        case TENSIX_OPCODE_SFPSHFT: return ((mod1 & 5) == 5) ? vc : (mod1 & 1) ? (as_seen ? vc : vd) : (as_seen ? vc : (vc | vd));
++        case TENSIX_OPCODE_SFPMOV: case TENSIX_OPCODE_SFPABS: case TENSIX_OPCODE_SFPEXEXP: case TENSIX_OPCODE_SFPEXMAN:
++        case TENSIX_OPCODE_SFPLZ: case TENSIX_OPCODE_SFPNOT: case TENSIX_OPCODE_SFPCAST: case TENSIX_OPCODE_SFPDIVP2:
++        case TENSIX_OPCODE_SFPSETCC:
++            return vc;
++        case TENSIX_OPCODE_SFPARECIP: return (!as_seen && (mod1 == 1)) ? (vc | vb) : (mod1 == 1) ? (vc | vd) : vc;
++        default: return vc | vd;
++    }
++}
++static bool units_is_sfpu(uint32_t opcode) {
++    switch (opcode) {
++        case TENSIX_OPCODE_SFPLOADMACRO:
++        case TENSIX_OPCODE_SFPLOAD: case TENSIX_OPCODE_SFPLOADI: case TENSIX_OPCODE_SFPSTORE: case TENSIX_OPCODE_SFPLUT:
++        case TENSIX_OPCODE_SFPLUTFP32: case TENSIX_OPCODE_SFPMULI: case TENSIX_OPCODE_SFPADDI: case TENSIX_OPCODE_SFPDIVP2:
++        case TENSIX_OPCODE_SFPEXEXP: case TENSIX_OPCODE_SFPEXMAN: case TENSIX_OPCODE_SFPIADD: case TENSIX_OPCODE_SFPSHFT:
++        case TENSIX_OPCODE_SFPSETCC: case TENSIX_OPCODE_SFPMOV: case TENSIX_OPCODE_SFPABS: case TENSIX_OPCODE_SFPAND:
++        case TENSIX_OPCODE_SFPOR: case TENSIX_OPCODE_SFPNOT: case TENSIX_OPCODE_SFPLZ: case TENSIX_OPCODE_SFPSETEXP:
++        case TENSIX_OPCODE_SFPSETMAN: case TENSIX_OPCODE_SFPMAD: case TENSIX_OPCODE_SFPADD: case TENSIX_OPCODE_SFPMUL:
++        case TENSIX_OPCODE_SFPPUSHC: case TENSIX_OPCODE_SFPPOPC: case TENSIX_OPCODE_SFPSETSGN: case TENSIX_OPCODE_SFPENCC:
++        case TENSIX_OPCODE_SFPCOMPC: case TENSIX_OPCODE_SFPTRANSP: case TENSIX_OPCODE_SFPXOR: case TENSIX_OPCODE_SFP_STOCH_RND:
++        case TENSIX_OPCODE_SFPNOP: case TENSIX_OPCODE_SFPCAST: case TENSIX_OPCODE_SFPCONFIG: case TENSIX_OPCODE_SFPSWAP:
++        case TENSIX_OPCODE_SFPSHFT2: case TENSIX_OPCODE_SFPLE: case TENSIX_OPCODE_SFPGT: case TENSIX_OPCODE_SFPMUL24:
++        case TENSIX_OPCODE_SFPARECIP:
++            return true;
++        default: return false;
++    }
++}
++// Of a matrix unit instruction: 1 reads Dst, 2 writes it, 4 is one
++static uint32_t units_fpu(uint32_t inst) {
++    switch (bits<31,24>(inst)) {
++        case TENSIX_OPCODE_MVMUL: case TENSIX_OPCODE_ELWMUL: case TENSIX_OPCODE_GMPOOL: case TENSIX_OPCODE_GAPOOL: return 7;
++        case TENSIX_OPCODE_ELWADD: case TENSIX_OPCODE_ELWSUB: return bits<21,21>(inst) ? 7 : 6;
++        case TENSIX_OPCODE_MOVA2D: case TENSIX_OPCODE_MOVB2D: return 6;
++        case TENSIX_OPCODE_MOVD2A: case TENSIX_OPCODE_MOVD2B: return 5;
++        case TENSIX_OPCODE_MOVB2A: case TENSIX_OPCODE_TRNSPSRCB: return 4;
++        default: return 0;
++    }
++}
++static bool units_execute(TensixState *p_tensix, uint32_t pipe, uint32_t inst) {
++    units::State &s = units::of(p_tensix);
++    if (g_clock < s.thread[pipe]) {
++        return false;
++    }
++    uint32_t opcode = bits<31,24>(inst), fpu = units_fpu(inst);
++    bool sfpu = units_is_sfpu(opcode), on_dst = (fpu & 3) || (opcode == TENSIX_OPCODE_SFPLOAD) || (opcode == TENSIX_OPCODE_SFPLOADMACRO) ||
++        (opcode == TENSIX_OPCODE_SFPSTORE);
++    uint32_t row = 0, half = 0;
++    if (on_dst) {
++        const TensixConfigState *p_config = &p_tensix->config[get_state_id(p_tensix, pipe)];
++        row = (math_dst_rwc(p_tensix, pipe) + bits<9,0>(inst) + math_dest_offset(p_tensix, p_config, pipe)) & (DST_ROWS - 1);
++        half = (row >= (p_config->ALU_ACC_CTRL_Fp32_enabled ? DST_ROWS / 4 : DST_ROWS / 2));
++    }
++    if (sfpu) {
++        if (g_clock == s.sfpu_issued) {
++            return false; // one instruction a clock
++        }
++        if (units::SFPU_STALLS && s.sfpu_late && (g_clock == s.sfpu_issued + 1) &&
++            ((s.sfpu_late == ~0u) ? (opcode != TENSIX_OPCODE_SFPNOP) : (s.sfpu_late & units_sfpu_reads(inst, true)) != 0)) {
++            units::stats.sfpu_stall++;
++            units::stats.stall_by_pipe[pipe]++;
++            return false;
++        }
++        if (on_dst && !units::half_free(s, half, units::SFPU)) {
++            return false;
++        }
++        if ((s.sfpu_late != ~0u) && (g_clock == s.sfpu_issued + 1) && (s.sfpu_late & units_sfpu_reads(inst, false)) && (units::stats.hazards++ < 5)) {
++            fprintf(stderr, "UNITS: tile %u inst=0x%x reads a result one clock too early, which the hardware does not see\n", p_tensix->tile_id, inst);
++        }
++    } else if (fpu) {
++        if (g_clock == s.fpu_issued) {
++            return false;
++        }
++        if ((fpu & 1) && (g_clock < s.block[row / 8])) {
++            units::stats.block_stall++;
++            return false;
++        }
++        if (on_dst && !units::half_free(s, half, units::FPU)) {
++            return false;
++        }
++    }
++    if (!tensix_issue(p_tensix, pipe, inst)) {
++        return false;
++    }
++    if (sfpu) {
++        s.sfpu_issued = g_clock;
++        units::stats.sfpu++;
++        units::stats.by_pipe[pipe]++;
++        s.sfpu_done = std::max(s.sfpu_done, g_clock + (on_dst ? units::SFPU_HOLD : 2));
++        s.sfpu_late = 0;
++        switch (opcode) {
++            case TENSIX_OPCODE_SFPMAD: s.sfpu_late = (bits<3,0>(inst) & 8) ? 0xFF : 1u << bits<7,4>(inst); break;
++            case TENSIX_OPCODE_SFPADD: case TENSIX_OPCODE_SFPMUL: case TENSIX_OPCODE_SFPMULI: case TENSIX_OPCODE_SFPADDI:
++            case TENSIX_OPCODE_SFPMUL24:
++                s.sfpu_late = 1u << bits<7,4>(inst); break;
++            case TENSIX_OPCODE_SFPLUT: s.sfpu_late = 1u << bits<23,20>(inst); break;
++            case TENSIX_OPCODE_SFPLUTFP32: s.sfpu_late = 1u << bits<7,4>(inst); break;
++            case TENSIX_OPCODE_SFPSWAP: s.sfpu_late = ~0u; break;
++            case TENSIX_OPCODE_SFPSHFT2: s.sfpu_late = ((bits<3,0>(inst) >= 2) && (bits<3,0>(inst) <= 4)) ? ~0u : 0; break;
++            default: break;
++        }
++        if (on_dst) {
++            units::hold_half(s, half, units::SFPU, g_clock + units::SFPU_HOLD + 1);
++        }
++    } else if (fpu) {
++        s.fpu_issued = g_clock;
++        units::stats.fpu++;
++        units::stats.mvmul += opcode == TENSIX_OPCODE_MVMUL;
++        s.fpu_done = std::max(s.fpu_done, g_clock + units::DST_BLOCK);
++        if (fpu & 2) {
++            s.block[row / 8] = g_clock + units::DST_BLOCK + 1;
++        }
++        if (on_dst) {
++            units::hold_half(s, half, units::FPU, g_clock + units::DST_BLOCK + 1);
++        }
++    }
++    return true;
++}
++
+ bool tensix_decode_and_execute(TensixState *p_tensix, uint32_t pipe, uint32_t inst) {
+     if (p_tensix->wait_block[pipe] && block_mask_holds(p_tensix->wait_block[pipe], inst)) {
+         p_tensix->wait_block[pipe] = 0;
+     }
+-    return tensix_execute_inst(p_tensix, pipe, inst);
++    return units::on ? units_execute(p_tensix, pipe, inst) : tensix_issue(p_tensix, pipe, inst);
+ }

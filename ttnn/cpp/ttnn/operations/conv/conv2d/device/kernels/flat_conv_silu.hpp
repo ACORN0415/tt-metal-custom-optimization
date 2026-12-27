@@ -2,8 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// SiLU of whole bf16 DST tiles: 32 values in 11 clocks of the SFPU, or 14 instructions without
-// SFPLOADMACRO (silu_tile: 27).
+// SiLU of whole bf16 DST tiles: 32 values in 11 clocks of the SFPU.  Without SFPLOADMACRO they are 14 instructions
+// (silu_tile: 27), in 16.5 clocks on the pack thread and 20 on the math thread.
 //
 //   silu(x) = max(x, 0) - t / (1 + e^t),  t = min(|x|, 87)
 //
@@ -24,13 +24,8 @@
 
 namespace flat_silu {
 
-constexpr uint32_t ROW_LENGTH = 14;  // in the SFPU's half of the replay buffer
-constexpr uint32_t FP16B = 2;        // SFPLOAD / SFPSTORE format
-#ifdef DISABLE_SFPLOADMACRO
-constexpr uint32_t C1 = 5;
-#else
-constexpr uint32_t C1 = 11;  // -1 for everyone else: see restore_constants()
-#endif
+constexpr uint32_t FP16B = 2;  // SFPLOAD / SFPSTORE format
+constexpr uint32_t C1 = 11;    // -1 for everyone else: see restore_constants()
 
 template <uint32_t LREG, float VALUE>
 inline void load_constant() {
@@ -49,22 +44,16 @@ inline void load_constants() {
     TTI_SFPCONFIG(0, 13, 0);
     load_constant<0, 1.45473593f>();
     TTI_SFPCONFIG(0, 14, 0);
-    load_constant<6, 1.4426950408889634f>();  // 1 / ln2
-    load_constant<7, 639.0f>();
-#ifdef DISABLE_SFPLOADMACRO
-    load_constant<C1, -0.69363870f>();
-#else
     load_constant<0, -0.69363870f>();
     TTI_SFPCONFIG(0, C1, 0);
-#endif
+    load_constant<6, 1.4426950408889634f>();  // 1 / ln2
+    load_constant<7, 639.0f>();
 }
 
 // At the end of the kernel, on the thread that has used the SFPU last.
 inline void restore_constants() {
-#ifndef DISABLE_SFPLOADMACRO
     load_constant<0, -1.0f>();
-    TTI_SFPCONFIG(0, 11, 0);
-#endif
+    TTI_SFPCONFIG(0, C1, 0);
 }
 
 // Once per thread.
@@ -87,9 +76,14 @@ FORCE_INLINE bool is_used(
 }
 
 #if defined(DISABLE_SFPLOADMACRO) || !defined(TRISC_PACK)
+// The SFPU stalls an instruction that reads what a multiply-add has written the clock before, and any that follows a
+// swap: a row on its own takes 20 clocks for its 14 instructions.
+#ifdef TRISC_MATH
+constexpr uint32_t ROWS = 1, LENGTH = 14;  // all that there is in the SFPU's half of the replay buffer
+
 // Whenever something else has used the replay buffer.
 inline void record() {
-    ckernel::load_replay_buf(0, ROW_LENGTH, [] {
+    ckernel::load_replay_buf(0, LENGTH, [] {
         TTI_SFPLOAD(0, FP16B, ckernel::ADDR_MOD_7, 0);   // x
         TTI_SFPABS(0, 0, 1, 1);                          // t = |x|
         TTI_SFPSWAP(0, 12, 1, 1);                        // t = min(t, 87)
@@ -106,6 +100,45 @@ inline void record() {
         TTI_SFPSTORE(0, FP16B, ckernel::ADDR_MOD_6, 0);  // and on to the next row
     });
 }
+#else
+// The same for two rows, the instructions of one where the other would stall: 33 clocks, of which the swaps cost 4 and
+// the last rounding 1.  The six registers that the constants leave allow no better order of these two rows.  Loading
+// the next row before that rounding would, but the end of a run and the faces left out would have to undo that.
+constexpr uint32_t ROWS = 2, LENGTH = 28;
+
+inline void record() {
+    ckernel::load_replay_buf(0, LENGTH, [] {
+        TTI_SFPLOAD(0, FP16B, ckernel::ADDR_MOD_7, 0);       // x
+        TTI_SFPABS(0, 0, 1, 1);                              // t
+        TTI_SFPSWAP(0, 12, 1, 1);                            // t
+        TTI_SFPMAD(1, 6, 7, 2, 0);                           // e
+        /**/ TTI_SFPLOAD(3, FP16B, ckernel::ADDR_MOD_7, 2);  // x of the second row
+        TTI_SFPSHFT(9, 2, 2, 1);                             // e
+        TTI_SFPSETEXP(127, 2, 4, 1);                         // m
+        TTI_SFPMAD(4, 13, C1, 5, 0);                         // q
+        TTI_SFPSWAP(0, 0, 9, 1);                             // x
+        TTI_SFPMAD(5, 4, 14, 4, 0);                          // q
+        /**/ TTI_SFPABS(0, 3, 5, 1);
+        /**/ TTI_SFPSWAP(0, 12, 5, 1);
+        TTI_SFPMAD(2, 4, 10, 2, 0);  // e * q + 1
+        /**/ TTI_SFPMAD(5, 6, 7, 4, 0);
+        TTI_SFPARECIP(0, 2, 2, 0);  // y
+        /**/ TTI_SFPSHFT(9, 4, 4, 1);
+        TTI_SFPMAD(1, 2, 0, 0, 1);  // x - t * y
+        /**/ TTI_SFPSETEXP(127, 4, 1, 1);
+        /**/ TTI_SFPMAD(1, 13, C1, 2, 0);
+        /**/ TTI_SFPSWAP(0, 3, 9, 1);
+        /**/ TTI_SFPMAD(2, 1, 14, 1, 0);
+        TTI_SFP_STOCH_RND(0, 0, 0, 0, 0, 1);
+        /**/ TTI_SFPMAD(4, 1, 10, 1, 0);
+        TTI_SFPSTORE(0, FP16B, ckernel::ADDR_MOD_6, 0);
+        /**/ TTI_SFPARECIP(0, 1, 0, 0);
+        /**/ TTI_SFPMAD(5, 0, 3, 0, 1);
+        /**/ TTI_SFP_STOCH_RND(0, 0, 0, 0, 0, 1);
+        /**/ TTI_SFPSTORE(0, FP16B, ckernel::ADDR_MOD_6, 0);
+    });
+}
+#endif
 
 inline void run(uint32_t h, uint32_t w, int32_t halves, uint32_t rows, bool upper_half_of_first) {
     TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
@@ -114,8 +147,8 @@ inline void run(uint32_t h, uint32_t w, int32_t halves, uint32_t rows, bool uppe
             for (uint32_t face = 0; face < 4; ++face) {
                 if (is_used(row, column, face, halves, rows, upper_half_of_first)) {
 #pragma GCC unroll 8
-                    for (uint32_t i = 0; i < 8; ++i) {
-                        TTI_REPLAY(0, ROW_LENGTH, 0, 0);
+                    for (uint32_t i = 0; i < 8 / ROWS; ++i) {
+                        TTI_REPLAY(0, LENGTH, 0, 0);
                     }
                 } else {
                     TTI_INCRWC(0, 8, 0, 0);
@@ -125,7 +158,6 @@ inline void run(uint32_t h, uint32_t w, int32_t halves, uint32_t rows, bool uppe
         }
     }
 }
-
 #endif
 
 #ifndef DISABLE_SFPLOADMACRO
