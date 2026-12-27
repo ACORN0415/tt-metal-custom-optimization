@@ -12,7 +12,7 @@
      }
 --- a/src/tile.cpp
 +++ b/src/tile.cpp
-@@ -17,6 +17,109 @@
+@@ -17,6 +17,116 @@
  static constexpr uint32_t NIU_CFG_0_CMD_BUFFER_FIFO_EN = 1u << 16;
  #endif
  
@@ -23,6 +23,7 @@
 +#include <cstdlib>
 +#include <cstring>
 +#include <functional>
++#include <memory>
 +#include <queue>
 +#include <vector>
 +namespace lat {
@@ -42,6 +43,11 @@
 +static uint64_t way(uint32_t noc, uint32_t from, uint32_t to) { return NIU + HOP * hops(noc, from, to); }
 +static uint64_t flits(uint32_t bytes) { return (bytes + 63) / 64; }
 +static void at(uint64_t due, std::function<void()> f) { events.push({due, orders++, std::move(f)}); }
++// What comes to a port (or a bank), whose last byte would get there at `there`, waits for what has come to it before,
++// which is not known until then.  f: with the clock at which it is through.
++static void arrive(uint64_t &free, uint64_t there, uint64_t clks, std::function<void(uint64_t)> f) {
++    at(there - clks, [=, &free]() { f(claim(free, there - clks, clks)); });
++}
 +
 +// "Software that sets NOC_CMD_PATH_RESERVE should keep other broadcasts off the routers that its broadcast passes through
 +// while it is in flight" (tt-isa-documentation, BlackholeA0/NoC/MemoryMap.md, NOC_CMD_PATH_RESERVE): otherwise a NoC of a
@@ -49,12 +55,14 @@
 +// Diagrams/Src/NoC.lua.
 +struct Broadcast {
 +    uint32_t from;  // the coordinate of the initiator
-+    uint64_t end;   // when the last acknowledgement is back
++    uint32_t tile;
++    std::shared_ptr<uint64_t> end;  // when the last acknowledgement is back, as far as is known
 +    bool reserves;
 +    std::bitset<W * H> routers, far;  // far: two or more hops past that of the initiator
 +};
 +static std::vector<Broadcast> in_flight[2];
 +static bool open_link[256][2];  // the last request of the NIU was linked to the next one
++static std::shared_ptr<uint64_t> last_end[256][2];
 +static uint64_t hazards;
 +static struct Report {
 +    ~Report() { if (on) { fprintf(stderr, "LATENCY: %lu broadcasts met another one on their way\n", (unsigned long)hazards); } }
@@ -92,10 +100,9 @@
 +}
 +static void check(uint32_t noc, uint32_t tile, Broadcast b, bool linked, uint64_t now) {
 +    auto &others = in_flight[noc];
-+    std::erase_if(others, [&](const Broadcast &o) { return o.end <= now; });
++    std::erase_if(others, [&](const Broadcast &o) { return *o.end <= now && !open_link[o.tile][noc]; });
 +    if (open_link[tile][noc]) {  // of the same transaction as the one before it, whose way is free
 +        open_link[tile][noc] = linked;
-+        for (auto &o : others) { if (o.from == b.from) { o.end = std::max(o.end, b.end); } }
 +        return;
 +    }
 +    open_link[tile][noc] = linked;
@@ -122,7 +129,7 @@
  static uint64_t translate_pci_dma_addr(uint64_t addr, uint32_t size);
  static std::pair<char, uint32_t> coord_to_tile(uint32_t coord);
  static uint32_t tile_to_coord(char tile_type, uint32_t tile_id);
-@@ -1328,6 +1431,11 @@
+@@ -1328,6 +1438,11 @@
          NOC_REGS_NOC_AT_DATA_CASES()
              return p_tile->noc_at_data[noc_instance][cmd_buf];
          NOC_REGS_NOC_CMD_CTRL_CASES()
@@ -134,7 +141,7 @@
              return 0; // always return "done" right now
  #if TT_ARCH_VERSION == 1
          NOC_REGS_NOC_CMD_BUF_AVAIL_CASES()
-@@ -1452,6 +1560,12 @@
+@@ -1452,6 +1567,12 @@
      auto [src_tile_type, src_tile_id] = coord_to_tile(src_coordinate);
      auto [dst_tile_type, dst_tile_id] = coord_to_tile(dst_coordinate);
  
@@ -147,16 +154,19 @@
      if (bits<5,5>(noc_ctrl)) { // multicast
          TTSIM_VERIFY((noc_at_len_be >= 1) && (noc_at_len_be <= NOC_MAX_PACKET_SIZE), UnsupportedFunctionality, "multicast: noc_at_len_be=%d", noc_at_len_be);
          TTSIM_VERIFY(src_tile_type == tile_type, UnsupportedFunctionality, "multicast: src_tile_type=%c", src_tile_type);
-@@ -1487,6 +1601,23 @@
+@@ -1487,6 +1608,26 @@
              TTSIM_VERIFY(dst_start_x <= dst_end_x, UnsupportedFunctionality, "dst_start_x=%d dst_end_x=%d", dst_start_x, dst_end_x);
              TTSIM_VERIFY(dst_start_y <= dst_end_y, UnsupportedFunctionality, "dst_start_y=%d dst_end_y=%d", dst_start_y, dst_end_y);
          }
 +        uint64_t t_out = 0;
-+        std::vector<uint8_t> *payload = nullptr;
++        std::shared_ptr<std::vector<uint8_t>> payload;
++        std::shared_ptr<uint64_t> end;
 +        if (lat::on) {
 +            t_out = lat::claim(lat::out_free[tile_id][noc_instance], g_clock, 1 + lat::flits(noc_at_len_be));
 +            lat::busy_until[tile_id][noc_instance][cmd_buf] = t_out;
-+            payload = new std::vector<uint8_t>(&p_tile->sram[src_addr], &p_tile->sram[src_addr] + noc_at_len_be);
++            payload = std::make_shared<std::vector<uint8_t>>(&p_tile->sram[src_addr], &p_tile->sram[src_addr] + noc_at_len_be);
++            if (!lat::open_link[tile_id][noc_instance]) { lat::last_end[tile_id][noc_instance] = std::make_shared<uint64_t>(0); }
++            end = lat::last_end[tile_id][noc_instance];
 +            const bool nonposted = bits<4,4>(noc_ctrl);
 +            if (nonposted) { p_tile->niu_mst_reqs_outstanding[noc_instance][txn_id]++; }
 +            lat::at(t_out, [=]() {
@@ -171,35 +181,40 @@
          for (uint32_t dst_y = dst_start_y; dst_y <= dst_end_y; dst_y++) {
              for (uint32_t dst_x = dst_start_x; dst_x <= dst_end_x; dst_x++) {
                  if ((p_tile->base.router_cfg_1[noc_instance] & (1ull << dst_x)) ||
-@@ -1502,6 +1633,20 @@
+@@ -1502,6 +1643,23 @@
                      }
                      noc_check_self_overlap(src_addr, dst_addr, noc_at_len_be);
                  }
 +                if (lat::on) {
 +                    const uint64_t there = t_out + lat::MCAST + lat::way(noc_instance, src_coordinate, dst_coordinate);
-+                    lat::claim(lat::in_free[multicast_tile_id][noc_instance], there - lat::flits(noc_at_len_be), lat::flits(noc_at_len_be));
-+                    const uint64_t due = std::max(there, lat::in_free[multicast_tile_id][noc_instance]);
-+                    lat::at(due, [=]() { tile_wr_bytes(dst_coordinate, dst_addr, payload->data(), noc_at_len_be); });
-+                    last_ack = std::max(last_ack, due + lat::MCAST + lat::way(noc_instance, dst_coordinate, src_coordinate));
-+                    if (bits<4,4>(noc_ctrl)) {
-+                        lat::at(due + lat::MCAST + lat::way(noc_instance, dst_coordinate, src_coordinate), [=]() {
-+                            p_tile->niu_mst_wr_ack_received[noc_instance]++;
-+                            p_tile->niu_mst_reqs_outstanding[noc_instance][txn_id]--;
-+                        });
-+                    }
++                    const uint64_t back = lat::MCAST + lat::way(noc_instance, dst_coordinate, src_coordinate);
++                    const bool nonposted = bits<4,4>(noc_ctrl);
++                    last_ack = std::max(last_ack, there + back);
++                    lat::arrive(lat::in_free[multicast_tile_id][noc_instance], there, lat::flits(noc_at_len_be), [=](uint64_t due) {
++                        lat::at(due, [=]() { tile_wr_bytes(dst_coordinate, dst_addr, payload->data(), noc_at_len_be); });
++                        *end = std::max(*end, due + back);
++                        if (nonposted) {
++                            lat::at(due + back, [=]() {
++                                p_tile->niu_mst_wr_ack_received[noc_instance]++;
++                                p_tile->niu_mst_reqs_outstanding[noc_instance][txn_id]--;
++                            });
++                        }
++                    });
 +                    continue;
 +                }
                  tile_wr_bytes(dst_coordinate, dst_addr, &p_tile->sram[src_addr], noc_at_len_be);
                  if (bits<4,4>(noc_ctrl)) { // nonposted
                      p_tile->niu_mst_wr_ack_received[noc_instance]++;
-@@ -1510,7 +1655,13 @@
+@@ -1510,7 +1668,15 @@
                  }
              }
          }
 -        if (bits<4,4>(noc_ctrl)) { // nonposted
 +        if (lat::on) {
 +            auto b = lat::broadcast(noc_instance, src_coordinate, dst_start_x, dst_start_y, dst_end_x, dst_end_y, bits<16,16>(noc_ctrl));
-+            b.end = last_ack;
++            *end = std::max(*end, last_ack);
++            b.end = end;
++            b.tile = tile_id;
 +            b.reserves = bits<8,8>(noc_ctrl);
 +            lat::check(noc_instance, tile_id, b, bits<6,6>(noc_ctrl), g_clock);
 +            // counted when it leaves
@@ -207,7 +222,7 @@
              p_tile->niu_mst_nonposted_wr_req_sent[noc_instance]++;
              // NIU_MST_REQS_OUTSTANDING_ID is incremented once per request
              // This is the only transaction type that does not result in a net zero change in the counter
-@@ -1536,6 +1687,25 @@
+@@ -1536,6 +1702,25 @@
          // A posted atomic gets no response, so its old value never comes back to dst_addr
          bool posted = !bits<4,4>(noc_ctrl);
          uint32_t old_data;
@@ -233,7 +248,7 @@
          tile_rd_bytes(src_coordinate, src_addr, &old_data, 4);
          uint32_t data = old_data + noc_at_data;
          tile_wr_bytes(src_coordinate, src_addr, &data, 4);
-@@ -1573,6 +1743,19 @@
+@@ -1573,6 +1758,19 @@
  #endif
          }
          uint32_t noc_at_data = p_tile->noc_at_data[noc_instance][cmd_buf];
@@ -253,14 +268,14 @@
          tile_wr_bytes(src_coordinate, src_addr, &noc_at_data, sizeof(noc_at_data));
          if (bits<4,4>(noc_ctrl)) { // nonposted
              p_tile->niu_mst_wr_ack_received[noc_instance]++;
-@@ -1592,6 +1775,34 @@
+@@ -1592,6 +1790,39 @@
          if ((dst_tile_type == tile_type) && (dst_tile_id == tile_id)) {
              noc_check_self_overlap(src_addr, dst_addr, noc_at_len_be);
          }
 +        if (lat::on) {
 +            const uint64_t t_out = lat::claim(lat::out_free[tile_id][noc_instance], g_clock, 1 + lat::flits(noc_at_len_be));
 +            lat::busy_until[tile_id][noc_instance][cmd_buf] = t_out;
-+            auto *payload = new std::vector<uint8_t>(&p_tile->sram[src_addr], &p_tile->sram[src_addr] + noc_at_len_be);
++            const auto payload = std::make_shared<std::vector<uint8_t>>(&p_tile->sram[src_addr], &p_tile->sram[src_addr] + noc_at_len_be);
 +            const bool nonposted = bits<4,4>(noc_ctrl);
 +            lat::at(t_out, [=]() {
 +                if (memcmp(payload->data(), &p_tile->sram[src_addr], noc_at_len_be) != 0) {
@@ -269,48 +284,56 @@
 +                }
 +                if (nonposted) { p_tile->niu_mst_nonposted_wr_req_sent[noc_instance]++; } else { p_tile->niu_mst_posted_wr_req_sent[noc_instance]++; }
 +            });
-+            uint64_t there = t_out + lat::way(noc_instance, src_coordinate, dst_coordinate);
++            const uint64_t there = t_out + lat::way(noc_instance, src_coordinate, dst_coordinate);
++            const uint64_t way_back = lat::way(noc_instance, dst_coordinate, src_coordinate);
++            if (nonposted) { p_tile->niu_mst_reqs_outstanding[noc_instance][txn_id]++; }
++            const auto written = [=](uint64_t due) {
++                lat::at(due, [=]() { tile_wr_bytes(dst_coordinate, dst_addr, payload->data(), noc_at_len_be); });
++                if (nonposted) {
++                    lat::at(due + way_back, [=]() {
++                        p_tile->niu_mst_wr_ack_received[noc_instance]++;
++                        p_tile->niu_mst_reqs_outstanding[noc_instance][txn_id]--;
++                    });
++                }
++            };
 +            if (dst_tile_type == 'D') {
-+                there = std::max(there, lat::claim(lat::bank_free[dst_tile_id % 16], there - noc_at_len_be / lat::BANK, noc_at_len_be / lat::BANK));
++                lat::arrive(lat::bank_free[dst_tile_id % 16], there, noc_at_len_be / lat::BANK, written);
 +            } else if (dst_tile_type == 'T') {
-+                there = std::max(there, lat::claim(lat::in_free[dst_tile_id][noc_instance], there - lat::flits(noc_at_len_be), lat::flits(noc_at_len_be)));
-+            }
-+            lat::at(there, [=]() { tile_wr_bytes(dst_coordinate, dst_addr, payload->data(), noc_at_len_be); delete payload; });
-+            if (nonposted) {
-+                p_tile->niu_mst_reqs_outstanding[noc_instance][txn_id]++;
-+                lat::at(there + lat::way(noc_instance, dst_coordinate, src_coordinate), [=]() {
-+                    p_tile->niu_mst_wr_ack_received[noc_instance]++;
-+                    p_tile->niu_mst_reqs_outstanding[noc_instance][txn_id]--;
-+                });
++                lat::arrive(lat::in_free[dst_tile_id][noc_instance], there, lat::flits(noc_at_len_be), written);
++            } else {
++                written(there);
 +            }
 +            return;
 +        }
          tile_wr_bytes(dst_coordinate, dst_addr, &p_tile->sram[src_addr], noc_at_len_be);
          if (bits<4,4>(noc_ctrl)) { // nonposted
              p_tile->niu_mst_wr_ack_received[noc_instance]++;
-@@ -1630,6 +1841,28 @@
+@@ -1630,6 +1861,31 @@
                  noc_check_self_overlap(src_addr, dst_addr, noc_at_len_be);
              }
          }
 +        if (lat::on) {
 +            const uint64_t t_out = lat::claim(lat::out_free[tile_id][noc_instance], g_clock, 1);
 +            lat::busy_until[tile_id][noc_instance][cmd_buf] = t_out;
-+            uint64_t there = t_out + lat::way(noc_instance, dst_coordinate, src_coordinate);
-+            if (src_tile_type == 'D') {
-+                there = lat::claim(lat::bank_free[src_tile_id % 16], there, noc_at_len_be / lat::BANK) + lat::DRAM_ACCESS;
-+            } else if (src_tile_type == 'T') {
-+                there = lat::claim(lat::out_free[src_tile_id][noc_instance], there, lat::flits(noc_at_len_be));
-+            }
++            const uint64_t there = t_out + lat::way(noc_instance, dst_coordinate, src_coordinate);
 +            p_tile->niu_mst_reqs_outstanding[noc_instance][txn_id]++;
-+            auto *payload = new std::vector<uint8_t>(noc_at_len_be);
-+            const uint64_t back = there + lat::way(noc_instance, src_coordinate, dst_coordinate);
-+            const uint64_t due = std::max(back, lat::claim(lat::in_free[tile_id][noc_instance], back - lat::flits(noc_at_len_be), lat::flits(noc_at_len_be)));
-+            lat::at(there, [=]() { tile_rd_bytes(src_coordinate, src_addr, payload->data(), noc_at_len_be); });
-+            lat::at(due, [=]() {
-+                memcpy(&p_tile->sram[dst_addr], payload->data(), noc_at_len_be);
-+                p_tile->niu_mst_rd_resp_received[noc_instance]++;
-+                p_tile->niu_mst_reqs_outstanding[noc_instance][txn_id]--;
-+                delete payload;
++            lat::at(there, [=]() {
++                uint64_t leaves = there;
++                if (src_tile_type == 'D') {
++                    leaves = lat::claim(lat::bank_free[src_tile_id % 16], there, noc_at_len_be / lat::BANK) + lat::DRAM_ACCESS;
++                } else if (src_tile_type == 'T') {
++                    leaves = lat::claim(lat::out_free[src_tile_id][noc_instance], there, lat::flits(noc_at_len_be));
++                }
++                const auto payload = std::make_shared<std::vector<uint8_t>>(noc_at_len_be);
++                lat::at(leaves, [=]() { tile_rd_bytes(src_coordinate, src_addr, payload->data(), noc_at_len_be); });
++                const uint64_t back = leaves + lat::way(noc_instance, src_coordinate, dst_coordinate);
++                lat::arrive(lat::in_free[tile_id][noc_instance], back, lat::flits(noc_at_len_be), [=](uint64_t due) {
++                    lat::at(due, [=]() {
++                        memcpy(&p_tile->sram[dst_addr], payload->data(), noc_at_len_be);
++                        p_tile->niu_mst_rd_resp_received[noc_instance]++;
++                        p_tile->niu_mst_reqs_outstanding[noc_instance][txn_id]--;
++                    });
++                });
 +            });
 +            return;
 +        }
