@@ -197,8 +197,7 @@ ttnn::Tensor upsample_tiled(
         const auto out_mem_config = memory_config.value_or(input_tensor.memory_config());
         if (output_tensor.has_value() ? output_tensor->logical_shape()[-2] == out_rows &&
                                             output_channel_offset + channels <= output_tensor->logical_shape()[-1]
-                                      : out_mem_config.is_dram() && !out_mem_config.is_sharded() &&
-                                            output_channel_offset == 0) {
+                                      : !out_mem_config.is_sharded() && output_channel_offset == 0) {
             const ttnn::Tensor output =
                 output_tensor.has_value()
                     ? *output_tensor

@@ -15,10 +15,10 @@
 //   stride 2: a pair of pixels (2 * SB bytes) is one stick.  Window row 0 reads the even source rows, +1 / -1 the odd
 //             ones; window columns 0, +1 are the pair itself and -1 the second pixel of the pair before it, read
 //             from a copy with the last pair of every row zeroed (four images: even, even-, odd, odd-).
-// F is the core's own span of the input tile rows, read from DRAM and untilized here: no halo exchange.
+// F is the core's own span of the input tile rows, read and untilized here: no halo exchange.
 // With Config::IN_PLANES nothing is untilized, copied or tilized: F consists of planes of 16 channels, of
-// which a face of an input tile is 16 consecutive pixels.  The data-movement kernels read the faces from DRAM to where
-// they belong, and the activations are multiplied from there (flat_conv_planes.hpp), with stride 2 after another step
+// which a face of an input tile is 16 consecutive pixels.  The data-movement kernels read the faces to where they
+// belong, and the activations are multiplied from there (flat_conv_planes.hpp), with stride 2 after another step
 // (flat_conv_split.hpp).
 #pragma once
 
@@ -117,9 +117,9 @@ __attribute__((noinline)) void start_step(uint32_t step, uint32_t go) {
     }
 }
 #endif
-// Block until the cores of the barrier have finished the steps before this one: their outputs are in DRAM, so this step
-// may read them (what other cores are still busy with has nothing to do with it), and, because a core's last output
-// tile leaves L1 after everything else is done, its L1 is free on every one of them.
+// Block until the cores of the barrier have finished the steps before this one: their outputs have arrived, so this
+// step may read them (what other cores are still busy with has nothing to do with it), and, because a core's last
+// output tile leaves L1 after everything else is done, its L1 is free on every one of them.
 FORCE_INLINE void wait_for_step(uint32_t step) {
     if (step == 0) {
         return;
@@ -155,38 +155,78 @@ struct FlatRegion {
     }
 };
 
-// Every tensor is a DRAM-interleaved one of bf16 tiles.
-constexpr auto accessor_args = TensorAccessorArgs<ACCESSOR_CT_BASE>();
-
-// Where a page of such a tensor is: its place in the firmware's tables of DRAM banks, and its address in the bank.
+// The address of a tensor in its banks.  If it depends on the tensor in which memory they are: + 1 for L1.
+FORCE_INLINE uint32_t address_of(uint32_t step, FlatStepArg arg, FlatTensor tensor) {
+    return step_arg(step, arg) + (TENSORS_IN == IN_BOTH && tensor.in_l1());
+}
+// Where a page of a tensor is: its place in the firmware's tables of the banks, and its address in the bank.
+template <uint32_t IN>
 struct TilePage {
-    const std::remove_extent_t<std::remove_extent_t<decltype(dram_bank_to_noc_xy)>>* xy;
-    const std::remove_extent_t<decltype(bank_to_dram_offset)>* offset;
+    struct OneMemory {
+        static constexpr uint32_t NUMBER = IN == IN_L1 ? NUM_L1_BANKS : NUM_DRAM_BANKS;
+        static const bank_noc_xy_t* first() {
+            return IN == IN_L1 ? l1_bank_to_noc_xy[noc_index] : dram_bank_to_noc_xy[noc_index];
+        }
+        static const bank_noc_xy_t* end() { return first() + NUMBER; }
+        static uint32_t number() { return NUMBER; }
+    };
+    struct EitherMemory {
+        const bank_noc_xy_t* xy_end;
+        uint32_t banks;
+        const bank_noc_xy_t* end() const { return xy_end; }
+        uint32_t number() const { return banks; }
+    };
+    const bank_noc_xy_t* xy;
+    const int32_t* offset;
     uint32_t bank_address;
+    [[no_unique_address]] std::conditional_t<IN == IN_BOTH, EitherMemory, OneMemory> banks;
 
     FORCE_INLINE void next() {  // on to the page after it
         ++offset;
-        if (++xy == &dram_bank_to_noc_xy[noc_index][NUM_DRAM_BANKS]) {
-            xy = &dram_bank_to_noc_xy[noc_index][0];
-            offset = &bank_to_dram_offset[0];
+        if (++xy == banks.end()) {
+            xy -= banks.number();
+            offset -= banks.number();
             bank_address += TILE_BYTES;
         }
     }
 };
-FORCE_INLINE TilePage find_page(uint32_t address, uint32_t page) {
-    const uint32_t bank_row = interleaved_addr_gen::get_bank_offset_index<true>(page);
-    const uint32_t bank = interleaved_addr_gen::get_bank_index<true>(page, bank_row);
-    return {&dram_bank_to_noc_xy[noc_index][bank], &bank_to_dram_offset[bank], address + bank_row * TILE_BYTES};
+template <uint32_t IN>
+FORCE_INLINE TilePage<IN> find_page(uint32_t address, uint32_t page) {  // IN == TENSORS_IN: address_of()
+    const auto find = [&]<bool DRAM>() __attribute__((always_inline)) {
+        const bank_noc_xy_t* const xy = DRAM ? dram_bank_to_noc_xy[noc_index] : l1_bank_to_noc_xy[noc_index];
+        const int32_t* const offset = DRAM ? bank_to_dram_offset : bank_to_l1_offset;
+        const uint32_t bank_row = interleaved_addr_gen::get_bank_offset_index<DRAM>(page);
+        const uint32_t bank = interleaved_addr_gen::get_bank_index<DRAM>(page, bank_row);
+        const uint32_t bank_address = address - (IN == IN_BOTH && !DRAM) + bank_row * TILE_BYTES;
+        if constexpr (IN == IN_BOTH) {
+            constexpr uint32_t BANKS = DRAM ? NUM_DRAM_BANKS : NUM_L1_BANKS;
+            return TilePage<IN>{xy + bank, offset + bank, bank_address, {xy + BANKS, BANKS}};
+        } else {
+            return TilePage<IN>{xy + bank, offset + bank, bank_address, {}};
+        }
+    };
+    if constexpr (IN == IN_BOTH) {
+        return address % 2 == 0 ? find.template operator()<true>() : find.template operator()<false>();
+    } else {
+        return find.template operator()<IN == IN_DRAM>();
+    }
 }
 
-// Reads a block of tile pages of such a tensor into consecutive L1 tiles, one NoC packet each: `rows` rows (at least
+// Reads a block of tile pages of a tensor into consecutive L1 tiles, one NoC packet each: `rows` rows (at least
 // one) of `n` pages, `pitch` pages apart, from `page` on, which is at `at`.  Calls wait() when there is nothing left to
 // do before the first request.  Compared with
 // noc_async_read_one_packet(accessor.get_noc_addr(page), ...) the bank of a page follows from that of the one before,
 // and only the NoC registers that change from page to page are written.
-template <uint32_t BYTES = TILE_BYTES, typename Wait>
+template <uint32_t BYTES = TILE_BYTES, uint32_t IN, typename Wait>
 FORCE_INLINE void read_pages(
-    TilePage at, uint32_t address, uint32_t page, uint32_t pitch, uint32_t rows, uint32_t n, uint32_t l1, Wait wait) {
+    TilePage<IN> at,
+    uint32_t address,
+    uint32_t page,
+    uint32_t pitch,
+    uint32_t rows,
+    uint32_t n,
+    uint32_t l1,
+    Wait wait) {
     static_assert(noc_mode == DM_DEDICATED_NOC);  // of the counter below
     if (n == pitch) {
         n *= rows;
@@ -197,12 +237,12 @@ FORCE_INLINE void read_pages(
     wait();
     while (true) {
         do {
-            const uint32_t coordinate = *at.xy, dram = at.bank_address + *at.offset;
+            const uint32_t coordinate = *at.xy, source = at.bank_address + *at.offset;
             while (!noc_cmd_buf_ready(noc_index, read_cmd_buf)) {
             }
-            DEBUG_SANITIZE_NOC_READ_TRANSACTION(noc_index, get_noc_addr_helper(coordinate, dram), l1, BYTES);
+            DEBUG_SANITIZE_NOC_READ_TRANSACTION(noc_index, get_noc_addr_helper(coordinate, source), l1, BYTES);
             NOC_CMD_BUF_WRITE_REG(noc_index, read_cmd_buf, NOC_TARG_ADDR_COORDINATE, coordinate);
-            NOC_CMD_BUF_WRITE_REG(noc_index, read_cmd_buf, NOC_TARG_ADDR_LO, dram);
+            NOC_CMD_BUF_WRITE_REG(noc_index, read_cmd_buf, NOC_TARG_ADDR_LO, source);
             NOC_CMD_BUF_WRITE_REG(noc_index, read_cmd_buf, NOC_RET_ADDR_LO, l1);
             NOC_CMD_BUF_WRITE_REG(noc_index, read_cmd_buf, NOC_CMD_CTRL, NOC_CTRL_SEND_REQ);
             at.next();
@@ -212,18 +252,19 @@ FORCE_INLINE void read_pages(
             return;
         }
         page += pitch;
-        at = find_page(address, page);
+        at = find_page<IN>(address, page);
         end += n * TILE_BYTES;
     }
 }
 constexpr auto NO_WAIT = []() __attribute__((always_inline)) {};
 // Before the first of several read_tiles, and again after any other read: the registers that they leave alone.
 FORCE_INLINE void begin_read_tiles() { noc_async_read_one_packet_set_state(0, TILE_BYTES); }
+template <uint32_t IN>
 FORCE_INLINE void read_tiles(uint32_t address, uint32_t page, uint32_t pitch, uint32_t rows, uint32_t n, uint32_t dst) {
-    read_pages(find_page(address, page), address, page, pitch, rows, n, dst, NO_WAIT);
+    read_pages(find_page<IN>(address, page), address, page, pitch, rows, n, dst, NO_WAIT);
 }
 // After begin_read_tiles, which it leaves in force: the lower halves of a row of n tiles, into the upper ones.
-inline void read_lower_halves(TilePage at, uint32_t n, uint32_t l1) {
+inline void read_lower_halves(TilePage<TENSORS_IN> at, uint32_t n, uint32_t l1) {
     constexpr uint32_t HALF = TILE_BYTES / 2;
     const auto set_length = [](uint32_t bytes) __attribute__((always_inline)) {
         while (!noc_cmd_buf_ready(noc_index, read_cmd_buf)) {
@@ -282,14 +323,14 @@ inline void zero(uint32_t dst, uint32_t bytes) {
 
 // A data-movement kernel's share of a step's input tile rows.
 struct InputRows {
-    uint32_t address, src_wt, page;  // the tensor and its width in tiles; the first page of the next row to read
-    TilePage at;
+    uint32_t address, src_wt, page;  // address_of() the tensor, its width in tiles; the first page to read
+    TilePage<TENSORS_IN> at;
 };
 // From row r (counted from v0) on.
-FORCE_INLINE InputRows input_rows(uint32_t step, uint32_t src_wt, uint32_t r) {
-    const uint32_t address = step_arg(step, ARG_IN_ADDR);
+FORCE_INLINE InputRows input_rows(uint32_t step, FlatTensor input, uint32_t r) {
+    const uint32_t address = address_of(step, ARG_IN_ADDR, input), src_wt = input.width();
     const uint32_t page = (step_arg(step, ARG_V0) + r) * src_wt + step_arg(step, ARG_IN_C0);
-    return {address, src_wt, page, find_page(address, page)};
+    return {address, src_wt, page, find_page<TENSORS_IN>(address, page)};
 }
 // After begin_read_tiles: issue the reads of the first n rows, as soon as wait() returns.
 template <typename Cfg, typename Wait>
@@ -366,18 +407,19 @@ FORCE_INLINE void clear_border(const FlatSpan& s, uint32_t f) {
     }
 }
 
-// IN_PLANES: a data-movement kernel's share of the input, rows [row, end) of faces, straight from the tiles in DRAM to
-// F.
+// IN_PLANES: a data-movement kernel's share of the input, rows [row, end) of faces, straight from the tiles of
+// the tensor to F.
 struct FacesToRead {
-    uint32_t address, src_wt, c0;  // the tensor, its width in tiles, and the first tile column
+    uint32_t address, src_wt, c0;  // address_of() the tensor, its width in tiles, and the first tile column
     uint32_t f;                    // where the first pixel of the image would be in F
     uint32_t row, end;
-    TilePage at;  // the first tile of `row`
+    TilePage<TENSORS_IN> at;  // the first tile of `row`
 };
 template <typename Cfg>
 FORCE_INLINE FacesToRead
-faces_to_read(uint32_t step, uint32_t src_wt, const FlatGeometry& g, uint32_t f, uint32_t r, uint32_t n) {
-    const uint32_t address = step_arg(step, ARG_IN_ADDR), c0 = step_arg(step, ARG_IN_C0), row = g.v0 + r;
+faces_to_read(uint32_t step, FlatTensor input, const FlatGeometry& g, uint32_t f, uint32_t r, uint32_t n) {
+    const uint32_t address = address_of(step, ARG_IN_ADDR, input), src_wt = input.width(),
+                   c0 = step_arg(step, ARG_IN_C0), row = g.v0 + r;
     return {
         address,
         src_wt,
@@ -385,16 +427,15 @@ faces_to_read(uint32_t step, uint32_t src_wt, const FlatGeometry& g, uint32_t f,
         f - static_cast<uint32_t>(g.f0) * Cfg::PIXEL_BYTES,
         row,
         row + n,
-        find_page(address, row / 2 * src_wt + c0)};
+        find_page<TENSORS_IN>(address, row / 2 * src_wt + c0)};
 }
 // Issues the reads from the faces of one row of tiles, the first of which is at `at`, from `skip` bytes into a tile on:
 // from all four, or (!BOTH) from the upper or the lower two.
 template <bool BOTH, bool SKIP_FIRST_HALF, bool SKIP_LAST_HALF>
 FORCE_INLINE void read_faces_of_tiles(
-    const TilePage& at, uint32_t skip, uint32_t l1, uint32_t ct, uint32_t plane_bytes) {
-    const auto* const banks_end = &dram_bank_to_noc_xy[noc_index][NUM_DRAM_BANKS];
-    auto [xy, offset, bank_address] = at;
-    bank_address += skip;
+    const TilePage<TENSORS_IN>& at, uint32_t skip, uint32_t l1, uint32_t ct, uint32_t plane_bytes) {
+    TilePage<TENSORS_IN> page = at;
+    page.bank_address += skip;
     const auto wait = []() __attribute__((always_inline)) {
         while (!noc_cmd_buf_ready(noc_index, read_cmd_buf)) {
         }
@@ -405,14 +446,14 @@ FORCE_INLINE void read_faces_of_tiles(
         NOC_CMD_BUF_WRITE_REG(noc_index, read_cmd_buf, NOC_CMD_CTRL, NOC_CTRL_SEND_REQ);
     };
     for (uint32_t left = ct; left > 0; --left) {
-        const uint32_t coordinate = *xy, dram = bank_address + *offset;
+        const uint32_t coordinate = *page.xy, source = page.bank_address + *page.offset;
         wait();
         NOC_CMD_BUF_WRITE_REG(noc_index, read_cmd_buf, NOC_TARG_ADDR_COORDINATE, coordinate);
         if (!SKIP_FIRST_HALF || left != ct) {
-            read(dram, l1);
+            read(source, l1);
             if constexpr (BOTH) {
                 wait();
-                read(dram + 2 * FACE_BYTES, l1 + FACE_BYTES);
+                read(source + 2 * FACE_BYTES, l1 + FACE_BYTES);
             }
         }
         l1 += plane_bytes;
@@ -420,19 +461,14 @@ FORCE_INLINE void read_faces_of_tiles(
             if (!SKIP_FIRST_HALF || left != ct) {
                 wait();
             }
-            read(dram + FACE_BYTES, l1);
+            read(source + FACE_BYTES, l1);
             if constexpr (BOTH) {
                 wait();
-                read(dram + 3 * FACE_BYTES, l1 + FACE_BYTES);
+                read(source + 3 * FACE_BYTES, l1 + FACE_BYTES);
             }
         }
         l1 += plane_bytes;
-        ++offset;
-        if (++xy == banks_end) {
-            xy = &dram_bank_to_noc_xy[noc_index][0];
-            offset = &bank_to_dram_offset[0];
-            bank_address += TILE_BYTES;
-        }
+        page.next();
     }
 }
 // After begin_read_planes, when `step` may start.  Of row `whole_rows` of the image's faces only the first last_bytes
@@ -448,7 +484,7 @@ __attribute__((noinline)) void read_faces(
     const uint32_t end = from.end, whole_end = whole_rows < end ? whole_rows : end;
     uint32_t row = from.row, page = row / 2 * from.src_wt + from.c0, l1 = from.f + row * FACE_BYTES;
     noc_reads_num_issued[noc_index] += (end - row) * (2 * ct - SKIP_FIRST_HALF - SKIP_LAST_HALF);
-    TilePage at = from.at;
+    TilePage<TENSORS_IN> at = from.at;
     wait_for_step(step);
     while (true) {
         uint32_t rows = 1;
@@ -471,7 +507,7 @@ __attribute__((noinline)) void read_faces(
         l1 += rows * FACE_BYTES;
         if (row % 2 == 0) {
             page += from.src_wt;
-            at = find_page(from.address, page);
+            at = find_page<TENSORS_IN>(from.address, page);
         }
     }
 }
@@ -490,7 +526,7 @@ FORCE_INLINE void read_planes(const FacesToRead& from, uint32_t step) {
 }
 
 // Stride 2 and IN_PLANES, see flat_conv_split.hpp.  Reads the pixels [first, end) of the rows of the image that are
-// even (`odd`: odd), counted without the others, from the faces in DRAM to `l1`, in all planes.
+// even (`odd`: odd), counted without the others, from the faces of the tensor to `l1`, in all planes.
 template <bool SKIP_FIRST_HALF, bool SKIP_LAST_HALF>
 __attribute__((noinline)) void read_pixels(
     const FacesToRead& from,
@@ -508,7 +544,7 @@ __attribute__((noinline)) void read_pixels(
         NOC_CMD_BUF_WRITE_REG(noc_index, read_cmd_buf, NOC_AT_LEN_BE, bytes);
     };
     const auto page_of = [&](uint32_t pixel) __attribute__((always_inline)) {
-        return find_page(from.address, pixel / 32 * from.src_wt + from.c0);
+        return find_page<TENSORS_IN>(from.address, pixel / 32 * from.src_wt + from.c0);
     };
     uint32_t x = first % w, pixel = (first / w * 2 + odd) * w + x, rows_of_faces = 0;
     for (uint32_t left = end - first; left > 0; pixel += w, x = 0) {
@@ -563,9 +599,10 @@ FORCE_INLINE PairSpan pair_span(const FlatGeometry& g, uint32_t f) {
 // Issues the reads of a data-movement kernel's share of them: [begin, end) of the pixels in the image, the odd rows
 // first.
 template <typename Cfg>
-FORCE_INLINE void read_pairs(uint32_t step, uint32_t src_wt, const PairSpan& s, uint32_t begin, uint32_t end) {
+FORCE_INLINE void read_pairs(uint32_t step, FlatTensor input, const PairSpan& s, uint32_t begin, uint32_t end) {
     constexpr auto read = read_pixels<Cfg::SKIP_FIRST_HALF, Cfg::SKIP_LAST_HALF>;
-    const FacesToRead from{.address = step_arg(step, ARG_IN_ADDR), .src_wt = src_wt, .c0 = step_arg(step, ARG_IN_C0)};
+    const FacesToRead from{
+        .address = address_of(step, ARG_IN_ADDR, input), .src_wt = input.width(), .c0 = step_arg(step, ARG_IN_C0)};
     noc_async_read_one_packet_set_state(0, FACE_BYTES);
     const uint32_t odd = s.odd < 0 ? 0 : s.odd, odd_pixels = s.end - odd, pixels = odd_pixels + s.end - s.even;
     if (end > pixels) {

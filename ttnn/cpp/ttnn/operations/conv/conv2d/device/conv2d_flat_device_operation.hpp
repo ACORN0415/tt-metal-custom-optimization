@@ -25,10 +25,10 @@ namespace ttnn::prim {
 // depend on each other.  Nor must whole rows of steps that go on side by side, each on its own cores (after_own_cores).
 //
 // A step is a 1x1 conv2d, or a 3x3 one with padding 1, stride 1 or 2 (even H, W) and a single image (1x1: H * W may
-// span several), bf16 DRAM-interleaved TILE to DRAM-interleaved TILE, without sharding, halo exchange or per-pixel
-// window assembly: see kernels/flat_conv_common.hpp.  The cores split the output by tile rows and, for small images,
-// also by channels.  Input, residual and output may be channel windows of wider tensors.  ttnn::conv2d uses this op
-// where it applies (try_conv2d_flat), one step per program, or several in a conv2d sequence
+// span several), bf16 TILE to bf16 TILE, each tensor interleaved in DRAM or in L1, without sharding, halo exchange or
+// per-pixel window assembly: see kernels/flat_conv_common.hpp.  The cores split the output by tile rows and, for small
+// images, also by channels.  Input, residual and output may be channel windows of wider tensors.  ttnn::conv2d uses
+// this op where it applies (try_conv2d_flat), one step per program, or several in a conv2d sequence
 // (ttnn::begin_conv2d_sequence).  Blackhole only: the kernels program its unpackers, math engine and packer themselves.
 //
 // Or a nearest upsample (kernel == CONV2D_FLAT_UPSAMPLE) of a tile-aligned channel window, so that one between two
@@ -78,9 +78,14 @@ struct Conv2dFlatParams {
 struct Conv2dFlatInputs {
     std::vector<Tensor> tensors;  // each tensor of the steps once
 };
+// Where the tensors may be, other than weights and bias: those are in DRAM.
+inline bool conv2d_flat_memory(const tt::tt_metal::MemoryConfig& config) {
+    return !config.is_sharded() && (config.buffer_type() == tt::tt_metal::BufferType::DRAM ||
+                                    config.buffer_type() == tt::tt_metal::BufferType::L1);
+}
 // Whether they are the same memory.  In a graph capture without dispatch nothing is allocated: all addresses are 0.
 inline bool conv2d_flat_same_buffer(const tt::tt_metal::Buffer& a, const tt::tt_metal::Buffer& b) {
-    return &a == &b || (a.address() == b.address() && a.address() != 0);
+    return &a == &b || (a.address() == b.address() && a.address() != 0 && a.buffer_type() == b.buffer_type());
 }
 
 // Limits of a program: runtime arguments (up to 23 words per step, and in the writer one for every core of
@@ -201,7 +206,7 @@ private:
 // Sets the groups and chunk_rows of a conv to those that look fastest on silicon among those that fit, and returns the
 // layout; none if nothing does.  They hold as many activation rows in L1 as fit.  Both from a fixed budget, 3/4 of L1
 // or else all of it, so that they do not depend on what else is allocated; only if the free L1 is even smaller, use
-// shorter chunks.
+// shorter chunks, or if that is not enough other groups (more of them: less weights on each core).
 std::optional<Conv2dFlatLayout> conv2d_flat_choose_layout(
     tt::tt_metal::distributed::MeshDevice* device, Conv2dFlatStep& step, uint64_t l1_size, uint64_t l1_free);
 

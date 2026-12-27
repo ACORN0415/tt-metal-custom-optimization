@@ -13,18 +13,20 @@ namespace ttnn::prim {
 using namespace tt::tt_metal;
 
 namespace {
-void validate_flat_conv_tiles(const Tensor& t, std::string_view name) {
+void validate_flat_conv_tiles(const Tensor& t, bool may_be_in_l1, std::string_view name) {
     const auto& tile = t.tensor_spec().tile();
     TT_FATAL(
-        t.layout() == Layout::TILE && t.dtype() == DataType::BFLOAT16 && t.memory_config().is_dram() &&
-            !t.memory_config().is_sharded() &&
-            tile.get_height() == tt::constants::TILE_HEIGHT && tile.get_width() == tt::constants::TILE_WIDTH &&
-            !tile.get_transpose_of_faces() && !tile.get_transpose_within_face(),
-        "conv2d_flat: the {} must be a DRAM-interleaved bf16 tensor of 32x32 tiles",
-        name);
+        t.layout() == Layout::TILE && t.dtype() == DataType::BFLOAT16 && conv2d_flat_memory(t.memory_config()) &&
+            (may_be_in_l1 || t.memory_config().is_dram()) && tile.get_height() == tt::constants::TILE_HEIGHT &&
+            tile.get_width() == tt::constants::TILE_WIDTH && !tile.get_transpose_of_faces() &&
+            !tile.get_transpose_within_face(),
+        "conv2d_flat: the {} must be a bf16 tensor of 32x32 tiles, interleaved in DRAM{}",
+        name,
+        may_be_in_l1 ? " or L1" : "");
 }
-void validate_flat_conv_tensor(const Tensor& t, uint32_t rows, uint32_t channels_end, std::string_view name) {
-    validate_flat_conv_tiles(t, name);
+void validate_flat_conv_tensor(
+    const Tensor& t, uint32_t rows, uint32_t channels_end, std::string_view name, bool may_be_in_l1 = true) {
+    validate_flat_conv_tiles(t, may_be_in_l1, name);
     TT_FATAL(
         t.logical_shape().rank() == 4 && t.logical_shape()[0] == 1 && t.logical_shape()[1] == 1 &&
             t.logical_shape()[2] == rows && channels_end <= t.padded_shape()[-1],
@@ -90,14 +92,15 @@ void validate_flat_conv_step(const Conv2dFlatStep& args, const std::vector<Tenso
     validate_flat_conv_tensor(input, H * W, args.input_channel_offset + args.in_channels, "input");
     const auto weights_shape =
         conv2d_flat_weights_shape(args.kernel, args.in_channels, args.out_channels, args.input_channel_offset);
-    validate_flat_conv_tiles(weights, "weights");
+    validate_flat_conv_tiles(weights, /*may_be_in_l1=*/false, "weights");
     TT_FATAL(
         weights.logical_shape() == weights_shape,
         "conv2d_flat: the weights must be {}, got {}",
         weights_shape,
         weights.logical_shape());
     if (args.bias.has_value()) {
-        validate_flat_conv_tensor(tensor(*args.bias), tt::constants::TILE_HEIGHT, args.out_channels, "bias");
+        validate_flat_conv_tensor(
+            tensor(*args.bias), tt::constants::TILE_HEIGHT, args.out_channels, "bias", /*may_be_in_l1=*/false);
     }
     validate_flat_conv_tensor(output, out_rows, out_end, "output");
     // Every core reads the input rows around its own while the others already write.

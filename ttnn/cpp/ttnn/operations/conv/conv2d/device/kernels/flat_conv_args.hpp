@@ -28,16 +28,14 @@ constexpr uint32_t NUM_STEPS = get_compile_time_arg_val(0);
 constexpr uint32_t NUM_CORES = get_compile_time_arg_val(1);          // of the program
 constexpr uint32_t WEIGHT_AREA_TILES = get_compile_time_arg_val(2);  // the most weights and bias of a step
 constexpr uint32_t ZERO_TILES = get_compile_time_arg_val(3);         // zeros at the end of the region
-constexpr uint32_t ACCESSOR_CT_ARGS = get_compile_time_arg_val(4);   // words of the (one) tensor accessor
-constexpr uint32_t NUM_PARTS = get_compile_time_arg_val(5);          // of all steps
+constexpr uint32_t NUM_PARTS = get_compile_time_arg_val(4);          // of all steps
 // Where the parts are, and behind them their configurations: each thread of the compute kernel has its own.
 #ifdef COMPILE_FOR_TRISC
-constexpr uint32_t PART_CT_BASE = get_compile_time_arg_val(6 + COMPILE_FOR_TRISC);
+constexpr uint32_t PART_CT_BASE = get_compile_time_arg_val(5 + COMPILE_FOR_TRISC);
 #else
-constexpr uint32_t PART_CT_BASE = get_compile_time_arg_val(6);
+constexpr uint32_t PART_CT_BASE = get_compile_time_arg_val(5);
 #endif
-constexpr uint32_t ACCESSOR_CT_BASE = 9;  // every tensor is a DRAM-interleaved bf16 TILE one
-constexpr uint32_t PART_CT_ARGS = 7;      // see Part
+constexpr uint32_t PART_CT_ARGS = 7;  // see Part
 constexpr uint32_t CONFIG_CT_BASE = PART_CT_BASE + NUM_PARTS * PART_CT_ARGS;
 constexpr uint32_t FLAT_UPSAMPLE = 2;  // the KERNEL of an upsample step
 // Weights and bias of a step arrive while the step before it still runs: consecutive steps keep them in two areas in
@@ -359,15 +357,22 @@ enum class FlatStart : uint32_t {
     ALL_THEN_WEIGHTS,  // as ALL, but until then the cores were anywhere, so that no weights could be sent ahead
 };
 
-// A part of a step: its configuration, and the widths in tiles of the tensors it reads and writes.  Those are no part
-// of the configuration: the parts that differ in nothing else share their code.
+// A tensor of bf16 tiles, interleaved in DRAM or in L1.
+struct FlatTensor {
+    uint32_t word;
+    constexpr uint32_t width() const { return word / 2; }  // in tiles
+    constexpr bool in_l1() const { return word % 2 != 0; }
+};
+
+// A part of a step: its configuration, and the tensors it reads and writes.  Those are no part of the configuration:
+// the parts that differ in nothing else share their code.
 template <uint32_t PART>
 struct Part {
     static constexpr uint32_t BASE = PART_CT_BASE + PART * PART_CT_ARGS;
     using Cfg = Config<get_compile_time_arg_val(BASE + 1)>;
-    static constexpr uint32_t SRC_WT = get_compile_time_arg_val(BASE + 2);
-    static constexpr uint32_t RES_WT = get_compile_time_arg_val(BASE + 3);
-    static constexpr uint32_t DST_WT = get_compile_time_arg_val(BASE + 4);
+    static constexpr FlatTensor SRC{get_compile_time_arg_val(BASE + 2)};
+    static constexpr FlatTensor RESIDUAL{get_compile_time_arg_val(BASE + 3)};
+    static constexpr FlatTensor DST{get_compile_time_arg_val(BASE + 4)};
     // Where its words are in the table.
     static constexpr uint32_t WORDS = get_compile_time_arg_val(BASE + 5);
     static constexpr FlatStart START = static_cast<FlatStart>(get_compile_time_arg_val(BASE + 6));
@@ -377,6 +382,12 @@ struct Part {
         }
     }
 };
+// In which memories the tensors of the program are.  (All weights and biases are in DRAM.)
+constexpr uint32_t IN_DRAM = 1, IN_L1 = 2, IN_BOTH = 3;
+constexpr uint32_t TENSORS_IN = []<size_t... P>(std::index_sequence<P...>) {
+    const auto in = [](FlatTensor t) { return t.width() == 0 ? 0 : t.in_l1() ? IN_L1 : IN_DRAM; };  // 0: no residual
+    return ((in(Part<P>::SRC) | in(Part<P>::RESIDUAL) | in(Part<P>::DST)) | ...);
+}(std::make_index_sequence<NUM_PARTS>{});
 // The number of parts of the steps before STEP.
 template <uint32_t STEP>
 constexpr uint32_t parts_before() {

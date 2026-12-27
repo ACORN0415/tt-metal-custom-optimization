@@ -8,6 +8,7 @@
 #include "tensor/tensor_ops.hpp"
 
 #include "ttnn/common/queue_id.hpp"
+#include "ttnn/operations/core/program_cache_l1.hpp"
 #include "ttnn/tensor/storage.hpp"
 #include "storage_checks.hpp"
 #include "ttnn/tensor/tensor.hpp"
@@ -122,12 +123,21 @@ Tensor allocate_tensor_on_host(const TensorSpec& tensor_spec, tt::tt_metal::dist
 }
 
 namespace {
-bool fits_in_dram(const TensorSpec& tensor_spec, const tt::tt_metal::distributed::MeshDevice& mesh_device) {
-    constexpr auto DRAM = tt::tt_metal::BufferType::DRAM;
+// Whether the tensor can be allocated before the deferred work has run, which keeps its own tensors allocated and was
+// sized for the L1 that is free now.
+bool fits_beside_deferred_work(
+    const TensorSpec& tensor_spec, const tt::tt_metal::distributed::MeshDevice& mesh_device) {
+    using tt::tt_metal::BufferType;
+    const auto type = tensor_spec.memory_config().buffer_type();
+    if (type != BufferType::DRAM && type != BufferType::L1) {
+        return false;
+    }
     const auto& allocator = *mesh_device.allocator();
-    return tensor_spec.compute_consumed_memory_bytes_per_bank(
-               allocator.get_alignment(DRAM), allocator.get_num_banks(DRAM)) <=
-           allocator.get_statistics(DRAM).largest_free_block_bytes;
+    const uint64_t bytes = tensor_spec.compute_consumed_memory_bytes_per_bank(
+        allocator.get_alignment(type), allocator.get_num_banks(type));
+    return bytes <= allocator.get_statistics(type).largest_free_block_bytes &&
+           (type == BufferType::DRAM ||
+            bytes + ttnn::deferred_work_l1_bytes() <= operations::core::available_program_l1_capacity(&mesh_device));
 }
 }  // namespace
 
@@ -136,8 +146,7 @@ Tensor create_device_tensor(
     tt::tt_metal::distributed::MeshDevice* mesh_device,
     std::optional<TensorTopology> tensor_topology) {
     TT_FATAL(mesh_device != nullptr, "create_device_tensor requires a device");
-    if (ttnn::has_deferred_work() && (tensor_spec.memory_config().is_l1() || !fits_in_dram(tensor_spec, *mesh_device))) {
-        // It was sized for the L1 that is free now, and keeps the tensors it uses in DRAM.
+    if (ttnn::has_deferred_work() && !fits_beside_deferred_work(tensor_spec, *mesh_device)) {
         ttnn::run_deferred_work();
     }
     auto guard = tt::tt_metal::make_allocation_context_guard("ttnn.allocate_tensor_on_device");

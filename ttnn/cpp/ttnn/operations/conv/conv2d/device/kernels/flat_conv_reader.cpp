@@ -13,7 +13,7 @@ struct Reader {
 
     template <typename Part>
     FORCE_INLINE void run(uint32_t step) {
-        run_step<typename Part::Cfg>(step, Part::SRC_WT, Part::RES_WT);
+        run_step<typename Part::Cfg>(step, Part::SRC, Part::RESIDUAL);
         if constexpr (ZERO_TILES > 0) {
             if (step == 0) {
                 make_own_zeros(region.zeros());
@@ -23,7 +23,7 @@ struct Reader {
 
 private:
     template <typename Cfg>
-    __attribute__((noinline)) void run_step(uint32_t step, uint32_t src_wt, uint32_t res_wt) {
+    __attribute__((noinline)) void run_step(uint32_t step, FlatTensor input, FlatTensor residual) {
         const uint32_t Ct = Cfg::Ct;
         const FlatGeometry g = flat_geometry(step);
         if (g.nt == 0) {
@@ -31,7 +31,7 @@ private:
             return;
         }
         if constexpr (Cfg::IN_PLANES) {
-            run_planes<Cfg>(step, src_wt, res_wt, g);
+            run_planes<Cfg>(step, input, residual, g);
             return;
         }
         if constexpr (!Cfg::HOLDS_INPUT) {
@@ -46,7 +46,7 @@ private:
         const bool has_border = span.has_border();
         const uint32_t rows = step_arg(step, ARG_READER_ROWS);
         // All that can be done before the step may start.
-        InputRows in = input_rows(step, src_wt, 0);
+        InputRows in = input_rows(step, input, 0);
         begin_read_tiles();
         constexpr bool INPUT_FIRST = !Cfg::HAS_RESIDUAL && !(Cfg::KERNEL == 3 && Cfg::STRIDE == 1);
         if (!INPUT_FIRST || rows == 0) {
@@ -66,11 +66,11 @@ private:
         }
         if constexpr (Cfg::KERNEL == 1 && Cfg::HAS_RESIDUAL) {
             // First: the compute kernel wants it before it frees any activation.
-            read_residual<Cfg>(step, res_wt, g, 0);
+            read_residual<Cfg>(step, residual, g, 0);
             begin_read_tiles();
         }
 
-        // This kernel's share of the input, a few rows per DRAM round trip, never across the end of the CB.
+        // This kernel's share of the input, a few rows per round trip, never across the end of the CB.
         constexpr uint32_t READ_ROWS = 4;
         const uint32_t src_cb_rows = Cfg::HOLDS_INPUT ? 0 : Cfg::template CB_TILES<CB_SRC> / Ct;
         for (uint32_t r = 0, cb_row = 0, batch = 0; r < rows; r += batch) {
@@ -79,11 +79,11 @@ private:
                 if constexpr (Cfg::KERNEL == 1 && RESIDUAL_CHUNKS<Cfg>) {
                     // CB_SRC holds a chunk.
                     if (cb_row == 0) {
-                        read_residual<Cfg>(step, res_wt, g, r);
+                        read_residual<Cfg>(step, residual, g, r);
                         begin_read_tiles();
                     }
                 }
-                in = input_rows(step, src_wt, r);
+                in = input_rows(step, input, r);
                 if constexpr (Cfg::SKIP_FIRST_HALF || Cfg::SKIP_LAST_HALF) {
                     begin_read_tiles();
                 }
@@ -110,7 +110,7 @@ private:
         }
         if constexpr (Cfg::KERNEL == 3) {
             if constexpr (Cfg::HAS_RESIDUAL) {
-                read_residual<Cfg>(step, res_wt, g, 0);
+                read_residual<Cfg>(step, residual, g, 0);
             }
             const uint32_t f = region.at<Cfg, CB_F>();
             if constexpr (Cfg::STRIDE == 1) {
@@ -119,17 +119,17 @@ private:
                 make_images_stride2<Cfg, 0>(g, f, f + Cfg::F_BYTES, f + Cfg::F_BYTES + Cfg::IMG_BYTES);
             }
             push_tiles(CB_READY_READER, 1);
-            read_other_residual_chunks<Cfg>(step, res_wt, g);
+            read_other_residual_chunks<Cfg>(step, residual, g);
         }
     }
 
     // A 3x3 step whose activations are multiplied from planes of F.
     template <typename Cfg>
-    FORCE_INLINE void run_planes(uint32_t step, uint32_t src_wt, uint32_t res_wt, const FlatGeometry& g) {
+    FORCE_INLINE void run_planes(uint32_t step, FlatTensor input, FlatTensor residual, const FlatGeometry& g) {
         const uint32_t f = region.at<Cfg, CB_F>(), share = step_arg(step, ARG_READER_ROWS);
         if constexpr (Cfg::STRIDE == 1) {
             const FlatSpan span = flat_span<Cfg>(g);
-            const FacesToRead faces = faces_to_read<Cfg>(step, src_wt, g, f, 0, share);
+            const FacesToRead faces = faces_to_read<Cfg>(step, input, g, f, 0, share);
             begin_read_planes();
             read_planes<Cfg>(faces, step);
             zero(f + Cfg::IMG_BYTES, FACE_BYTES);
@@ -140,7 +140,7 @@ private:
             const PairSpan span = pair_span<Cfg>(g, f);
             const uint32_t behind_images = region.at<Cfg, CB_ACT>() + S::ZEROS;
             wait_for_step(step);
-            read_pairs<Cfg>(step, src_wt, span, 0, share);
+            read_pairs<Cfg>(step, input, span, 0, share);
             if (span.odd < 0) {
                 const uint32_t above = span.f_odd + span.odd * Cfg::PIXEL_BYTES;
                 zero_every(above, f + Cfg::PLANES * S::F_PLANE_BYTES, S::F_PLANE_BYTES, -span.odd * Cfg::PIXEL_BYTES);
@@ -154,8 +154,8 @@ private:
             if constexpr (RESIDUAL_CHUNKS<Cfg>) {
                 output_written = *get_cb_tiles_acked_ptr(CB_OUT);  // the first output waits for this chunk
             }
-            read_residual<Cfg>(step, res_wt, g, 0);
-            read_other_residual_chunks<Cfg>(step, res_wt, g);
+            read_residual<Cfg>(step, residual, g, 0);
+            read_other_residual_chunks<Cfg>(step, residual, g);
         }
     }
 
@@ -177,10 +177,10 @@ private:
     uint16_t output_written = 0;  // tiles the writer has taken out of CB_OUT, before the chunk
 
     template <typename Cfg>
-    FORCE_INLINE void read_other_residual_chunks(uint32_t step, uint32_t res_wt, const FlatGeometry& g) {
+    FORCE_INLINE void read_other_residual_chunks(uint32_t step, FlatTensor residual, const FlatGeometry& g) {
         if constexpr (RESIDUAL_CHUNKS<Cfg>) {
             for (uint32_t r = Cfg::CHUNK_ROWS; r < g.nt; r += Cfg::CHUNK_ROWS) {
-                read_residual<Cfg>(step, res_wt, g, r);
+                read_residual<Cfg>(step, residual, g, r);
             }
         }
     }
@@ -209,7 +209,7 @@ private:
         for (; rows > 0; --rows, page += res_wt, dst += row_bytes) {
             uint32_t to = dst;
             for (uint32_t half = 1; half <= halves; ++half) {
-                const TilePage at = find_page(address, page + half / 2);
+                const TilePage<TENSORS_IN> at = find_page<TENSORS_IN>(address, page + half / 2);
                 const uint32_t from = at.bank_address + *at.offset + half % 2 * FACE_BYTES;
                 while (!noc_cmd_buf_ready(noc_index, read_cmd_buf)) {
                 }
@@ -228,7 +228,7 @@ private:
 
     // The tiles from output row r0 on: all of them, or those of the chunk, as soon as the last chunk has left CB_OUT.
     template <typename Cfg>
-    FORCE_INLINE void read_residual(uint32_t step, uint32_t res_wt, const FlatGeometry& g, uint32_t r0) {
+    FORCE_INLINE void read_residual(uint32_t step, FlatTensor residual, const FlatGeometry& g, uint32_t r0) {
         const uint32_t KC = Cfg::KC;
         uint32_t nt = g.nt - r0;
         if constexpr (RESIDUAL_CHUNKS<Cfg>) {
@@ -242,7 +242,7 @@ private:
                 }
             }
         }
-        const uint32_t address = step_arg(step, ARG_RES_ADDR);
+        const uint32_t address = address_of(step, ARG_RES_ADDR, residual), res_wt = residual.width();
         const uint32_t half0 = step_arg(step, ARG_RES_HALF0), k0 = step_arg(step, ARG_K0);
         const uint32_t ROW = KC * TILE_BYTES;
         const uint32_t begin = region.at<Cfg, Cfg::RESIDUAL_IN_OUTPUT ? CB_OUT : CB_RESIDUAL>(), end = begin + nt * ROW;
@@ -269,13 +269,13 @@ private:
                 continue;
             }
             if (from_lower_half) {
-                read_lower_halves(find_page(address, page), KC, dst);
+                read_lower_halves(find_page<TENSORS_IN>(address, page), KC, dst);
                 page += res_wt;
                 dst += ROW;
                 --rows;
             }
             if (!Cfg::HALF_ROWS || rows > 0) {
-                read_tiles(address, page, res_wt, rows, KC, dst);
+                read_tiles<TENSORS_IN>(address, page, res_wt, rows, KC, dst);
                 dst += rows * ROW;
             }
         }

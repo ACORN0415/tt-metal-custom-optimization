@@ -18,7 +18,6 @@
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include "ttnn/operations/compute_throttle_utils.hpp"
 #include "ttnn/operations/eltwise/unary/common/unary_op_utils.hpp"
 
@@ -475,9 +474,9 @@ std::optional<Conv2dFlatLayout> conv2d_flat_choose_layout(
         return l.l1_bytes <= budget ? std::optional(l) : std::nullopt;
     };
     const uint32_t kt = tt::div_up(step.out_channels, tt::constants::TILE_WIDTH);
-    std::optional<Conv2dFlatLayout> best;
-    uint64_t best_cycles = 0;
-    for (const uint64_t budget : {l1_size * 3 / 4, l1_size}) {
+    auto best_layout = [&](uint64_t budget) {
+        std::optional<Conv2dFlatLayout> best;
+        uint64_t best_cycles = 0;
         for (uint32_t groups = 1; groups <= kt && groups_fit(grid, groups); ++groups) {
             if (kt % groups != 0) {
                 continue;
@@ -491,12 +490,17 @@ std::optional<Conv2dFlatLayout> conv2d_flat_choose_layout(
                 }
             }
         }
-        if (best.has_value()) {
-            break;
-        }
+        return best;
+    };
+    auto best = best_layout(l1_size * 3 / 4);
+    if (!best.has_value()) {
+        best = best_layout(l1_size);
     }
     if (best.has_value() && best->l1_bytes > l1_free) {
         best = fitting_layout(best->groups, l1_free);
+        if (!best.has_value()) {
+            best = best_layout(l1_free);  // more groups: less weights on each core
+        }
     }
     if (best.has_value()) {
         step.groups = best->groups;
@@ -948,22 +952,22 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
         desc.semaphores.push_back(SemaphoreDescriptor{.id = id, .core_ranges = all_cores, .initial_value = 0});
     }
 
-    std::vector<uint32_t> accessor;
-    TensorAccessorArgs(*tensors[0].buffer()).append_to(accessor);  // the same for every DRAM-interleaved tensor
-    auto width = [&](uint32_t tensor) -> uint32_t { return tensors[tensor].padded_shape()[-1] / TW; };
+    // FlatTensor in flat_conv_args.hpp.
+    const auto flat_tensor = [&](uint32_t tensor) -> uint32_t {
+        const auto& t = tensors[tensor];
+        return 2 * (t.padded_shape()[-1] / TW) + (t.memory_config().is_l1() ? 1 : 0);
+    };
     // For every RISC with code of its own in the kernel, one after the other: the parts and the configurations.
     const auto set_up_configs = [&](KernelDescriptor& kernel, std::initializer_list<FlatRisc> riscs) {
-        constexpr size_t MOST_RISCS = 3, FIRST_PARTS = 6;
+        constexpr size_t MOST_RISCS = 3, FIRST_PARTS = 5;
         auto& args_ct = kernel.compile_time_args;
         args_ct = {
             static_cast<uint32_t>(kernel_steps.size()),
             num_cores,
             region.weight_area_tiles,
             region.zero_tiles,
-            static_cast<uint32_t>(accessor.size()),
             static_cast<uint32_t>(args.steps.size())};
         args_ct.resize(FIRST_PARTS + MOST_RISCS);  // where the parts for each of them are
-        args_ct.insert(args_ct.end(), accessor.begin(), accessor.end());
         for (const FlatRisc* risc = riscs.begin(); risc != riscs.end(); ++risc) {
             const SharedConfigs shared(configs, *risc);
             args_ct[FIRST_PARTS + (risc - riscs.begin())] = args_ct.size();
@@ -975,9 +979,9 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
                         args_ct.end(),
                         {k,
                          shared.index[config_index[s]],
-                         width(step.input),
-                         step.residual ? width(*step.residual) : 0,
-                         width(step.output),
+                         flat_tensor(step.input),
+                         step.residual ? flat_tensor(*step.residual) : 0,
+                         flat_tensor(step.output),
                          table + shared.table_offset[config_index[s]],
                          static_cast<uint32_t>(kernel_steps[k].start)});
                 }

@@ -2,9 +2,10 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-# ttnn.conv2d running as ttnn::prim::conv2d_flat (1x1, or 3x3 with padding 1 and stride 1 or 2; DRAM-interleaved TILE
-# in and out).
+# ttnn.conv2d running as ttnn::prim::conv2d_flat (1x1, or 3x3 with padding 1 and stride 1 or 2; TILE in and out,
+# interleaved in DRAM or L1).
 
+import itertools
 import os
 import re
 from contextlib import nullcontext
@@ -26,9 +27,16 @@ SILU = ttnn.UnaryWithParam(ttnn.UnaryOpType.SILU)
 RELU = ttnn.UnaryWithParam(ttnn.UnaryOpType.RELU)
 
 
-def _to_device(x, device):
-    return ttnn.from_torch(
-        x, ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG
+DRAM, L1 = ttnn.DRAM_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG
+
+
+def _to_device(x, device, memory_config=DRAM):
+    return ttnn.from_torch(x, ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=memory_config)
+
+
+def _allocate(device, rows, channels, memory_config=DRAM):
+    return ttnn.allocate_tensor_on_device(
+        ttnn.Shape([1, 1, rows, channels]), ttnn.bfloat16, ttnn.TILE_LAYOUT, device, memory_config
     )
 
 
@@ -44,7 +52,7 @@ class Conv:
         self.tt_weight = ttnn.from_torch(self.weight, ttnn.bfloat16)
         self.tt_bias = ttnn.from_torch(self.bias, ttnn.bfloat16) if self.bias is not None else None
 
-    def __call__(self, x, **kwargs):
+    def __call__(self, x, memory_config=DRAM, deallocate_activation=False, **kwargs):
         out, [self.tt_weight, self.tt_bias] = ttnn.conv2d(
             input_tensor=x,
             weight_tensor=self.tt_weight,
@@ -58,8 +66,10 @@ class Conv:
             kernel_size=(self.kernel, self.kernel),
             stride=(self.stride, self.stride),
             padding=(self.kernel // 2, self.kernel // 2),
-            conv_config=ttnn.Conv2dConfig(activation=self.activation),
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            conv_config=ttnn.Conv2dConfig(
+                activation=self.activation, deallocate_activation=deallocate_activation
+            ),
+            memory_config=memory_config,
             return_weights_and_bias=True,
             **kwargs,
         )
@@ -497,6 +507,83 @@ def test_flat_residual_is_the_output(device):
         assert _pcc(ttnn.to_torch(tr), conv.golden(x) + r.float()) > 0.999
 
 
+@pytest.mark.parametrize(
+    "h, c, k, stride, kernel, residual",
+    [
+        (20, 64, 64, 1, 3, True),
+        (20, 64, 64, 1, 1, True),
+        (40, 48, 64, 2, 3, True),
+        (40, 128, 80, 1, 3, False),
+        (10, 256, 64, 1, 1, False),
+        (8, 32, 128, 1, 3, True),
+    ],
+)
+def test_flat_in_either_memory(device, h, c, k, stride, kernel, residual):
+    # Input, residual and output, each in DRAM or in L1: windows of wider tensors.  Each time the same comes out.
+    if ttnn.get_memory_view(device, ttnn.BufferType.L1).num_banks < 4:
+        pytest.skip("too few cores for tensors in L1")
+    torch.manual_seed(0)
+    conv = Conv(device, h, h, c, k, stride, kernel=kernel)
+    rows, y_channels = h * h // stride**2, 32 + k + (32 if k % 32 == 0 else 0)
+    x, r = torch.randn(1, 1, h * h, c + 64).bfloat16(), torch.randn(1, 1, rows, k + 16).bfloat16()
+    expected = None
+    for x_memory, r_memory, y_memory in itertools.product((DRAM, L1), (DRAM, L1) if residual else (DRAM,), (DRAM, L1)):
+        t = _to_device(torch.ones(1, 1, rows, y_channels), device, y_memory)
+        kwargs = dict(residual_tensor=_to_device(r, device, r_memory), residual_channel_offset=16) if residual else {}
+        conv(
+            _to_device(x, device, x_memory),
+            input_channel_offset=32,
+            output_tensor=t,
+            output_channel_offset=32,
+            **kwargs,
+        )
+        assert conv.ran_flat()
+        y = ttnn.to_torch(t)
+        assert torch.all(y[..., :32] == 1) and torch.all(y[..., 32 + k :] == 1)
+        if expected is None:
+            expected = y
+            golden = conv.golden(x[..., 32 : 32 + c]) + (r[..., 16:].float() if residual else 0)
+            assert _pcc(y[..., 32 : 32 + k], golden) > 0.999
+        assert torch.equal(y, expected)
+
+
+@pytest.mark.parametrize("in_sequence", [False, True])
+def test_flat_deallocates_the_activation(device, in_sequence):
+    # deallocate_activation is about tensors in L1, and not about those that the input is a window of.
+    torch.manual_seed(0)
+    conv = Conv(device, 20, 20, 32, 32)
+    data = torch.randn(1, 1, 400, 64).bfloat16()
+    with ttnn.conv2d_sequence() if in_sequence else nullcontext():
+        in_l1, in_dram = _to_device(data[..., :32], device, L1), _to_device(data[..., :32], device)
+        wide = _to_device(data, device, L1)
+        a = conv(in_l1, L1, deallocate_activation=True)
+        b = conv(in_dram, L1, deallocate_activation=True)
+        c = conv(wide, L1, deallocate_activation=True, input_channel_offset=0)
+    assert conv.ran_flat()
+    assert not in_l1.is_allocated() and in_dram.is_allocated() and wide.is_allocated()
+    y = ttnn.to_torch(a)
+    assert _pcc(y, conv.golden(data[..., :32])) > 0.999
+    assert torch.equal(y, ttnn.to_torch(b)) and torch.equal(y, ttnn.to_torch(c))
+
+
+def test_flat_with_little_free_l1(device, monkeypatch):
+    # The weights of all channels do not fit on a core next to what is in L1: more channel groups.
+    torch.manual_seed(0)
+    conv = Conv(device, 20, 20, 256, 256)
+    x = _to_device(torch.randn(1, 1, 400, 256), device)
+    GROUPS = 10  # its place in Conv2dFlatStep
+    view = ttnn.get_memory_view(device, ttnn.BufferType.L1)
+    if view.num_banks < 16:
+        pytest.skip("too few cores for the weights")
+    expected, [[(before,)]] = _flat_steps(lambda: conv(x), GROUPS)
+    tiles_per_bank = (view.largest_contiguous_bytes_free_per_bank - 360 * 1024) // 2048
+    filler = _allocate(device, 32 * tiles_per_bank, 32 * view.num_banks, L1)
+    y, [[(after,)]] = _flat_steps(lambda: conv(x), GROUPS)
+    assert conv.ran_flat() and after > before
+    assert _pcc(ttnn.to_torch(y), ttnn.to_torch(expected)) > 0.999
+    ttnn.deallocate(filler)
+
+
 @pytest.mark.parametrize("residual", [False, True])
 @pytest.mark.parametrize("planes", [False, True])
 def test_flat_in_chunks(device, monkeypatch, planes, residual):
@@ -760,7 +847,7 @@ def _flat_programs(operations):
     return sum("Conv2dFlat" in o for o in operations)
 
 
-def _c2f(device, c, n):
+def _c2f(device, c, n, memory_config=DRAM):
     # The convs of a YOLO C2f block, writing into one buffer.
     h = 20
     head = Conv(device, h, h, 2 * c, 2 * c, kernel=1)
@@ -768,26 +855,27 @@ def _c2f(device, c, n):
     tail = Conv(device, h, h, (2 + n) * c, 2 * c, kernel=1)
 
     def run(x):
-        cat = ttnn.allocate_tensor_on_device(
-            ttnn.Shape([1, 1, h * h, (2 + n) * c]), ttnn.bfloat16, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG
-        )
+        cat = _allocate(device, h * h, (2 + n) * c, memory_config)
         head(x, output_tensor=cat)
         for i, (first, second) in enumerate(inner):
             src = (1 + i) * c
-            y = first(cat, input_channel_offset=src)
+            y = first(cat, memory_config, input_channel_offset=src)
             second(y, residual_tensor=cat, residual_channel_offset=src, output_tensor=cat, output_channel_offset=src + c)
-        return tail(cat)
+        return tail(cat, memory_config)
 
     return run
 
 
 @pytest.mark.parametrize("c, n", [(16, 1), (32, 2), (64, 3), (32, 7)])
-def test_sequence_c2f(device, c, n):
+@pytest.mark.parametrize("memory_config", [DRAM, L1], ids=["dram", "l1"])
+def test_sequence_c2f(device, c, n, memory_config):
     torch.manual_seed(0)
-    block = _c2f(device, c, n)
+    if memory_config is L1 and ttnn.get_memory_view(device, ttnn.BufferType.L1).num_banks < 4:
+        pytest.skip("too few cores for tensors in L1")
+    block = _c2f(device, c, n, memory_config)
     keep, entries = [], None
     for it in range(3):
-        x = _to_device(torch.randn(1, 1, 400, 2 * c), device)
+        x = _to_device(torch.randn(1, 1, 400, 2 * c), device, memory_config)
         alone = ttnn.to_torch(block(x))
         with ttnn.conv2d_sequence():
             keep.append(block(x))
@@ -832,6 +920,103 @@ def test_sequence_frees_dram_when_it_runs_out(device):
     ttnn.deallocate(filler)
 
 
+def test_sequence_frees_l1_when_it_runs_out(device):
+    # The same in L1, where the program itself needs room, too.
+    torch.manual_seed(0)
+    h, c = 64, 128
+    conv = Conv(device, h, h, c, c, kernel=1)
+    x = _to_device(torch.randn(1, 1, h * h, c), device)
+
+    def chain(memory_config=L1):
+        y = x
+        for _ in range(12):
+            y = conv(y, memory_config)
+        return y
+
+    expected = ttnn.to_torch(chain(DRAM))
+    free = lambda: ttnn.get_memory_view(device, ttnn.BufferType.L1).largest_contiguous_bytes_free_per_bank
+    before = free()
+    y = conv(x, L1)
+    size = before - free()
+    ttnn.deallocate(y)
+    if size > before // 16:
+        pytest.skip("too few cores for tensors of this size")
+    # Leave more and more room for tensors besides that for the programs.
+    banks = ttnn.get_memory_view(device, ttnn.BufferType.L1).num_banks
+    programs = []
+    for tensors in (before * 3 // 4 // size + 2, before * 3 // 4 // size + 4, before // size):
+        tiles_per_bank = max(0, before - tensors * size) // 2048
+        filler = _allocate(device, 32 * tiles_per_bank, 32 * banks, L1) if tiles_per_bank > 0 else None
+
+        def run():
+            with ttnn.conv2d_sequence():
+                return chain()
+
+        y, ops = _operations(run)
+        assert conv.ran_flat() and torch.equal(ttnn.to_torch(y), expected)
+        programs.append(_flat_programs(ops))
+        ttnn.deallocate(y)
+        if filler is not None:
+            ttnn.deallocate(filler)
+    assert programs[0] > programs[-1] and programs == sorted(programs, reverse=True)
+    assert free() == before
+
+
+def test_sequence_makes_room_for_a_step(device):
+    # An upsample that only just fits, behind convs that hold tensors in L1 which the caller has dropped.
+    torch.manual_seed(0)
+    conv, h, c = Conv(device, 32, 32, 64, 64, kernel=1), 40, 512
+    x, image = _to_device(torch.randn(1, 1, 1024, 64), device), _to_device(torch.randn(1, 1, h * h, c), device)
+    expected = ttnn.to_torch(conv(conv(conv(x))))
+    view = ttnn.get_memory_view(device, ttnn.BufferType.L1)
+    if view.num_banks < 4:
+        pytest.skip("too few cores for this image")
+
+    def upsample(free_tiles, before=lambda: None):
+        tiles_per_bank = view.largest_contiguous_bytes_free_per_bank // 2048 - free_tiles
+        filler = _allocate(device, 32 * tiles_per_bank, 32 * view.num_banks, L1)
+
+        def run():
+            with ttnn.conv2d_sequence():
+                y = before()
+                return y, ttnn.upsample_tiled(image, 1, h, h, [2, 2])
+
+        (y, big), ops = _operations(run)
+        ttnn.deallocate(filler)
+        return y, ttnn.to_torch(big), any("Conv2dFlat" in o for o in ops), any("UpsampleTiled" in o for o in ops)
+
+    # (The other upsample needs less, but not nothing either.)
+    fits, does_not = 2 * view.largest_contiguous_bytes_free_per_bank // 2048 // 3, 170
+    _, golden, flat, other = upsample(fits)
+    if not flat or upsample(does_not)[2]:
+        pytest.skip("not the number of cores for this image")
+    assert not other
+    while fits - does_not > 1:
+        middle = (fits + does_not) // 2
+        fits, does_not = (middle, does_not) if upsample(middle)[2] else (fits, middle)
+    y, big, flat, other = upsample(fits, lambda: conv(conv(conv(x, L1), L1)))
+    assert conv.ran_flat() and flat and not other
+    assert torch.equal(ttnn.to_torch(y), expected) and torch.equal(big, golden)
+
+
+def test_sequence_and_reallocate(device):
+    # The sequence has a reference to the tensor, with which ttnn.move would leave it where it is.
+    torch.manual_seed(0)
+    conv = Conv(device, 20, 20, 32, 32)
+    x = _to_device(torch.randn(1, 1, 400, 32), device)
+    expected = ttnn.to_torch(conv(x))
+    with ttnn.conv2d_sequence():
+        above = _allocate(device, 400, 320, L1)
+        y = conv(x, L1)
+        address = y.buffer_address()
+        ttnn.deallocate(above)
+        y = ttnn.reallocate(y)
+        assert y.buffer_address() > address
+        z = ttnn.reallocate(conv(x, L1), DRAM)
+        assert z.memory_config().buffer_type == ttnn.BufferType.DRAM
+    assert torch.equal(ttnn.to_torch(y), expected) and torch.equal(ttnn.to_torch(z), expected)
+
+
 def test_sequence_of_different_convs(device):
     # Strides, sizes, channel splits, with and without bias and activation; more kinds than one program holds.
     torch.manual_seed(0)
@@ -860,6 +1045,38 @@ def test_sequence_of_different_convs(device):
             outputs, ops = _operations(lambda: [run(x), ttnn.to_torch(x)][0])
         assert 1 < _flat_programs(ops) < len(convs)
         for a, b in zip(alone, outputs):
+            assert torch.equal(a, ttnn.to_torch(b))
+
+
+def test_sequence_in_both_memories(device):
+    # Convs and an upsample that go from one memory to the other, and side by side ones that use the same tensors.
+    torch.manual_seed(0)
+    h, c = 20, 64
+    chain = [Conv(device, h, h, c, c, kernel=k) for k in (3, 1, 3, 3)]
+    up, heads = Conv(device, 2 * h, 2 * h, c, c), [Conv(device, h, h, c, 32, kernel=k) for k in (1, 3, 1)]
+
+    def run(x, memories):
+        memories = iter(memories)
+        for i, conv in enumerate(chain):
+            x = conv(x, next(memories), **(dict(residual_tensor=x) if i % 2 == 1 else {}))
+        big = ttnn.upsample_tiled(x, 1, h, h, [2, 2], memory_config=next(memories))
+        return [up(big, next(memories))] + [head(x, next(memories)) for head in heads]
+
+    data = torch.randn(1, 1, h * h, c)
+    expected = [ttnn.to_torch(y) for y in run(_to_device(data, device), [DRAM] * 9)]
+    for bits in (0b111111111, 0b101010101, 0b010101010, 0b000111011, 0b111000100):
+        memories = [L1 if bits >> i & 1 else DRAM for i in range(9)]
+        x = _to_device(data, device, memories[0])
+
+        def in_sequence():
+            with ttnn.conv2d_sequence():
+                return run(x, memories)
+
+        outputs, ops = _operations(in_sequence)
+        few_cores = ttnn.get_memory_view(device, ttnn.BufferType.L1).num_banks < 4  # the tensors fill their L1
+        assert _flat_programs(ops) == 1 or few_cores
+        assert [y.memory_config().buffer_type for y in outputs] == [m.buffer_type for m in memories[5:]]
+        for a, b in zip(expected, outputs):
             assert torch.equal(a, ttnn.to_torch(b))
 
 

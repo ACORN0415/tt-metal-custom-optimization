@@ -4,6 +4,7 @@
 
 #include "op_slicing.hpp"
 #include <tuple>
+#include <ttnn/deferred_work.hpp>
 #include <ttnn/operations/core/core.hpp>
 #include <ttnn/operations/data_movement/untilize/untilize.hpp>
 #include <ttnn/operations/functions.hpp>
@@ -276,6 +277,7 @@ Op2DSliceConfig determine_slice_config(
     const std::optional<Op2DSliceConfig> slice_config_,
     const tt::tt_metal::Layout output_layout,
     MeshDevice* device) {
+    ttnn::run_deferred_work();  // it plans with the L1 that is free now
     return determine_slice_config_internal(
         op_slice_attr, input_shape, output_shape, slice_config_, output_layout, device, false);
 }

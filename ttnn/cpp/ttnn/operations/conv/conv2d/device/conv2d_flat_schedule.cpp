@@ -28,12 +28,13 @@ namespace {
 // Clocks on silicon from the end of a step until the next one may read its input: the last output tiles have to arrive
 // in DRAM and be acknowledged (400), every core tells the first one (200), and that one all others (200 to 300: half of
 // what a multicast takes there and back; tt_metal/impl/experimental/noc_estimator/latencies/noc_latencies.yaml).
+// Tensors in L1 take less, but what is found with this number is as good for them.
 constexpr uint64_t STEP_CLKS = 800;
 
 // Channels [begin, end) of a tensor.
 struct Window {
     const Buffer* buffer;
-    uint64_t address, bytes;  // in every DRAM bank
+    uint64_t address, bytes;  // in every bank
     uint32_t width;
     uint32_t begin, end;
 
@@ -51,7 +52,8 @@ struct Window {
         if (buffer != o.buffer && (address == 0 || o.address == 0)) {
             return false;  // in a graph capture without dispatch: not allocated
         }
-        return address < o.address + o.bytes && o.address < address + bytes;
+        return buffer->buffer_type() == o.buffer->buffer_type() && address < o.address + o.bytes &&
+               o.address < address + bytes;
     }
 };
 struct Accesses {

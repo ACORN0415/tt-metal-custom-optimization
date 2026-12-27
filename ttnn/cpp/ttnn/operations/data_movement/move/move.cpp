@@ -6,6 +6,7 @@
 
 #include "device/move_device_operation.hpp"
 #include "ttnn/operation.hpp"
+#include "ttnn/deferred_work.hpp"
 #include "ttnn/distributed/api.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 #include "ttnn/tensor/tensor_utils.hpp"
@@ -224,6 +225,7 @@ inline Tensor move_sharded(const Tensor& input_tensor, const std::optional<Memor
 namespace ttnn {
 
 Tensor move(const Tensor& input_tensor, const std::optional<MemoryConfig>& output_mem_config) {
+    ttnn::run_deferred_work();  // a tensor that something else still uses stays where it is
     if (input_tensor.memory_config().is_sharded()) {
         return operations::data_movement::move_sharded(input_tensor, output_mem_config);
     }

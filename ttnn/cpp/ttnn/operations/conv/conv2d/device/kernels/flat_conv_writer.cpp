@@ -24,25 +24,25 @@ struct Writer {
     // All of a step that can be done before it may start.  There is time for it in the step before, while the compute
     // kernel multiplies, but not once that one is over.  Nothing may be read between this and begin().
     template <typename Cfg>
-    __attribute__((noinline)) void prepare(uint32_t step, uint32_t src_wt) {
+    __attribute__((noinline)) void prepare(uint32_t step, FlatTensor input) {
         const FlatGeometry g = flat_geometry(step);
         const uint32_t reader_rows = step_arg(step, ARG_READER_ROWS);
         next.geometry = g;
         next.reader_rows = reader_rows;
         if constexpr (!Cfg::IN_PLANES) {
-            next.rows = input_rows(step, src_wt, reader_rows);
+            next.rows = input_rows(step, input, reader_rows);
             begin_read_tiles();
         } else if constexpr (Cfg::STRIDE == 2) {
             next.pairs = pair_span<Cfg>(g, region.at<Cfg, CB_F>());
         } else {
-            next.faces = faces_to_read<Cfg>(step, src_wt, g, region.at<Cfg, CB_F>(), reader_rows, g.nv - reader_rows);
+            next.faces = faces_to_read<Cfg>(step, input, g, region.at<Cfg, CB_F>(), reader_rows, g.nv - reader_rows);
             begin_read_planes();
         }
     }
 
     // Up to where the compute kernel has what it needs.  late: the weights have not been sent ahead.
     template <typename Cfg>
-    __attribute__((noinline)) void begin(uint32_t step, uint32_t src_wt, bool late) {
+    __attribute__((noinline)) void begin(uint32_t step, FlatTensor input, bool late) {
         const FlatGeometry& g = next.geometry;
         const uint32_t reader_rows = next.reader_rows;
         const auto wait = [step]() __attribute__((always_inline)) { wait_for_step(step); };
@@ -68,7 +68,7 @@ struct Writer {
         if constexpr (Cfg::IN_PLANES) {
             if constexpr (Cfg::STRIDE == 2) {
                 wait();
-                read_pairs<Cfg>(step, src_wt, next.pairs, reader_rows, ALL_PIXELS);
+                read_pairs<Cfg>(step, input, next.pairs, reader_rows, ALL_PIXELS);
             } else {
                 read_planes<Cfg>(next.faces, step);
             }
@@ -204,14 +204,14 @@ struct Writer {
     }
 
     template <typename Cfg>
-    __attribute__((noinline)) void end(uint32_t step, uint32_t dst_wt) {
+    __attribute__((noinline)) void end(uint32_t step, FlatTensor dst) {
         const FlatGeometry g = flat_geometry(step);
         const uint32_t finished = step_arg(step, ARG_FINISHED);
         if (finished != 0 && finished != told) {
             tell(finished);
         }
         if (g.nt > 0) {
-            write_output<Cfg>(step, dst_wt, g);
+            write_output<Cfg>(step, dst, g);
         }
         // Output tiles and the next step's weights have landed.
         noc_async_write_barrier();
@@ -265,14 +265,14 @@ private:
         for (uint32_t left = shape.rows; left > 0;) {
             const uint32_t rows = left < most ? left : most;
             begin_id();
-            read_tiles(address, page, shape.kt, rows, shape.kc, l1);
+            read_tiles<IN_DRAM>(address, page, shape.kt, rows, shape.kc, l1);
             page += rows * shape.kt;
             l1 += rows * shape.kc * TILE_BYTES;
             left -= rows;
         }
         if (shape.bias) {
             begin_id();
-            read_tiles(step_arg(step, ARG_BIAS_ADDR), step_arg(step, ARG_K0), 0, 1, shape.kc, l1);
+            read_tiles<IN_DRAM>(step_arg(step, ARG_BIAS_ADDR), step_arg(step, ARG_K0), 0, 1, shape.kc, l1);
         }
         noc_async_read_set_trid(0);
     }
@@ -295,9 +295,9 @@ private:
 
     // Subblocks in the order the compute kernel packs them.
     template <typename Cfg>
-    FORCE_INLINE void write_output(uint32_t step, uint32_t dst_wt, const FlatGeometry& g) {
+    FORCE_INLINE void write_output(uint32_t step, FlatTensor dst, const FlatGeometry& g) {
         const uint32_t KC = Cfg::KC, SUBBLOCK_H = Cfg::SUBBLOCK_H, SUBBLOCK_W = Cfg::SUBBLOCK_W;
-        const uint32_t out = step_arg(step, ARG_OUT_ADDR);
+        const uint32_t out = address_of(step, ARG_OUT_ADDR, dst), dst_wt = dst.width();
         noc_async_write_one_packet_set_state(0, TILE_BYTES);
         const uint32_t first_page = g.t0 * dst_wt + step_arg(step, ARG_OUT_C0) + step_arg(step, ARG_K0);
         const uint32_t cb_start = region.at<Cfg, CB_OUT>();
@@ -361,13 +361,13 @@ private:
         uint32_t src,
         Wait wait) {
         struct {
-            uint32_t coordinate, dram, l1, bytes;
+            uint32_t coordinate, address, l1, bytes;
         } writes[MOST_SUBBLOCK_TILES], *end = writes;
         // Behind the last pixel of the tensor the tile is whole: nobody else writes the padding.
         const bool to_upper_half = Cfg::HALF_ROWS && g.to_upper_half() && 16 * g.end < Cfg::OUT_PIXELS;
         const uint32_t first = src, subblock_w = Cfg::SUBBLOCK_W;
         for (const uint32_t rows_end = r + h; r < rows_end; ++r, page += dst_wt) {
-            TilePage at = find_page(out, page);
+            TilePage<TENSORS_IN> at = find_page<TENSORS_IN>(out, page);
             uint32_t bytes = TILE_BYTES;
             if (Cfg::HALF_ROWS && r == 0 && g.from_lower_half()) {
                 bytes = TILE_BYTES / 2;
@@ -387,9 +387,9 @@ private:
             while (!noc_cmd_buf_ready(noc_index, write_cmd_buf)) {
             }
             DEBUG_SANITIZE_NOC_WRITE_TRANSACTION(
-                noc_index, get_noc_addr_helper(write->coordinate, write->dram), write->l1, write->bytes);
+                noc_index, get_noc_addr_helper(write->coordinate, write->address), write->l1, write->bytes);
             NOC_CMD_BUF_WRITE_REG(noc_index, write_cmd_buf, NOC_RET_ADDR_COORDINATE, write->coordinate);
-            NOC_CMD_BUF_WRITE_REG(noc_index, write_cmd_buf, NOC_RET_ADDR_LO, write->dram);
+            NOC_CMD_BUF_WRITE_REG(noc_index, write_cmd_buf, NOC_RET_ADDR_LO, write->address);
             NOC_CMD_BUF_WRITE_REG(noc_index, write_cmd_buf, NOC_TARG_ADDR_LO, write->l1);
             if constexpr (Cfg::HALF_ROWS) {
                 NOC_CMD_BUF_WRITE_REG(noc_index, write_cmd_buf, NOC_AT_LEN_BE, write->bytes);
@@ -407,7 +407,7 @@ void kernel_main() {
     const auto request_weights_and_prepare = [&]<uint32_t STEP>() __attribute__((always_inline)) {
         with_part<STEP>([&]<typename Part>() __attribute__((always_inline)) {
             writer.request_weights<typename Part::Cfg>(STEP);
-            writer.prepare<typename Part::Cfg>(STEP, Part::SRC_WT);
+            writer.prepare<typename Part::Cfg>(STEP, Part::SRC);
         });
     };
     for_each_step([&]<uint32_t STEP>() __attribute__((always_inline)) {
@@ -417,7 +417,7 @@ void kernel_main() {
             request_weights_and_prepare.template operator()<STEP>();
         }
         with_part<STEP>([&]<typename Part>() __attribute__((always_inline)) {
-            writer.begin<typename Part::Cfg>(STEP, Part::SRC_WT, LATE);
+            writer.begin<typename Part::Cfg>(STEP, Part::SRC, LATE);
         });
         if constexpr (STEP + 1 < NUM_STEPS) {
             if constexpr (start_of<STEP + 1>() != FlatStart::ALL_THEN_WEIGHTS) {
@@ -429,7 +429,7 @@ void kernel_main() {
             }
         }
         with_part<STEP>([&]<typename Part>()
-                            __attribute__((always_inline)) { writer.end<typename Part::Cfg>(STEP, Part::DST_WT); });
+                            __attribute__((always_inline)) { writer.end<typename Part::Cfg>(STEP, Part::DST); });
     });
     noc_async_atomic_barrier();
 }

@@ -11,7 +11,7 @@
 //
 // F has the input as the splitting wants it: per plane, the even rows of the image, one after the other, then the odd
 // ones.  Consecutive output pixels are two apart in both, also from one row to the next.  The data-movement kernels
-// read them from the faces in DRAM (read_pairs in flat_conv_common.hpp).
+// read them from the faces of the tiles (read_pairs in flat_conv_common.hpp).
 //
 // Splitting is a matmul: 16 pixels in SrcA, times rows of an identity matrix of which every other one is left out, are
 // the 8 even (or odd) ones.  Two fidelity phases take all bits of a bfloat16, so the products are exact, for finite
