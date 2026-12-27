@@ -2,6 +2,7 @@
 import sys, os, json; sys.path.insert(0, "/bench")
 import torch, ttnn, simclock
 dev = ttnn.open_device(device_id=0, l1_small_size=32768, worker_l1_size=(ttnn._ttnn.device.get_max_worker_l1_unreserved_size() - int(os.environ["KC"])*1024 if "KC" in os.environ else ttnn._ttnn.device.DEFAULT_WORKER_L1_SIZE)); torch.manual_seed(0)
+MEM = ttnn.L1_MEMORY_CONFIG if os.environ.get("MEM") == "L1" else ttnn.DRAM_MEMORY_CONFIG  # of the tensors between the operations
 S = int(os.environ.get("YS", "320")); USE_RES = os.environ.get("RES", "1") == "1"
 convs = {}
 def conv(name, x, H, W, C, K, k, s):
@@ -9,7 +10,10 @@ def conv(name, x, H, W, C, K, k, s):
     pad = k // 2
     kw = dict(device=dev, in_channels=C, out_channels=K, batch_size=1, input_height=H, input_width=W, kernel_size=(k, k),
               stride=(s, s), padding=(pad, pad), conv_config=ttnn.Conv2dConfig(activation=ttnn.UnaryWithParam(ttnn.UnaryOpType.SILU)),
-              memory_config=ttnn.DRAM_MEMORY_CONFIG)
+              memory_config=MEM)
+    if "FID" in os.environ:  # e.g. FID=HiFi2; FID=HiFi2,HiFi3: the second for 1x1 convs of less than 4 input tiles
+        fs = os.environ["FID"].split(","); f = fs[-1] if k == 1 and C < 97 else fs[0]
+        kw["compute_config"] = ttnn.init_device_compute_kernel_config(dev.arch(), math_fidelity=getattr(ttnn.MathFidelity, f))
     if key not in convs:
         w = ttnn.from_torch((torch.randn(K, C, k, k) / (C * k * k) ** .5).bfloat16(), ttnn.bfloat16)
         b = ttnn.from_torch((torch.randn(1, 1, 1, K) * .1).bfloat16(), ttnn.bfloat16)
@@ -40,7 +44,7 @@ def c2f(name, x, H, W, c1, c2, n, shortcut, o=None):
         # The convs write straight into the concat buffer (conv2d output_tensor); only the halves that feed the
         # bottlenecks are sliced out.
         cat = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, H * W, (2 + n) * c]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev,
-                                             ttnn.DRAM_MEMORY_CONFIG)
+                                             MEM)
         C(name + ".cv1", x, H, W, c1, 2 * c, 1, o=(cat, 0))
         prev = window(cat, c, c)
         for i in range(n):
@@ -86,12 +90,12 @@ def sppf(x, H, W, c1, c2, o=None):
     return out if o is not None else tile(out)
 def up(x, H, W, Cc):
     if os.environ.get("UPTILED", "1") == "1":
-        return ttnn.upsample_tiled(tile(x), 1, H, W, [2, 2], memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        return ttnn.upsample_tiled(tile(x), 1, H, W, [2, 2], memory_config=MEM)
     t = ttnn.reshape(ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT), [1, H, W, Cc])
     t = ttnn.upsample(t, 2)
     return tile(ttnn.reshape(t, [1, 1, 4 * H * W, Cc]))
 def buf(H, W, ch):
-    return ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, H * W, ch]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG)
+    return ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, H * W, ch]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, MEM)
 def forward(x):
     # Consecutive convs run as one program; the other operations split the sequence.
     if os.environ.get("SEQ", "1") == "1":
