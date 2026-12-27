@@ -19,9 +19,9 @@ def bar(x, y, w, h, color, r=4):
 def speedup():
     rows = [("YOLOv8n 전체 @320", 12.42), ("YOLOv8n conv 20개 @320", 3.32), ("C2f 블록 @80", 2.71), ("SPPF 블록 @10", 1.96)]
     L, W, top, rh = 250, 420, 56, 26
-    mx = 4.5; sx = lambda v: W * v / mx
+    mx = 14; sx = lambda v: W * v / mx
     b = f"<text x='16' y='44' font-size='12' fill='{INK2}'>패치를 끈 빌드 대비 몇 배 빠른가 (20코어, 계산 명령까지 세는 고친 ttsim 클럭)</text>"
-    for t in (1, 2, 3, 4):
+    for t in (3, 6, 9, 12):
         X = L + sx(t)
         b += f"<line x1='{X}' y1='{top-4}' x2='{X}' y2='{top+rh*len(rows)}' stroke='{GRID}'/>"
         b += f"<text x='{X}' y='{top+rh*len(rows)+16}' font-size='11' fill='{INK2}' text-anchor='middle'>{t}×</text>"
