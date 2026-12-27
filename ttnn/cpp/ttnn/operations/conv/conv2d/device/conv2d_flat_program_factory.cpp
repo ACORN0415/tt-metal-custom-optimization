@@ -29,9 +29,11 @@ namespace {
 constexpr uint32_t FLAT_TILE_BYTES = 2048;
 constexpr uint32_t FLAT_DST_TILES = 8;
 constexpr uint32_t FLAT_FACE_BYTES = 512;
-constexpr uint32_t FLAT_WEIGHT_IDS = 8, FLAT_MOST_READS_PER_ID = 255;  // MOST_IDS - 1; 8 bits
+// WeightUnits::MOST - 1; the NoC counts 255 reads for a transaction id, and a unit is rounded up to a packet of 8
+// tiles.
+constexpr uint32_t FLAT_WEIGHT_UNITS = 7, FLAT_MOST_READS_PER_UNIT = 248;
 // FlatStepArg, NO_PART and FlatStart in kernels/flat_conv_args.hpp.
-constexpr uint32_t FLAT_COMPUTE_STEP_ARGS = 10, FLAT_READER_STEP_ARGS = 17, FLAT_WRITER_STEP_ARGS = 23;
+constexpr uint32_t FLAT_COMPUTE_STEP_ARGS = 10, FLAT_READER_STEP_ARGS = 21, FLAT_WRITER_STEP_ARGS = 22;
 constexpr uint32_t FLAT_ARG_PART = 8, FLAT_NO_PART = 255;
 enum class FlatStart : uint32_t { ALL, OWN, ALL_THEN_WEIGHTS };
 constexpr uint32_t FLAT_MOST_TILE_PITCH = 255;  // MOST_PITCH in kernels/flat_conv_planes.hpp
@@ -413,9 +415,9 @@ Conv2dFlatLayout conv2d_flat_layout(CoreCoord grid, const Conv2dFlatStep& step, 
     l.l1_bytes = static_cast<uint64_t>(FLAT_TILE_BYTES) *
                  (l.cb_src_tiles + l.cb_f_tiles + 2 * l.cb_ready_tiles + l.cb_act_tiles + l.cb_weights_tiles +
                   l.cb_bias_tiles + l.cb_residual_tiles + l.cb_out_tiles);
-    // WeightShape::rows_per_id() in kernels/flat_conv_writer.cpp: more reads than the NoC counts for a transaction id.
+    // More weights than WeightUnits of kernels/flat_conv_common.hpp takes.
     // Too much to fit, for the purposes of everybody who asks.
-    if (!upsample && tt::div_up(kernel * kernel * l.ct, FLAT_WEIGHT_IDS) * l.cols > FLAT_MOST_READS_PER_ID) {
+    if (!upsample && tt::div_up(kernel * kernel * l.ct, FLAT_WEIGHT_UNITS) * l.cols > FLAT_MOST_READS_PER_UNIT) {
         l.l1_bytes = std::numeric_limits<uint32_t>::max();
     }
     return l;
@@ -518,10 +520,14 @@ Conv2dFlatLayout layout_of(const Conv2dFlatStep& step, const Tensor& input) {
 }
 
 // The same for a step whose activations are multiplied from planes: of its rows of faces those of whole tiles, so that
-// both kernels are done at the same time.  The reader also clears the pixels around the image and the zero pixels; the
-// writer needs writer_start clocks for other things.
+// both kernels are done at the same time.  The reader also clears the pixels around the image and the zero pixels; each
+// of them needs so many clocks for other things first.
 uint32_t planes_reader_rows(
-    const Conv2dFlatStep& step, const Conv2dFlatLayout& l, const Conv2dFlatLayout::Core& c, uint32_t writer_start) {
+    const Conv2dFlatStep& step,
+    const Conv2dFlatLayout& l,
+    const Conv2dFlatLayout::Core& c,
+    uint32_t reader_start,
+    uint32_t writer_start) {
     constexpr uint32_t T = tt::constants::TILE_HEIGHT, F = tt::constants::FACE_HEIGHT;
     // Clocks of the RISC, measured: a row of tiles, one of its tiles, one of their faces; the zero pixels; a loop over
     // the planes, and one of them.
@@ -529,7 +535,7 @@ uint32_t planes_reader_rows(
     const auto read = [&](uint32_t rows) { return tt::div_up(rows, 2) * (ROW + l.ct * TILE) + rows * 2 * l.ct * FACE; };
     const uint32_t clear = CLEAR + 2 * l.ct * PLANE, pixels = step.input_height * step.input_width;
     const bool top = c.first * F<step.input_width + 1, bottom = c.end * F + step.input_width + 1> pixels;
-    const uint32_t others = ZEROS + (top ? clear : 0) + (bottom ? clear : 0);
+    const uint32_t others = reader_start + ZEROS + (top ? clear : 0) + (bottom ? clear : 0);
     uint32_t best = 0, least = std::numeric_limits<uint32_t>::max();
     for (uint32_t end = c.v0; end <= c.v0 + c.nv; end = std::max(end + 1, tt::div_up(end + 1, 2) * 2)) {
         const uint32_t rows = end - c.v0, clks = std::max(read(rows) + others, writer_start + read(c.nv - rows));
@@ -545,7 +551,11 @@ uint32_t planes_reader_rows(
 // The same with stride 2, in pixels: the reader begins with the odd rows of the image, the writer ends with the even
 // ones.  Both take the pixels of a row of the image that are in the same tile together, or else those in the same face.
 uint32_t pairs_reader_pixels(
-    const Conv2dFlatStep& step, const Conv2dFlatLayout& l, const Conv2dFlatLayout::Core& c, uint32_t writer_start) {
+    const Conv2dFlatStep& step,
+    const Conv2dFlatLayout& l,
+    const Conv2dFlatLayout::Core& c,
+    uint32_t reader_start,
+    uint32_t writer_start) {
     constexpr uint32_t T = tt::constants::TILE_HEIGHT, F = tt::constants::FACE_HEIGHT;
     constexpr uint32_t PIECE = 40, TILE = 12, FACE = 9, CLEAR = 40, PLANE = 9, MATRIX = 40;
     const uint32_t w = step.input_width;
@@ -562,7 +572,7 @@ uint32_t pairs_reader_pixels(
             pieces.emplace_back(pixels, clks);
         }
     }
-    const uint32_t others = CLEAR + MATRIX + (c.first * F < w / 2 ? CLEAR + 2 * l.ct * PLANE : 0);
+    const uint32_t others = reader_start + CLEAR + MATRIX + (c.first * F < w / 2 ? CLEAR + 2 * l.ct * PLANE : 0);
     uint32_t best = 0, least = std::max(others, writer_start + clks);
     for (const auto& [n, reader] : pieces) {
         const uint32_t most = std::max(reader + others, writer_start + clks - reader);
@@ -577,17 +587,17 @@ uint32_t pairs_reader_pixels(
 // How many of a core's input tile rows the reader reads; the writer reads the others at the same time.  Only if the CB
 // holds them all.  A 3x3 conv cannot start before the last row is there.  A 1x1 conv multiplies them as they come,
 // and the writer has the output to write, too: it takes fewer.
-// The writer that sends the weights is busy with them first if they have not been sent ahead.
+// The reader of the core that sends the weights requests them first if they have not been sent ahead.
 uint32_t reader_rows(
     const Conv2dFlatStep& step, const Conv2dFlatLayout& l, const Conv2dFlatLayout::Core& c, bool sends_weights) {
     if (l.in_planes) {
-        // Clocks, measured: for the requests, which take turns with those of the input.
-        const uint32_t writer_start = 20 + (sends_weights ? 60 + 15 * (l.cb_weights_tiles + l.cb_bias_tiles) : 0);
-        return step.stride == 1 ? planes_reader_rows(step, l, c, writer_start)
-                                : pairs_reader_pixels(step, l, c, writer_start);
+        constexpr uint32_t WRITER_START = 20;
+        const uint32_t reader_start = sends_weights ? 60 + 25 * (l.cb_weights_tiles + l.cb_bias_tiles) : 0;
+        return step.stride == 1 ? planes_reader_rows(step, l, c, reader_start, WRITER_START)
+                                : pairs_reader_pixels(step, l, c, reader_start, WRITER_START);
     }
     if (sends_weights) {
-        return c.nv;
+        return c.nv;  // its rows will be there before the weights have come to all cores
     }
     if (c.nv * l.ct > l.cb_src_tiles) {
         return c.nv;
@@ -769,7 +779,7 @@ bool SharedConfigs::same_kind(const std::vector<uint32_t>& a, const std::vector<
 namespace {
 // Bytes in the kernel config buffer of a program of several steps, about: fitted to 50 programs of 2 to 39 steps that
 // YOLOv8n makes with buffers of 70 to 200 KB; two thirds are less than 3 KB larger or smaller, all of them 8 KB.
-uint32_t code_of_steps(uint32_t steps, bool side_by_side) { return 15000 + 870 * steps + (side_by_side ? 6600 : 0); }
+uint32_t code_of_steps(uint32_t steps, bool side_by_side) { return 17000 + 870 * steps + (side_by_side ? 6600 : 0); }
 // Of a kind of step.  The other threads have as many kinds as the data-movement kernels, or a few more.
 constexpr std::array CODE_RISCS = {FlatRisc::UNPACK, FlatRisc::DATA_MOVEMENT};
 uint32_t code_of_kind(const std::vector<uint32_t>& config, FlatRisc risc) {
@@ -946,9 +956,9 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
             .page_size = FLAT_TILE_BYTES});
     }
     desc.cbs.push_back(std::move(cbs));
-    // SEM_WEIGHTS, SEM_SENT, SEM_FINISHED, SEM_STEP, SEM_INPUT, SEM_BORDER and SEM_PART_FINISHED
+    // SEM_WEIGHTS, SEM_SENT, SEM_FINISHED, SEM_STEP, SEM_INPUT, SEM_BORDER, SEM_PART_FINISHED and SEM_REQUESTED
     // (kernels/flat_conv_common.hpp).
-    for (uint32_t id = 0; id < 7; ++id) {
+    for (uint32_t id = 0; id < 8; ++id) {
         desc.semaphores.push_back(SemaphoreDescriptor{.id = id, .core_ranges = all_cores, .initial_value = 0});
     }
 
@@ -1107,6 +1117,30 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
             }
         }
     }
+    // Whether a core sends the weights of the part of a kernel step that it has.
+    const auto sends_weights_of = [&](size_t k, const CoreCoord& core) {
+        const size_t s = step_of(kernel_steps[k], core);
+        if (s == NO_STEP || args.steps[s].kernel == CONV2D_FLAT_UPSAMPLE) {
+            return false;
+        }
+        const CoreRange part = cores_of(args.steps[s]);
+        const auto* const c = part.contains(core)
+                                  ? layouts[s].core_at(core.x - part.start_coord.x, core.y - part.start_coord.y)
+                                  : nullptr;
+        return c != nullptr && core == sender_of(group_cores(s, c->group));
+    };
+    // An upsample step: while it sends the next step's weights, the writer cannot copy pixels.
+    const auto leaves_pixels_to_reader = [&](size_t k, const CoreCoord& core, const Conv2dFlatLayout::Core& c) {
+        if (k + 1 == kernel_steps.size() || is_late(k + 1) || !sends_weights_of(k + 1, core)) {
+            return false;
+        }
+        // Clocks to copy a pixel; to request a tile of the weights and to send it; until all cores have it.
+        constexpr uint32_t PIXEL = 18, REQUEST = 25, SEND = 32, ARRIVE = 700;
+        const auto& next = layouts[step_of(kernel_steps[k + 1], core)];
+        const uint32_t tiles = next.cb_weights_tiles + next.cb_bias_tiles;
+        const uint32_t half = c.tile_rows() * tt::constants::FACE_HEIGHT * PIXEL;
+        return tiles * REQUEST + 2 * half < half + tiles * SEND + ARRIVE;
+    };
     const auto entry = [](const auto& map, const CoreCoord& core) {
         const auto it = map.find(core);
         return it == map.end() ? std::decay_t<decltype(it->second)>{} : it->second;
@@ -1142,8 +1176,7 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
             // Cores the step has no use for only take part in the barrier.
             const auto c = core != nullptr ? *core : Conv2dFlatLayout::Core{};
             const CoreRange group = group_cores(s, c.group);
-            const bool sends_weights =
-                step.kernel != CONV2D_FLAT_UPSAMPLE && core != nullptr && coord == sender_of(group);
+            const bool sends_weights = sends_weights_of(k, coord);
             const std::array<uint32_t, FLAT_COMPUTE_STEP_ARGS + 1> work = {
                 static_cast<uint32_t>(c.f0),
                 c.v0,
@@ -1163,7 +1196,11 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
                 args_of->emplace_back(tensors[step.input].buffer());
                 args_of->emplace_back(step.input_channel_offset / TW);
                 args_of->emplace_back(tensors[step.residual.value_or(step.input)].buffer());
-                args_of->emplace_back(step.residual_channel_offset / 16);
+                if (step.kernel == CONV2D_FLAT_UPSAMPLE) {
+                    args_of->emplace_back(c.tile_rows() * (leaves_pixels_to_reader(k, coord, c) ? 2 : 1));
+                } else {
+                    args_of->emplace_back(step.residual_channel_offset / 16);
+                }
             }
             // The first core of the barrier before the step lets the others go.
             const CoreRange barrier = barrier_of(kernel_steps[k], s);
@@ -1177,6 +1214,13 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
             } else {
                 reader_rt.insert(reader_rt.end(), 2, uint32_t{0});
             }
+            // WeightUnits in kernels/flat_conv_common.hpp.
+            const uint32_t weights =
+                !sends_weights ? 0 : l.cb_weights_tiles / l.cols | l.cols << 16 | uint32_t{step.bias.has_value()} << 31;
+            reader_rt.emplace_back(weights);
+            reader_rt.emplace_back(l.groups * l.cols);
+            reader_rt.emplace_back(tensors[step.weights].buffer());
+            reader_rt.emplace_back(tensors[step.bias.value_or(step.weights)].buffer());
             // Which is told by the core in the last step before that it has a part in.
             uint32_t finished = 0;
             for (size_t next = k + 1; next < kernel_steps.size() && finished == 0; ++next) {
@@ -1188,14 +1232,13 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
                 }
             }
             rt.emplace_back(finished);
-            rt.emplace_back(tensors[step.weights].buffer());
-            rt.emplace_back(tensors[step.bias.value_or(step.weights)].buffer());
             rt.emplace_back(tensors[step.output].buffer());
             rt.emplace_back(step.output_channel_offset / TW);
             told += entry(told_by[k], coord);
             const auto to = rectangle(writer_noc, group);
             rt.emplace_back((l.group_cores - 1) | uint32_t{sends_weights} << 8 | told << 9);
             rt.emplace_back(to[0] | to[1] << 8 | to[2] << 16 | to[3] << 24);
+            rt.emplace_back(weights);
             const auto next = entry(tells[k], coord);
             const uint32_t first_next = kernel_steps.size() * FLAT_WRITER_STEP_ARGS + next_senders.size();
             rt.emplace_back(next.empty() ? 0u : static_cast<uint32_t>(next.size()) | first_next << 8);

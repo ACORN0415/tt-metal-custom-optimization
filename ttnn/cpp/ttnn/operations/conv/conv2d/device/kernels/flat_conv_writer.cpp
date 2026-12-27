@@ -21,6 +21,11 @@ struct Writer {
     } next;
     uint32_t told = 0;  // ARG_FINISHED of the last message
 
+    Writer() {
+        find_no_reads();
+        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_REQUESTED)) = 1;  // now the reader may begin
+    }
+
     // All of a step that can be done before it may start.  There is time for it in the step before, while the compute
     // kernel multiplies, but not once that one is over.  Nothing may be read between this and begin().
     template <typename Cfg>
@@ -47,8 +52,7 @@ struct Writer {
         const uint32_t reader_rows = next.reader_rows;
         const auto wait = [step]() __attribute__((always_inline)) { wait_for_step(step); };
         if (g.nt == 0) {
-            send_weights(step);  // if they are late
-            sit_out(step);
+            wait();
             return;
         }
         // Weights that have been sent ahead are no signal to start: the compute kernel waits for the input, too.  That
@@ -72,22 +76,35 @@ struct Writer {
             } else {
                 read_planes<Cfg>(next.faces, step);
             }
+            read_barrier();
             receive();
-            noc_async_read_barrier();
             push_tiles(CB_READY_WRITER, 1);
             return;
         }
         if (reader_rows < g.nv) {
             read_input_rows<Cfg>(
                 next.rows, g.nv - reader_rows, region.at<Cfg, CB_SRC>() + reader_rows * Cfg::Ct * TILE_BYTES, wait);
-            noc_async_read_barrier();
+            if constexpr (Cfg::SKIP_FIRST_HALF || Cfg::SKIP_LAST_HALF) {
+                noc_async_read_barrier();
+                clear_other_channels<Cfg>(
+                    g.nv - reader_rows, region.at<Cfg, CB_SRC>() + reader_rows * Cfg::Ct * TILE_BYTES);
+            }
+            // Not if more is to be requested from this NoC before the weights have been sent.
+            if (Cfg::KERNEL == 1 || late ||
+                (Cfg::KERNEL == FLAT_UPSAMPLE && step_arg(step, ARG_READER_FACES) == 2 * g.nt)) {
+                read_barrier();
+            } else {
+                noc_async_read_barrier();
+            }
             *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_INPUT)) = step + 1;
         } else {
             wait();
         }
         receive();
         if constexpr (Cfg::KERNEL == FLAT_UPSAMPLE) {
-            upsample_pixels<Cfg>(g, g.nt * 16, g.nt * 32, region.at<Cfg, CB_F>(), region.at<Cfg, CB_ACT>());
+            if (const uint32_t of_reader = step_arg(step, ARG_READER_FACES); of_reader < 2 * g.nt) {
+                upsample_pixels<Cfg>(g, of_reader * 16, g.nt * 32, region.at<Cfg, CB_F>(), region.at<Cfg, CB_ACT>());
+            }
             push_tiles(CB_READY_WRITER, 1);
         }
         if constexpr (Cfg::KERNEL == 3) {
@@ -102,11 +119,10 @@ struct Writer {
         }
     }
 
-    // Weights and bias: one core of every channel group reads them from DRAM, and sends them to the others.  That
-    // happens during the step before, whose own weights are in the other area; that of `step` was last used two steps
-    // ago, or even before, which all cores of the group have finished: the same barrier has let them start the step
-    // before.  Or, where it has not (FlatStart::ALL_THEN_WEIGHTS), after that of `step`.  (Step 0: the program has only
-    // just started.)
+    // Weights and bias (WeightUnits): they are sent during the step before, whose own weights are in the other area;
+    // that of `step` was last used two steps ago, or even before, which all cores of the group have finished: the same
+    // barrier has let them start the step before.  Or, where it has not (weights_are_late()), after that of `step`.
+    // (Step 0: the program has only just started.)
     //
     // A NoC of the chip can hang if a multicast comes to a router that another one is just passing through
     // (tt-isa-documentation, BlackholeA0/NoC/MemoryMap.md, NOC_CMD_PATH_RESERVE).  So
@@ -115,78 +131,21 @@ struct Writer {
     // - all packets of a step are linked: one transaction;
     // - before a core sends, the multicasts of the step before have been acknowledged.  Those that were sent ahead were
     //   so before the barrier of that step.  For one that was not, its senders tell those of the next one (SEM_SENT).
-    struct WeightShape {
-        uint32_t rows, kt, kc;  // WEIGHT_ROWS, KT, KC
-        bool bias;
-
-        // The reads have transaction ids, FIRST_ID and up, to send what is there while the rest is on its way: one for
-        // so many rows, and one for the bias.  (At most 255 tiles each, which the NoC can count: conv2d_flat_layout().)
-        static constexpr uint32_t FIRST_ID = 1, MOST_IDS = 9, PACKET_TILES = NOC_MAX_BURST_SIZE / TILE_BYTES;
-        uint32_t rows_per_id() const {
-            const uint32_t least = (rows + MOST_IDS - 2) / (MOST_IDS - 1), packet = PACKET_TILES / kc;
-            return least > packet ? least : packet;
-        }
-    };
-    static uint32_t reads_outstanding(uint32_t id) {
-        return NOC_STATUS_READ_REG(noc_index, NIU_MST_REQS_OUTSTANDING_ID(id)) & 0xff;
-    }
-    // What that is if there are none: multicasts leave it at any number.
-    uint8_t none_outstanding[WeightShape::MOST_IDS];
-
-    WeightShape requested{};  // rows 0: none
-
-    template <typename Cfg>
-    FORCE_INLINE void request_weights(uint32_t step) {
-        if constexpr (Cfg::KERNEL != FLAT_UPSAMPLE) {
-            if ((step_arg(step, ARG_GROUP) & 256) != 0) {
-                requested = {Cfg::WEIGHT_ROWS, Cfg::KT, Cfg::KC, Cfg::HAS_BIAS};
-                request_weights(step);
-            }
+    __attribute__((noinline)) void plan_weights(uint32_t step) {
+        if (const uint32_t word = step_arg(step, ARG_WEIGHTS_TO_SEND); word != 0) {
+            units = WeightUnits(step, word);
+            const uint32_t group = step_arg(step, ARG_GROUP), cores = step_arg(step, ARG_GROUP_CORES);
+            sending = {
+                .to = get_noc_multicast_addr(cores & 0xff, cores >> 8 & 0xff, cores >> 16 & 0xff, cores >> 24, 0),
+                .others = group & 0xff,
+                .messages = group >> 9,
+                .l1 = region.weights(step)};
         }
     }
-    // Sends them on.  Until the last packet has left, the NoC takes nothing else from this core.
-    __attribute__((noinline)) void send_weights(uint32_t step) {
-        const WeightShape shape = requested;
-        if (shape.rows == 0) {
-            return;
-        }
-        requested.rows = 0;
-        const uint32_t group = step_arg(step, ARG_GROUP), others = group & 0xff,
-                       cores = step_arg(step, ARG_GROUP_CORES);
-        const uint64_t to = get_noc_multicast_addr(cores & 0xff, cores >> 8 & 0xff, cores >> 16 & 0xff, cores >> 24, 0);
-        uint32_t l1 = region.weights(step), id = WeightShape::FIRST_ID;
-        const auto send = [&](uint32_t tiles) __attribute__((always_inline)) {
-            while (reads_outstanding(id) != none_outstanding[id - WeightShape::FIRST_ID]) {
-            }
-            ++id;
-            while (tiles > 0) {
-                const uint32_t packet = tiles < WeightShape::PACKET_TILES ? tiles : WeightShape::PACKET_TILES;
-                if (others > 0) {
-                    noc_async_write_multicast_one_packet(l1, to | l1, packet * TILE_BYTES, others, true);
-                }
-                l1 += packet * TILE_BYTES;
-                tiles -= packet;
-            }
-        };
-        noc_async_write_barrier();
-        noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_SENT)), group >> 9);
-        while (!noc_cmd_buf_ready(noc_index, read_cmd_buf)) {  // the last request counts
-        }
-        const uint32_t most = shape.rows_per_id();
-        for (uint32_t left = shape.rows; left > 0;) {
-            const uint32_t rows = left < most ? left : most;
-            send(rows * shape.kc);
-            left -= rows;
-        }
-        if (shape.bias) {
-            send(shape.kc);
-        }
-        if (others > 0) {
-            const uint32_t arrived = get_semaphore(SEM_WEIGHTS);
-            store_before_sending<uint32_t>(arrived, step + 1);
-            noc_async_write_multicast_one_packet(arrived, to | arrived, sizeof(uint32_t), others);
-            while (!noc_cmd_buf_ready(noc_index, write_cmd_buf)) {
-            }
+    // All of them.  From the first packet to the last one the NoC takes nothing else from this core.
+    __attribute__((noinline)) void send_weights() {
+        while (units.units > 0) {
+            send_some_weights();
         }
     }
     // During a step whose weights were sent late, when this core has sent its own, if any.
@@ -253,28 +212,64 @@ private:
         NOC_CMD_BUF_WRITE_REG(noc_index, write_at_cmd_buf, NOC_AT_DATA, 1);
     }
 
-    __attribute__((noinline)) void request_weights(uint32_t step) {
-        const WeightShape shape = requested;
-        uint32_t page = step_arg(step, ARG_K0), l1 = region.weights(step), id = WeightShape::FIRST_ID;
-        const auto begin_id = [&]() __attribute__((always_inline)) {
-            none_outstanding[id - WeightShape::FIRST_ID] = reads_outstanding(id);
-            noc_async_read_set_trid(id++);
-        };
-        begin_read_tiles();
-        const uint32_t address = step_arg(step, ARG_WEIGHTS_ADDR), most = shape.rows_per_id();
-        for (uint32_t left = shape.rows; left > 0;) {
-            const uint32_t rows = left < most ? left : most;
-            begin_id();
-            read_tiles<IN_DRAM>(address, page, shape.kt, rows, shape.kc, l1);
-            page += rows * shape.kt;
-            l1 += rows * shape.kc * TILE_BYTES;
-            left -= rows;
+    WeightUnits units;  // to be sent
+    struct {
+        uint64_t to;
+        uint32_t others, messages;  // cores besides this one; SEM_SENT before the first packet
+        uint32_t l1;
+        uint32_t tiles = 0;      // that are left of the unit; 0: it has not arrived yet
+        bool has_begun = false;  // the transaction
+    } sending;
+
+    // A packet of them, if there is one and the last one has left.
+    __attribute__((noinline)) void send_some_weights() {
+        invalidate_l1_cache();
+        if (sending.tiles == 0) {
+            const uint32_t id = units.id();
+            if (*reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_REQUESTED)) < units.requested() ||
+                reads_on_their_way(id) != 0) {
+                return;
+            }
+            sending.tiles = (units.rows > 0 ? units.rows_of_next() : 1) * units.kc;
         }
-        if (shape.bias) {
-            begin_id();
-            read_tiles<IN_DRAM>(step_arg(step, ARG_BIAS_ADDR), step_arg(step, ARG_K0), 0, 1, shape.kc, l1);
+        const bool sends = sending.others > 0;
+        if (sends && !sending.has_begun) {
+            if (!ncrisc_noc_nonposted_writes_flushed(noc_index) ||
+                *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_SENT)) < sending.messages) {
+                return;
+            }
+            sending.has_begun = true;
         }
-        noc_async_read_set_trid(0);
+        if (sends && !noc_cmd_buf_ready(noc_index, write_cmd_buf)) {
+            return;
+        }
+        const uint32_t tiles = sending.tiles < WeightUnits::PACKET_TILES ? sending.tiles : WeightUnits::PACKET_TILES;
+        if (sends) {
+            noc_async_write_multicast_one_packet(
+                sending.l1, sending.to | sending.l1, tiles * TILE_BYTES, sending.others, true);
+        }
+        sending.l1 += tiles * TILE_BYTES;
+        sending.tiles -= tiles;
+        if (sending.tiles > 0) {
+            return;
+        }
+        units.next();
+        if (sends && units.units == 0) {
+            const uint32_t arrived = get_semaphore(SEM_WEIGHTS);
+            store_before_sending<uint32_t>(arrived, units.step + 1);
+            noc_async_write_multicast_one_packet(arrived, sending.to | arrived, sizeof(uint32_t), sending.others);
+            while (!noc_cmd_buf_ready(noc_index, write_cmd_buf)) {
+            }
+        }
+    }
+    // Waits for all reads, and sends weights in the meantime.
+    __attribute__((noinline)) void read_barrier() {
+        while (!ncrisc_noc_reads_flushed(noc_index)) {
+            if (units.units > 0) {
+                send_some_weights();
+            }
+        }
+        invalidate_l1_cache();
     }
     template <typename Cfg>
     FORCE_INLINE void push_weights() {
@@ -286,7 +281,7 @@ private:
         }
     }
     __attribute__((noinline)) void receive_weights(uint32_t step) {
-        send_weights(step);
+        send_weights();
         if ((step_arg(step, ARG_GROUP) & 0xff) == 0) {
             return;  // It has read them itself.
         }
@@ -404,28 +399,34 @@ private:
 
 void kernel_main() {
     Writer writer;
-    const auto request_weights_and_prepare = [&]<uint32_t STEP>() __attribute__((always_inline)) {
-        with_part<STEP>([&]<typename Part>() __attribute__((always_inline)) {
-            writer.request_weights<typename Part::Cfg>(STEP);
-            writer.prepare<typename Part::Cfg>(STEP, Part::SRC);
-        });
+    const auto prepare = [&]<uint32_t STEP>() __attribute__((always_inline)) {
+        with_part<STEP>([&]<typename Part>()
+                            __attribute__((always_inline)) { writer.prepare<typename Part::Cfg>(STEP, Part::SRC); });
     };
     for_each_step([&]<uint32_t STEP>() __attribute__((always_inline)) {
-        constexpr bool LATE = STEP == 0 || start_of<STEP>() == FlatStart::ALL_THEN_WEIGHTS;
+        // Whether the weights of the next step, and those of the one after that, are sent a step ahead.
+        constexpr bool LATE = weights_are_late<STEP>(), AHEAD = weights_are_ahead<STEP + 1>();
         if constexpr (LATE) {
             wait_for_step(STEP);
-            request_weights_and_prepare.template operator()<STEP>();
+            writer.plan_weights(STEP);
+            prepare.template operator()<STEP>();
         }
         with_part<STEP>([&]<typename Part>() __attribute__((always_inline)) {
             writer.begin<typename Part::Cfg>(STEP, Part::SRC, LATE);
         });
-        if constexpr (STEP + 1 < NUM_STEPS) {
-            if constexpr (start_of<STEP + 1>() != FlatStart::ALL_THEN_WEIGHTS) {
-                if constexpr (LATE) {
-                    writer.tell_next_senders(STEP);
-                }
-                request_weights_and_prepare.template operator()<STEP + 1>();
-                writer.send_weights(STEP + 1);
+        if constexpr (LATE) {
+            writer.send_weights();  // if it has no work in the step
+        }
+        if constexpr (AHEAD) {
+            if constexpr (LATE) {
+                writer.tell_next_senders(STEP);
+                writer.plan_weights(STEP + 1);
+            }
+            prepare.template operator()<STEP + 1>();
+            writer.send_weights();
+            if constexpr (weights_are_ahead<STEP + 2>()) {
+                // There is more time for it now than once this step is over.
+                writer.plan_weights(STEP + 2);
             }
         }
         with_part<STEP>([&]<typename Part>()

@@ -45,6 +45,8 @@ constexpr uint32_t SEM_INPUT = SEM_FINISHED + 2;
 // Core-local: the number of steps for which the reader has cleared the pixels of F around the image.
 constexpr uint32_t SEM_BORDER = SEM_FINISHED + 3;
 constexpr uint32_t SEM_PART_FINISHED = SEM_FINISHED + 4;
+// Core-local: what the reader has requested of the weights that this core sends, WeightUnits::requested().
+constexpr uint32_t SEM_REQUESTED = SEM_FINISHED + 5;
 
 // ARG_GO: the number of cores besides this one that are to start, whether they are those of a part, and how many
 // messages there have been then.
@@ -74,8 +76,8 @@ FORCE_INLINE void store_before_sending(uint32_t address, T value) {
 }
 
 #ifdef COMPILE_FOR_NCRISC
-// The cores that the last message to start went to: ARG_GO_CORES.
-static uint32_t started_cores;
+// The last step that this core has let the others start, and the cores that the message went to: ARG_GO_CORES.
+static uint32_t started_step, started_cores;
 
 // The reader of the first core lets the others go: it has nothing else to do before that, while a writer has just
 // finished the step before.
@@ -126,7 +128,10 @@ FORCE_INLINE void wait_for_step(uint32_t step) {
     }
 #ifdef COMPILE_FOR_NCRISC
     if (const uint32_t go = step_arg(step, ARG_GO); go != 0) {
-        start_step(step, go);
+        if (step != started_step) {
+            started_step = step;
+            start_step(step, go);
+        }
         return;
     }
 #endif
@@ -154,6 +159,67 @@ struct FlatRegion {
         return start + (NUM_WEIGHT_AREAS * WEIGHT_AREA_TILES + Cfg::template cb_start<CB>()) * TILE_BYTES;
     }
 };
+
+// Weights and bias of a step: one core of every channel group reads them from DRAM, and sends them to the others.  Its
+// reader requests them, a unit after the other: some rows of the weights, at the end the bias.  Its writer sends every
+// unit on as soon as it is there, while the others are still on their way.  It has to be the other one of them, with
+// the other NoC, because all that is sent is one linked transaction, and in the middle of that a core can request
+// nothing else from the same NoC (tt-isa-documentation, BlackholeA0/NoC/MemoryMap.md, NOC_CMD_VC_LINKED).
+//
+// Every unit has its transaction id.  The NoC counts up to 255 reads for each, so no unit may have more tiles
+// (conv2d_flat_layout()).
+struct WeightUnits {
+    static constexpr uint32_t MOST = 8, FIRST_ID = 1, END_ID = FIRST_ID + MOST;
+    static constexpr uint32_t PACKET_TILES = NOC_MAX_BURST_SIZE / TILE_BYTES;
+
+    uint32_t rows = 0, per_unit, kc;  // rows of the weights that are left; those of a unit; tiles in each of them
+    uint32_t units = 0;               // that are left, with the bias
+    uint32_t step, index;             // the next one
+
+    WeightUnits() = default;
+    // word: rows, + 65536 * kc, + 2^31 if there is a bias.
+    WeightUnits(uint32_t step, uint32_t word) : rows(word & 0xffff), kc(word >> 16 & 0x7fff), step(step), index(0) {
+        // Whole packets, if they can be filled.
+        const uint32_t packet = PACKET_TILES > kc ? PACKET_TILES / kc : 1;
+        per_unit = packet;
+        while (per_unit * (MOST - 1) < rows) {
+            per_unit += packet;
+        }
+        for (uint32_t left = rows; left > 0; left -= left < per_unit ? left : per_unit) {
+            ++units;
+        }
+        units += word >> 31;
+    }
+    uint32_t id() const { return FIRST_ID + index; }
+    // The rows of the next one.  0: it is the bias.
+    uint32_t rows_of_next() const { return rows < per_unit ? rows : per_unit; }
+    void next() {
+        rows -= rows_of_next();
+        ++index;
+        --units;
+    }
+    // SEM_REQUESTED once the reader has requested all of the next unit.  Before all of them it is 1: the writer has
+    // read the counters of the NoC, find_no_reads().
+    uint32_t requested() const { return (step + 1) << 8 | (index + 1); }
+};
+#ifdef COMPILE_FOR_NCRISC
+constexpr uint32_t READER_NOC = noc_index;
+#else
+constexpr uint32_t READER_NOC = 1 - noc_index;
+#endif
+constexpr uint32_t END_OF_IDS = 16;
+// What the NoC has counted when no read is on its way: multicasts of any program before leave it at any number.
+static uint8_t no_reads[END_OF_IDS];
+FORCE_INLINE uint8_t reads_counted(uint32_t id) {
+    return NOC_STATUS_READ_REG(READER_NOC, NIU_MST_REQS_OUTSTANDING_ID(id));
+}
+FORCE_INLINE void find_no_reads() {
+    for (uint32_t id = 1; id < END_OF_IDS; ++id) {
+        no_reads[id] = reads_counted(id);
+    }
+}
+// The reads of the reader with a transaction id that are on their way.
+FORCE_INLINE uint8_t reads_on_their_way(uint32_t id) { return reads_counted(id) - no_reads[id]; }
 
 // The address of a tensor in its banks.  If it depends on the tensor in which memory they are: + 1 for L1.
 FORCE_INLINE uint32_t address_of(uint32_t step, FlatStepArg arg, FlatTensor tensor) {
@@ -335,17 +401,18 @@ FORCE_INLINE InputRows input_rows(uint32_t step, FlatTensor input, uint32_t r) {
 // After begin_read_tiles: issue the reads of the first n rows, as soon as wait() returns.
 template <typename Cfg, typename Wait>
 FORCE_INLINE void read_input_rows(const InputRows& in, uint32_t n, uint32_t dst, Wait wait) {
+    read_pages(in.at, in.address, in.page, in.src_wt, n, Cfg::Ct, dst, wait);
+}
+// Once n rows of the input are at `dst`: zeros where the channels are not those of the conv.
+template <typename Cfg>
+FORCE_INLINE void clear_other_channels(uint32_t n, uint32_t dst) {
     const uint32_t Ct = Cfg::Ct, ROW_BYTES = Ct * TILE_BYTES;
-    read_pages(in.at, in.address, in.page, in.src_wt, n, Ct, dst, wait);
     // Faces 0 and 2 hold the first half of the channels of a tile, 1 and 3 the second one.
     auto zero_half = [&](uint32_t tile, uint32_t half) {
         const uint32_t first = dst + tile * TILE_BYTES + half * FACE_BYTES, end = dst + n * ROW_BYTES;
         zero_chunks(first, end, ROW_BYTES, FACE_BYTES);
         zero_chunks(first + 2 * FACE_BYTES, end, ROW_BYTES, FACE_BYTES);
     };
-    if constexpr (Cfg::SKIP_FIRST_HALF || Cfg::SKIP_LAST_HALF) {
-        noc_async_read_barrier();
-    }
     if constexpr (Cfg::SKIP_FIRST_HALF) {
         zero_half(0, 0);
     }
@@ -640,8 +707,8 @@ inline void make_image_stride1(const FlatGeometry& g, uint32_t step, uint32_t f,
         } else {
             if (s.valid < s.read) {
                 clear_pixels<Cfg>(s.valid, s.read < s.end ? s.read : s.end, f);  // tile padding
-                noc_async_read_barrier();
             }
+            noc_async_read_barrier();  // also for what clear_border() has written
             *border = step + 1;
         }
     }

@@ -747,16 +747,16 @@ def test_flat_1x1(device, monkeypatch, h, w, c, k, batch, residual):
     assert _pcc(ttnn.to_torch(z), y) > 0.9999
 
 
-@pytest.mark.parametrize("kt, flat", [(257, False), (256, True), (255, True)])
-def test_flat_1x1_with_very_many_channels(device, kt, flat):
+@pytest.mark.parametrize("ct, kt, flat", [(1, 257, False), (1, 256, True), (1, 255, True), (255, 1, True), (256, 1, True)])
+def test_flat_1x1_with_very_many_channels(device, ct, kt, flat):
     # The NoC counts up to 255 reads for a transaction id, and the weights of 257 output tile columns, a prime number,
     # cannot be split between channel groups.
     torch.manual_seed(0)
-    conv = Conv(device, 4, 8, 32, kt * 32, 1, kernel=1)
-    x = torch.randn(1, 1, 32, 32).bfloat16()
-    y = ttnn.to_torch(conv(_to_device(x, device)))
-    assert conv.ran_flat() == flat
-    assert _pcc(y, conv.golden(x)) > 0.999
+    conv = Conv(device, 8, 80, ct * 32, kt * 32, 1, kernel=1)  # the core that sends the weights has work, too
+    x = torch.randn(1, 1, 640, ct * 32).bfloat16()
+    y, ops = _operations(lambda: conv(_to_device(x, device)))
+    assert any("Conv2dFlat" in o for o in ops) == flat
+    assert _pcc(ttnn.to_torch(y), conv.golden(x)) > (0.999 if ct == 1 else 0.99)
 
 
 def test_flat_1x1_windows(device):
@@ -960,6 +960,33 @@ def test_sequence_frees_l1_when_it_runs_out(device):
             ttnn.deallocate(filler)
     assert programs[0] > programs[-1] and programs == sorted(programs, reverse=True)
     assert free() == before
+
+
+def test_sequence_in_chunks(device):
+    # With little free L1 a core holds only some of its input at a time.  While it is still multiplying the last of them
+    # it must not get the weights of the step after the next one yet: they go where those of this one are.
+    torch.manual_seed(0)
+    h, c = 96, 256
+    convs = [Conv(device, h, h, c, c, kernel=1) for _ in range(5)]
+    x = _to_device(torch.randn(1, 1, h * h, c), device)
+
+    def chain():
+        y = x
+        for conv in convs:
+            y = conv(y)
+        return y
+
+    expected = ttnn.to_torch(chain())
+    view = ttnn.get_memory_view(device, ttnn.BufferType.L1)
+    for free_kb in (900, 700, 500, 400):
+        tiles_per_bank = (view.largest_contiguous_bytes_free_per_bank - free_kb * 1024) // 2048
+        filler = _allocate(device, 32 * tiles_per_bank, 32 * view.num_banks, L1)
+
+        with ttnn.conv2d_sequence():
+            y = chain()
+        assert all(conv.ran_flat() for conv in convs) and torch.equal(ttnn.to_torch(y), expected)
+        ttnn.deallocate(filler)
+        ttnn.deallocate(y)
 
 
 def test_sequence_makes_room_for_a_step(device):

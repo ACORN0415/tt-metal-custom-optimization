@@ -178,22 +178,27 @@ enum FlatStepArg : uint32_t {
     ARG_IN_C0,  // first input tile column read
     ARG_RES_ADDR,
     ARG_RES_HALF0,  // first residual channel / 16
+    // Upsample: of the core's rows of faces of the output, how many the reader makes; the writer makes the rest.
+    ARG_READER_FACES = ARG_RES_HALF0,
     DATA_MOVEMENT_STEP_RT_ARGS,
     // The reader: the barrier before the step, if this core lets the others go, else 0 (go_others(), go_is_for_part()
     // and go_messages() in flat_conv_common.hpp).
     ARG_GO = DATA_MOVEMENT_STEP_RT_ARGS,
-    ARG_GO_CORES,  // their multicast rectangle: x0, y0, x1, y1, a byte each
+    ARG_GO_CORES,            // their multicast rectangle: x0, y0, x1, y1, a byte each
+    ARG_WEIGHTS_TO_REQUEST,  // WeightUnits, 0: the core sends none
+    ARG_WEIGHTS_PITCH,       // width of the tensor in tiles
+    ARG_WEIGHTS_ADDR,
+    ARG_BIAS_ADDR,
     READER_STEP_RT_ARGS,
     // The writer: who has to know that the core has finished the step, 0: nobody.
     ARG_FINISHED = DATA_MOVEMENT_STEP_RT_ARGS,
-    ARG_WEIGHTS_ADDR,
-    ARG_BIAS_ADDR,
     ARG_OUT_ADDR,
     ARG_OUT_C0,  // first output tile column written
     // Its channel group: the number of other cores, + 256 if this one sends them the weights, + 512 * how many
     // multicasts have to be over before (SEM_SENT); and the group's multicast rectangle: x0, y0, x1, y1, a byte each.
     ARG_GROUP,
     ARG_GROUP_CORES,
+    ARG_WEIGHTS_TO_SEND,  // as ARG_WEIGHTS_TO_REQUEST
     // Whom to tell when its multicast is over: how many, + 256 * the index of the first one among the runtime arguments
     // (x + 256 * y each).
     ARG_NEXT_SENDERS,
@@ -399,6 +404,20 @@ constexpr uint32_t parts_before() {
 template <uint32_t STEP>
 constexpr FlatStart start_of() {
     return Part<parts_before<STEP>()>::START;
+}
+
+// Whether its weights could not be sent during the step before.
+template <uint32_t STEP>
+constexpr bool weights_are_late() {
+    return STEP == 0 || start_of<STEP>() == FlatStart::ALL_THEN_WEIGHTS;
+}
+// Whether there is such a step, and they are.
+template <uint32_t STEP>
+constexpr bool weights_are_ahead() {
+    if constexpr (STEP < NUM_STEPS) {
+        return !weights_are_late<STEP>();
+    }
+    return false;
 }
 
 // f<Part<p>>() for the part p of the step that this core has, if any, which is the one that Word goes by from then on.

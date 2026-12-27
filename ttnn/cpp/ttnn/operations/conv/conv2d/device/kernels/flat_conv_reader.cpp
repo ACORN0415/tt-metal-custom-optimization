@@ -11,9 +11,34 @@
 struct Reader {
     const FlatRegion region;
 
+    Reader() {
+        find_no_reads();
+        noc_async_read_set_trid(0);  // read_id; the kernel before may have left another one
+    }
+
+    // The weights of `step` that this core sends to others, if any, are the next ones to request.
+    __attribute__((noinline)) void plan_weights(uint32_t step) {
+        if (const uint32_t word = step_arg(step, ARG_WEIGHTS_TO_REQUEST); word != 0) {
+            units = WeightUnits(step, word);
+            weights = {.page = step_arg(step, ARG_K0), .l1 = region.weights(step), .rows = units.rows_of_next()};
+        }
+    }
+    // Before anything that waits for the writer to write output: that may be waiting for these.
+    __attribute__((noinline)) void request_weights() {
+        if (units.units == 0) {
+            return;
+        }
+        begin_read_tiles();
+        do {
+            request_some_weights(ALL_ROWS);
+        } while (units.units > 0);
+        set_id(0);
+    }
+
     template <typename Part>
     FORCE_INLINE void run(uint32_t step) {
         run_step<typename Part::Cfg>(step, Part::SRC, Part::RESIDUAL);
+        request_weights();
         if constexpr (ZERO_TILES > 0) {
             if (step == 0) {
                 make_own_zeros(region.zeros());
@@ -22,6 +47,88 @@ struct Reader {
     }
 
 private:
+    WeightUnits units;
+    struct {
+        uint32_t page, l1;
+        uint32_t rows;  // of the unit
+    } weights;
+    uint32_t weights_on_their_way = 0;  // the ids: bits
+
+    // The transaction id of the reads that follow.  0: they are none of weights, nor of batches of input rows.
+    uint32_t read_id = 0;
+    FORCE_INLINE void set_id(uint32_t id) {
+        if (id != read_id) {
+            read_id = id;
+            noc_async_read_set_trid(id);
+        }
+    }
+
+    static constexpr uint32_t ALL_ROWS = 0xffffffff;
+    // After begin_read_tiles(), which it leaves in force: of the next unit, the bias or up to `most` rows.
+    __attribute__((noinline)) void request_some_weights(uint32_t most) {
+        const uint32_t id = units.id(), kc = units.kc;
+        volatile tt_l1_ptr uint32_t* const requested =
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_REQUESTED));
+        if (weights_on_their_way == 0) {
+            noc_semaphore_wait_min(requested, 1);
+        }
+        weights_on_their_way |= 1u << id;
+        set_id(id);
+        if (units.rows == 0) {
+            read_tiles<IN_DRAM>(
+                step_arg(units.step, ARG_BIAS_ADDR), step_arg(units.step, ARG_K0), 0, 1, kc, weights.l1);
+        } else {
+            const uint32_t rows = weights.rows < most ? weights.rows : most;
+            const uint32_t pitch = step_arg(units.step, ARG_WEIGHTS_PITCH);
+            read_tiles<IN_DRAM>(step_arg(units.step, ARG_WEIGHTS_ADDR), weights.page, pitch, rows, kc, weights.l1);
+            weights.page += rows * pitch;
+            weights.l1 += rows * kc * TILE_BYTES;
+            weights.rows -= rows;
+        }
+        if (units.rows == 0 || weights.rows == 0) {
+            while (!noc_cmd_buf_ready(noc_index, read_cmd_buf)) {  // the last request counts
+            }
+            *requested = units.requested();
+            units.next();
+            weights.rows = units.rows_of_next();
+        }
+    }
+    // The same, so few that what has arrived in the meantime does not wait long; if there are any.
+    FORCE_INLINE void request_few_weights() {
+        if (units.units > 0) {
+            request_some_weights(units.kc < 4 ? 4 / units.kc : 1);
+        }
+    }
+    // Waits for all reads but those of weights, and requests some of these in the meantime.
+    __attribute__((noinline)) void read_barrier() {
+        if (units.units > 0) {
+            while (!noc_cmd_buf_ready(noc_index, read_cmd_buf)) {
+            }
+            begin_read_tiles();
+        }
+        while (true) {
+            // In this order: what arrives in between counts as something to wait for.
+            const uint32_t reads =
+                noc_reads_num_issued[noc_index] - NOC_STATUS_READ_REG(noc_index, NIU_MST_RD_RESP_RECEIVED);
+            uint32_t of_weights = 0;
+            for (uint32_t id = WeightUnits::FIRST_ID; reads > 0 && weights_on_their_way >> id != 0; ++id) {
+                if ((weights_on_their_way >> id & 1) != 0) {
+                    const uint32_t n = reads_on_their_way(id);
+                    of_weights += n;
+                    if (n == 0 && !(units.units > 0 && units.id() == id)) {
+                        weights_on_their_way &= ~(1u << id);
+                    }
+                }
+            }
+            if (reads == of_weights) {
+                break;
+            }
+            request_few_weights();
+        }
+        set_id(0);
+        invalidate_l1_cache();
+    }
+
     template <typename Cfg>
     __attribute__((noinline)) void run_step(uint32_t step, FlatTensor input, FlatTensor residual) {
         const uint32_t Ct = Cfg::Ct;
@@ -70,42 +177,98 @@ private:
             begin_read_tiles();
         }
 
-        // This kernel's share of the input, a few rows per round trip, never across the end of the CB.
-        constexpr uint32_t READ_ROWS = 4;
+        // This kernel's share of the input, a few rows at a time, never across the end of the CB, each of these batches
+        // with its own transaction id: the compute kernel gets the first ones while the others are on their way.
+        constexpr uint32_t FIRST_ID = WeightUnits::END_ID, BATCHES = END_OF_IDS - FIRST_ID, READ_ROWS = 4;
         const uint32_t src_cb_rows = Cfg::HOLDS_INPUT ? 0 : Cfg::template CB_TILES<CB_SRC> / Ct;
-        for (uint32_t r = 0, cb_row = 0, batch = 0; r < rows; r += batch) {
-            batch = rows - r < READ_ROWS ? rows - r : READ_ROWS;
-            if (r > 0) {
-                if constexpr (Cfg::KERNEL == 1 && RESIDUAL_CHUNKS<Cfg>) {
-                    // CB_SRC holds a chunk.
-                    if (cb_row == 0) {
-                        read_residual<Cfg>(step, residual, g, r);
-                        begin_read_tiles();
+        constexpr uint32_t MOST_READS = 255;  // that the NoC counts for an id
+        const uint32_t most = READ_ROWS * Ct <= MOST_READS ? READ_ROWS : Ct <= MOST_READS ? MOST_READS / Ct : 1;
+        struct {
+            uint32_t rows, l1;
+        } batches[BATCHES];
+        uint32_t first = 0, on_their_way = 0;  // batches
+        const auto next_of = [](uint32_t i) __attribute__((always_inline)) { return i + 1 == BATCHES ? 0 : i + 1; };
+        for (uint32_t r = 0, cb_row = 0, arrived = 0, last = 0; arrived < rows;) {
+            if (Ct > MOST_READS && on_their_way > 0) {
+                read_barrier();
+                begin_read_tiles();
+            }
+            if (on_their_way > 0 && reads_on_their_way(FIRST_ID + first) == 0) {
+                const auto& batch = batches[first];
+                if constexpr (Cfg::SKIP_FIRST_HALF || Cfg::SKIP_LAST_HALF) {
+                    set_id(FIRST_ID + first);
+                    clear_other_channels<Cfg>(batch.rows, batch.l1);
+                    while (!noc_cmd_buf_ready(noc_index, read_cmd_buf)) {
+                    }
+                    begin_read_tiles();
+                    while (reads_on_their_way(FIRST_ID + first) != 0) {
                     }
                 }
-                in = input_rows(step, input, r);
-                if constexpr (Cfg::SKIP_FIRST_HALF || Cfg::SKIP_LAST_HALF) {
-                    begin_read_tiles();
+                push_tiles(CB_SRC, batch.rows * Ct);
+                arrived += batch.rows;
+                first = next_of(first);
+                --on_their_way;
+                continue;
+            }
+            uint32_t batch = 0;  // rows to request now
+            if (r < rows && on_their_way < BATCHES) {
+                batch = rows - r < most ? rows - r : most;
+                if constexpr (!Cfg::HOLDS_INPUT) {
+                    batch = src_cb_rows - cb_row < batch ? src_cb_rows - cb_row : batch;
+                    if (!cb_pages_reservable_at_back(CB_SRC, (r - arrived + batch) * Ct)) {
+                        batch = 0;
+                    }
+                }
+                if constexpr (Cfg::KERNEL == 1 && RESIDUAL_CHUNKS<Cfg>) {
+                    // CB_SRC holds a chunk.  All of the last one has to leave first.
+                    if (r > 0 && cb_row == 0 && batch > 0) {
+                        if (arrived == r) {
+                            request_weights();
+                            set_id(0);
+                            read_residual<Cfg>(step, residual, g, r);
+                            begin_read_tiles();
+                        } else {
+                            batch = 0;
+                        }
+                    }
                 }
             }
-            if constexpr (!Cfg::HOLDS_INPUT) {
-                batch = src_cb_rows - cb_row < batch ? src_cb_rows - cb_row : batch;
-                cb_reserve_back(CB_SRC, batch * Ct);
+            if (batch == 0) {
+                // Also if there is no room: the writer may be waiting for them before it makes some.  But if it is the
+                // step before that takes it, that may still need what is where the weights go.
+                wait(r);
+                request_few_weights();
+                continue;
             }
-            read_input_rows<Cfg>(
-                in, batch, src + cb_row * Ct * TILE_BYTES, [&]() __attribute__((always_inline)) { wait(r); });
+            set_id(FIRST_ID + last);
+            if (r > 0) {
+                in = input_rows(step, input, r);
+            }
+            batches[last] = {batch, src + cb_row * Ct * TILE_BYTES};
+            read_input_rows<Cfg>(in, batch, batches[last].l1, [&]() __attribute__((always_inline)) { wait(r); });
+            while (!noc_cmd_buf_ready(noc_index, read_cmd_buf)) {  // the last request counts
+            }
+            r += batch;
             cb_row = !Cfg::HOLDS_INPUT && cb_row + batch == src_cb_rows ? 0 : cb_row + batch;
-            noc_async_read_barrier();
-            push_tiles(CB_SRC, batch * Ct);
+            last = next_of(last);
+            ++on_their_way;
         }
         if (rows < g.nv) {
             // The writer put the other rows right behind (the CB holds all of them then).
-            noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_INPUT)), step + 1);
+            volatile tt_l1_ptr uint32_t* const steps_read =
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_INPUT));
+            while (*steps_read < step + 1) {
+                request_few_weights();
+                invalidate_l1_cache();
+            }
             push_tiles(CB_SRC, (g.nv - rows) * Ct);
         }
+        set_id(0);
 
         if constexpr (Cfg::KERNEL == FLAT_UPSAMPLE) {
-            upsample_pixels<Cfg>(g, 0, g.nt * 16, region.at<Cfg, CB_F>(), region.at<Cfg, CB_ACT>());
+            request_weights();
+            upsample_pixels<Cfg>(
+                g, 0, step_arg(step, ARG_READER_FACES) * 16, region.at<Cfg, CB_F>(), region.at<Cfg, CB_ACT>());
             push_tiles(CB_READY_READER, 1);
         }
         if constexpr (Cfg::KERNEL == 3) {
@@ -134,7 +297,7 @@ private:
             read_planes<Cfg>(faces, step);
             zero(f + Cfg::IMG_BYTES, FACE_BYTES);
             clear_border<Cfg>(span, f);
-            noc_async_read_barrier();
+            read_barrier();
         } else {
             using S = Split<Cfg>;
             const PairSpan span = pair_span<Cfg>(g, f);
@@ -146,7 +309,7 @@ private:
                 zero_every(above, f + Cfg::PLANES * S::F_PLANE_BYTES, S::F_PLANE_BYTES, -span.odd * Cfg::PIXEL_BYTES);
             }
             zero(behind_images, 2 * FACE_BYTES);
-            noc_async_read_barrier();
+            read_barrier();
             write_matrix(region.at<Cfg, CB_ACT>() + S::MATRIX);
         }
         push_tiles(CB_READY_READER, 1);
@@ -179,6 +342,7 @@ private:
     template <typename Cfg>
     FORCE_INLINE void read_other_residual_chunks(uint32_t step, FlatTensor residual, const FlatGeometry& g) {
         if constexpr (RESIDUAL_CHUNKS<Cfg>) {
+            request_weights();
             for (uint32_t r = Cfg::CHUNK_ROWS; r < g.nt; r += Cfg::CHUNK_ROWS) {
                 read_residual<Cfg>(step, residual, g, r);
             }
@@ -282,13 +446,13 @@ private:
         // Of the last tile column there may be only the first half in the output: zeros in the second one.
         if (2 * (k0 + KC) > Cfg::OUT_HALVES) {
             if (whole_tiles) {
-                noc_async_read_barrier();
+                read_barrier();
             }
             const uint32_t first = begin + ROW - 3 * FACE_BYTES;
             zero_chunks(first, end, ROW, FACE_BYTES);
             zero_chunks(first + 2 * FACE_BYTES, end, ROW, FACE_BYTES);
         }
-        noc_async_read_barrier();
+        read_barrier();
         push_tiles(CB_RESIDUAL, Cfg::template CB_TILES<CB_RESIDUAL>);
     }
 };
@@ -296,7 +460,17 @@ private:
 void kernel_main() {
     Reader reader;
     for_each_step([&]<uint32_t STEP>() __attribute__((always_inline)) {
+        if constexpr (weights_are_late<STEP>()) {
+            wait_for_step(STEP);
+            reader.plan_weights(STEP);
+            reader.request_weights();
+        }
+        if constexpr (weights_are_ahead<STEP + 1>()) {
+            reader.plan_weights(STEP + 1);
+        }
         with_part<STEP>([&]<typename Part>() __attribute__((always_inline)) { reader.run<Part>(STEP); });
+        reader.request_weights();  // if it has no part in the step
     });
     noc_async_write_barrier();  // of wait_for_step()
+    noc_async_read_barrier();   // weights: only the writer has waited for them
 }
