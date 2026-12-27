@@ -25,11 +25,12 @@ namespace ttnn::prim {
 // depend on each other.  Nor must whole rows of steps that go on side by side, each on its own cores (after_own_cores).
 //
 // A step is a 1x1 conv2d, or a 3x3 one with padding 1, stride 1 or 2 (even H, W) and a single image (1x1: H * W may
-// span several), bf16 TILE to bf16 TILE, each tensor interleaved in DRAM or in L1, without sharding, halo exchange or
-// per-pixel window assembly: see kernels/flat_conv_common.hpp.  The cores split the output by tile rows and, for small
-// images, also by channels.  Input, residual and output may be channel windows of wider tensors.  ttnn::conv2d uses
-// this op where it applies (try_conv2d_flat), one step per program, or several in a conv2d sequence
-// (ttnn::begin_conv2d_sequence).  Blackhole only: the kernels program its unpackers, math engine and packer themselves.
+// span several), bf16 TILE to bf16 TILE, each tensor interleaved in DRAM or in L1 (or see face_rows_per_core), without
+// sharding, halo exchange or per-pixel window assembly: see kernels/flat_conv_common.hpp.  The cores split the output
+// by tile rows and, for small images, also by channels.  Input, residual and output may be channel windows of wider
+// tensors.  ttnn::conv2d uses this op where it applies (try_conv2d_flat), one step per program, or several in a conv2d
+// sequence (ttnn::begin_conv2d_sequence).  Blackhole only: the kernels program its unpackers, math engine and packer
+// themselves.
 //
 // Or a nearest upsample (kernel == CONV2D_FLAT_UPSAMPLE) of a tile-aligned channel window, so that one between two
 // convs does not split the program (ttnn::upsample_tiled).
@@ -73,6 +74,10 @@ inline bool same_activation(
 struct Conv2dFlatParams {
     std::vector<Conv2dFlatStep> steps;  // at most one kind of activation among them
     DeviceComputeKernelConfig compute_kernel_config;
+    // Of each of the tensors.  Not 0: it is in L1, but not interleaved: of its rows of faces (16 pixels) every core of
+    // the grid, row by row, has so many, and the tiles that begin in them, with all channels.  Only for a tensor that
+    // nobody but convs of a sequence reads and writes (conv2d_flat_places).  Empty: all are interleaved.
+    std::vector<uint32_t> face_rows_per_core;
 };
 
 struct Conv2dFlatInputs {
@@ -87,6 +92,12 @@ inline bool conv2d_flat_memory(const tt::tt_metal::MemoryConfig& config) {
 inline bool conv2d_flat_same_buffer(const tt::tt_metal::Buffer& a, const tt::tt_metal::Buffer& b) {
     return &a == &b || (a.address() == b.address() && a.address() != 0 && a.buffer_type() == b.buffer_type());
 }
+
+// The face_rows_per_core for tensors that steps of a sequence write: as such a step is divided between the cores.  What
+// they have computed then stays where it is: the last of it does not take a way around the chip and back before the
+// next step can start, and most of what that one reads is on the same core or on the one beside it.  0 if a tensor had
+// better be interleaved.  TT_CONV_FLAT_PLACES=0: always.
+std::vector<uint32_t> conv2d_flat_places(const Conv2dFlatParams& params, const Conv2dFlatInputs& tensors);
 
 // Limits of a program: runtime arguments (up to 23 words per step, and in the writer one for every core of
 // ARG_NEXT_SENDERS; a kernel may have 4096, and they take room in the kernel config buffer, too), and kernels that fit

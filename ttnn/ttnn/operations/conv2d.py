@@ -185,8 +185,9 @@ def conv2d_sequence():
 
     Tensors in DRAM that the convs pass on to each other are in L1 instead while the convs run, up to another quarter of
     it, if nobody else can read them: those that the caller has dropped when the convs run, usually at the end of the
-    block.  So do not keep intermediate results longer than necessary.  With less than three quarters of L1 free there
-    may be fewer of them, and other programs: capture a trace with as much free L1 as in the run before it.
+    block.  Such tensors that are in L1 already may be moved to other places there.  So do not keep intermediate results
+    longer than necessary.  With less than three quarters of L1 free there may be fewer of them, and other programs:
+    capture a trace with as much free L1 as in the run before it.
 
     Example:
 

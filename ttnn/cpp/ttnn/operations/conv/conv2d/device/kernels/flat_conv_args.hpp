@@ -362,11 +362,12 @@ enum class FlatStart : uint32_t {
     ALL_THEN_WEIGHTS,  // as ALL, but until then the cores were anywhere, so that no weights could be sent ahead
 };
 
-// A tensor of bf16 tiles, interleaved in DRAM or in L1.
+// A tensor of bf16 tiles, interleaved in DRAM or in L1, or by rows in the L1 of the cores (FlatPlace).
 struct FlatTensor {
     uint32_t word;
-    constexpr uint32_t width() const { return word / 2; }  // in tiles
+    constexpr uint32_t width() const { return word % 0x10000 / 2; }  // in tiles
     constexpr bool in_l1() const { return word % 2 != 0; }
+    constexpr uint32_t place() const { return word / 0x10000; }  // where in the table its FlatPlace is; or 0
 };
 
 // A part of a step: its configuration, and the tensors it reads and writes.  Those are no part of the configuration:
@@ -388,9 +389,11 @@ struct Part {
     }
 };
 // In which memories the tensors of the program are.  (All weights and biases are in DRAM.)
-constexpr uint32_t IN_DRAM = 1, IN_L1 = 2, IN_BOTH = 3;
+constexpr uint32_t IN_DRAM = 1, IN_L1 = 2, IN_PLACE = 4;  // or several of them
 constexpr uint32_t TENSORS_IN = []<size_t... P>(std::index_sequence<P...>) {
-    const auto in = [](FlatTensor t) { return t.width() == 0 ? 0 : t.in_l1() ? IN_L1 : IN_DRAM; };  // 0: no residual
+    const auto in = [](FlatTensor t) {
+        return t.width() == 0 ? 0 : t.place() != 0 ? IN_PLACE : t.in_l1() ? IN_L1 : IN_DRAM;  // 0: no residual
+    };
     return ((in(Part<P>::SRC) | in(Part<P>::RESIDUAL) | in(Part<P>::DST)) | ...);
 }(std::make_index_sequence<NUM_PARTS>{});
 // The number of parts of the steps before STEP.

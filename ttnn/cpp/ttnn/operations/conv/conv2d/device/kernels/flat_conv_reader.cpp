@@ -75,12 +75,11 @@ private:
         weights_on_their_way |= 1u << id;
         set_id(id);
         if (units.rows == 0) {
-            read_tiles<IN_DRAM>(
-                step_arg(units.step, ARG_BIAS_ADDR), step_arg(units.step, ARG_K0), 0, 1, kc, weights.l1);
+            read_weights(step_arg(units.step, ARG_BIAS_ADDR), step_arg(units.step, ARG_K0), 0, 1, kc, weights.l1);
         } else {
             const uint32_t rows = weights.rows < most ? weights.rows : most;
             const uint32_t pitch = step_arg(units.step, ARG_WEIGHTS_PITCH);
-            read_tiles<IN_DRAM>(step_arg(units.step, ARG_WEIGHTS_ADDR), weights.page, pitch, rows, kc, weights.l1);
+            read_weights(step_arg(units.step, ARG_WEIGHTS_ADDR), weights.page, pitch, rows, kc, weights.l1);
             weights.page += rows * pitch;
             weights.l1 += rows * kc * TILE_BYTES;
             weights.rows -= rows;
@@ -349,13 +348,13 @@ private:
         }
     }
 
-    // `rows` rows of `halves` tile halves, beginning with the second half of `page`, into the tiles at `dst`.
-    // from_lower_half: of the first row only the lower halves of the tiles, into the upper ones.
+    // `rows` rows of `halves` tile halves, beginning with the second half of the tile at (row, column), into the tiles
+    // at `dst`.  from_lower_half: of the first row only the lower halves of the tiles, into the upper ones.
     template <bool HALF_ROWS>
     static __attribute__((noinline)) void read_shifted_residual(
-        uint32_t address,
-        uint32_t page,
-        uint32_t res_wt,
+        const TensorAt& residual,
+        uint32_t row,
+        uint32_t column,
         uint32_t rows,
         uint32_t halves,
         uint32_t dst,
@@ -370,11 +369,14 @@ private:
             NOC_CMD_BUF_WRITE_REG(noc_index, read_cmd_buf, NOC_CMD_CTRL, NOC_CTRL_SEND_REQ);
         };
         noc_reads_num_issued[noc_index] += (2 * rows - (HALF_ROWS && from_lower_half)) * halves;
-        for (; rows > 0; --rows, page += res_wt, dst += row_bytes) {
+        for (; rows > 0; --rows, ++row, dst += row_bytes) {
             uint32_t to = dst;
+            TilePage<TENSORS_IN> at = find_page(residual, row, column);
             for (uint32_t half = 1; half <= halves; ++half) {
-                const TilePage<TENSORS_IN> at = find_page<TENSORS_IN>(address, page + half / 2);
-                const uint32_t from = at.bank_address + *at.offset + half % 2 * FACE_BYTES;
+                if (half % 2 == 0) {
+                    at.next();
+                }
+                const uint32_t from = at.bank_address + half % 2 * FACE_BYTES;
                 while (!noc_cmd_buf_ready(noc_index, read_cmd_buf)) {
                 }
                 NOC_CMD_BUF_WRITE_REG(noc_index, read_cmd_buf, NOC_TARG_ADDR_COORDINATE, *at.xy);
@@ -406,7 +408,7 @@ private:
                 }
             }
         }
-        const uint32_t address = address_of(step, ARG_RES_ADDR, residual), res_wt = residual.width();
+        const TensorAt from = tensor_at(step, ARG_RES_ADDR, residual);
         const uint32_t half0 = step_arg(step, ARG_RES_HALF0), k0 = step_arg(step, ARG_K0);
         const uint32_t ROW = KC * TILE_BYTES;
         const uint32_t begin = region.at<Cfg, Cfg::RESIDUAL_IN_OUTPUT ? CB_OUT : CB_RESIDUAL>(), end = begin + nt * ROW;
@@ -424,22 +426,23 @@ private:
             }
         }
         for (uint32_t dst = begin; dst < end; row = 0, rows = (end - dst) / ROW) {
-            uint32_t page = (g.t0 + row) * res_wt + half0 / 2 + k0;
+            uint32_t from_row = g.t0 + row;
+            const uint32_t column = half0 / 2 + k0;
             const bool from_lower_half = Cfg::HALF_ROWS && row == 0 && g.from_lower_half();
             if (!whole_tiles) {
                 const uint32_t halves = 2 * (k0 + KC) > Cfg::OUT_HALVES ? 2 * KC - 1 : 2 * KC;
-                read_shifted_residual<Cfg::HALF_ROWS>(address, page, res_wt, rows, halves, dst, ROW, from_lower_half);
+                read_shifted_residual<Cfg::HALF_ROWS>(from, from_row, column, rows, halves, dst, ROW, from_lower_half);
                 dst += rows * ROW;
                 continue;
             }
             if (from_lower_half) {
-                read_lower_halves(find_page<TENSORS_IN>(address, page), KC, dst);
-                page += res_wt;
+                read_lower_halves(find_page(from, from_row, column), KC, dst);
+                ++from_row;
                 dst += ROW;
                 --rows;
             }
             if (!Cfg::HALF_ROWS || rows > 0) {
-                read_tiles<TENSORS_IN>(address, page, res_wt, rows, KC, dst);
+                read_tiles(from, find_page(from, from_row, column), from_row, column, rows, KC, dst, NO_WAIT);
                 dst += rows * ROW;
             }
         }

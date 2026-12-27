@@ -292,9 +292,9 @@ private:
     template <typename Cfg>
     FORCE_INLINE void write_output(uint32_t step, FlatTensor dst, const FlatGeometry& g) {
         const uint32_t KC = Cfg::KC, SUBBLOCK_H = Cfg::SUBBLOCK_H, SUBBLOCK_W = Cfg::SUBBLOCK_W;
-        const uint32_t out = address_of(step, ARG_OUT_ADDR, dst), dst_wt = dst.width();
+        const TensorAt out = tensor_at(step, ARG_OUT_ADDR, dst);
         noc_async_write_one_packet_set_state(0, TILE_BYTES);
-        const uint32_t first_page = g.t0 * dst_wt + step_arg(step, ARG_OUT_C0) + step_arg(step, ARG_K0);
+        const uint32_t first_column = step_arg(step, ARG_OUT_C0) + step_arg(step, ARG_K0);
         const uint32_t cb_start = region.at<Cfg, CB_OUT>();
         if constexpr (Cfg::HOLDS_OUTPUT) {
             // No tile has to make room for another one.
@@ -303,9 +303,9 @@ private:
             const uint32_t before = *acked;
             uint32_t src = cb_start, c = 0;
             for (SubblockRows<Cfg> rows(g, g.nt); rows.left > 0;) {
-                const uint32_t r = rows.row, h = rows.rows, page = first_page + r * dst_wt + c, tiles = src;
+                const uint32_t r = rows.row, h = rows.rows, column = first_column + c, tiles = src;
                 src += h * SUBBLOCK_W * TILE_BYTES;
-                write_subblock<Cfg>(out, page, dst_wt, g, r, h, tiles, [&]() __attribute__((always_inline)) {
+                write_subblock<Cfg>(out, column, g, r, h, tiles, [&]() __attribute__((always_inline)) {
                     // Also of the next one everything is known before this one is there.
                     c += SUBBLOCK_W;
                     if (c >= KC) {
@@ -328,10 +328,9 @@ private:
             for (uint32_t r = chunk; r < chunk_end; r += SUBBLOCK_H) {
                 const uint32_t h = chunk_end - r < SUBBLOCK_H ? chunk_end - r : SUBBLOCK_H;
                 for (uint32_t c = 0; c < KC; c += SUBBLOCK_W) {
-                    write_subblock<Cfg>(
-                        out, first_page + r * dst_wt + c, dst_wt, g, r, h, src, [&]() __attribute__((always_inline)) {
-                            cb_wait_front(CB_OUT, h * SUBBLOCK_W);
-                        });
+                    write_subblock<Cfg>(out, first_column + c, g, r, h, src, [&]() __attribute__((always_inline)) {
+                        cb_wait_front(CB_OUT, h * SUBBLOCK_W);
+                    });
                     src += h * SUBBLOCK_W * TILE_BYTES;
                     noc_async_writes_flushed();
                     pop_tiles(CB_OUT, h * SUBBLOCK_W);
@@ -343,26 +342,19 @@ private:
         }
     }
 
-    // Rows [r, r + h) of the core's output, SUBBLOCK_W tiles from `page` on, which are at `src` after wait(): by then
-    // everything about the transfers is known, and the first one only has to be started.
+    // Rows [r, r + h) of the core's output, SUBBLOCK_W tiles from a column of the tensor on, which are at `src` after
+    // wait(): by then everything about the transfers is known, and the first one only has to be started.
     template <typename Cfg, typename Wait>
     FORCE_INLINE void write_subblock(
-        uint32_t out,
-        uint32_t page,
-        uint32_t dst_wt,
-        const FlatGeometry& g,
-        uint32_t r,
-        uint32_t h,
-        uint32_t src,
-        Wait wait) {
+        const TensorAt& out, uint32_t column, const FlatGeometry& g, uint32_t r, uint32_t h, uint32_t src, Wait wait) {
         struct {
             uint32_t coordinate, address, l1, bytes;
         } writes[MOST_SUBBLOCK_TILES], *end = writes;
         // Behind the last pixel of the tensor the tile is whole: nobody else writes the padding.
         const bool to_upper_half = Cfg::HALF_ROWS && g.to_upper_half() && 16 * g.end < Cfg::OUT_PIXELS;
         const uint32_t first = src, subblock_w = Cfg::SUBBLOCK_W;
-        for (const uint32_t rows_end = r + h; r < rows_end; ++r, page += dst_wt) {
-            TilePage<TENSORS_IN> at = find_page<TENSORS_IN>(out, page);
+        for (const uint32_t rows_end = r + h; r < rows_end; ++r) {
+            TilePage<TENSORS_IN> at = find_page(out, g.t0 + r, column);
             uint32_t bytes = TILE_BYTES;
             if (Cfg::HALF_ROWS && r == 0 && g.from_lower_half()) {
                 bytes = TILE_BYTES / 2;
@@ -371,7 +363,7 @@ private:
                 bytes = TILE_BYTES / 2;
             }
             for (uint32_t c = subblock_w; c > 0; --c, src += TILE_BYTES) {
-                *end++ = {*at.xy, at.bank_address + *at.offset, src, bytes};
+                *end++ = {*at.xy, at.bank_address, src, bytes};
                 at.next();
             }
         }

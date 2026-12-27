@@ -869,6 +869,89 @@ FlatRegionSize region_size(const std::vector<Conv2dFlatStep>& steps, const std::
 }
 }  // namespace
 
+namespace {
+// The rows of tiles of the input that a core reads, [first, second).
+std::pair<uint32_t, uint32_t> input_rows(
+    const Conv2dFlatStep& step, const Conv2dFlatLayout& l, const Conv2dFlatLayout::Core& c) {
+    if (c.nv == 0) {
+        return {0, 0};
+    }
+    if (l.in_planes && step.stride == 1) {
+        return {c.v0 / 2, tt::div_up(c.v0 + c.nv, 2)};
+    }
+    if (l.in_planes) {
+        const uint32_t image_rows = 2 * std::min<uint32_t>(c.i0 + c.in, step.input_height / 2);
+        return {c.v0, tt::div_up(image_rows * step.input_width, tt::constants::TILE_HEIGHT)};
+    }
+    return {c.v0, c.v0 + c.nv};
+}
+}  // namespace
+
+std::vector<uint32_t> conv2d_flat_places(const Conv2dFlatParams& params, const Conv2dFlatInputs& tensors) {
+    std::vector<uint32_t> places(tensors.tensors.size());
+    const char* env = std::getenv("TT_CONV_FLAT_PLACES");
+    if (env != nullptr && std::string_view(env) == "0") {
+        return places;
+    }
+    const auto& steps = params.steps;
+    std::vector<Conv2dFlatLayout> layouts;
+    for (const auto& step : steps) {
+        layouts.push_back(layout_of(step, tensors.tensors[step.input]));
+    }
+    const auto grid = tensors.tensors.front().device()->compute_with_storage_grid_size();
+    std::vector<uint32_t> sent(grid.x * grid.y);
+    for (uint32_t tensor = 0; tensor < places.size(); ++tensor) {
+        // The rows that most of the channels are written in, as far as a core then writes all channels of its rows.
+        std::map<uint32_t, uint32_t> channels;
+        uint32_t face_rows = 0, writers = 0;
+        for (size_t s = 0; s < steps.size(); ++s) {
+            if (steps[s].output == tensor) {
+                ++writers;
+                if (layouts[s].groups == 1) {
+                    channels[layouts[s].face_rows] += steps[s].out_channels;
+                }
+            }
+        }
+        for (const auto& [rows, written] : channels) {
+            face_rows = face_rows == 0 || written > channels[face_rows] ? rows : face_rows;
+        }
+        if (face_rows == 0) {
+            continue;
+        }
+        // Not if few cores have it and many read it, as all channel groups do: a step then takes longer to read it by
+        // about the clocks in which the busiest core sends, on two NoCs, what a bank would not have to if it were
+        // interleaved.  What there is to gain is one way around the chip, for every step that writes it.
+        constexpr uint32_t SEND_CLKS = FLAT_TILE_BYTES / 64 / 2, WAY_CLKS = 250;
+        uint32_t clks = 0;
+        for (size_t s = 0; s < steps.size(); ++s) {
+            const auto& l = layouts[s];
+            const bool is_input = steps[s].input == tensor, is_residual = steps[s].residual == tensor;
+            if (!is_input && !is_residual) {
+                continue;
+            }
+            uint32_t all = 0;
+            std::fill(sent.begin(), sent.end(), 0);
+            const auto send = [&](std::pair<uint32_t, uint32_t> rows, uint32_t tiles) {
+                for (uint32_t row = rows.first; row < rows.second; ++row) {
+                    sent[2 * row / face_rows] += tiles;
+                    all += tiles;
+                }
+            };
+            for (const auto& core : l.cores) {
+                if (is_input) {
+                    send(input_rows(steps[s], l, core), l.ct);
+                }
+                if (is_residual) {
+                    send({core.first / 2, tt::div_up(core.end, 2)}, l.cols);
+                }
+            }
+            clks += (*std::max_element(sent.begin(), sent.end()) - all / sent.size()) * SEND_CLKS;
+        }
+        places[tensor] = clks <= writers * WAY_CLKS ? face_rows : 0;
+    }
+    return places;
+}
+
 uint64_t conv2d_flat_l1_bytes(const Conv2dFlatParams& params, const Conv2dFlatInputs& tensors) {
     std::vector<Conv2dFlatLayout> layouts;
     for (const auto& step : params.steps) {
@@ -962,13 +1045,39 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
         desc.semaphores.push_back(SemaphoreDescriptor{.id = id, .core_ranges = all_cores, .initial_value = 0});
     }
 
-    // FlatTensor in flat_conv_args.hpp.
-    const auto flat_tensor = [&](uint32_t tensor) -> uint32_t {
+    // FlatTensor in kernels/flat_conv_args.hpp.  noc: that of a data-movement kernel.  In its table are the coordinates
+    // of all cores, before anything else, and the FlatPlaces (kernels/flat_conv_common.hpp).
+    const auto flat_tensor = [&](uint32_t tensor, KernelDescriptor& kernel, std::optional<NOC> noc) -> uint32_t {
         const auto& t = tensors[tensor];
-        return 2 * (t.padded_shape()[-1] / TW) + (t.memory_config().is_l1() ? 1 : 0);
+        const uint32_t word = 2 * (t.padded_shape()[-1] / TW) + (t.memory_config().is_l1() ? 1 : 0);
+        TT_FATAL(word >> 16 == 0, "conv2d_flat: a tensor with {} channels", t.padded_shape()[-1]);
+        const uint32_t face_rows = args.face_rows_per_core.empty() ? 0 : args.face_rows_per_core[tensor];
+        if (face_rows == 0 || !noc.has_value()) {
+            return word;
+        }
+        auto& table = kernel.common_runtime_args;
+        const size_t places = tt::div_up(grid.x * grid.y, 2);
+        if (table.empty()) {
+            table.resize(places);
+            for (uint32_t i = 0; i < grid.x * grid.y; ++i) {
+                const auto core = device->worker_core_from_logical_core({i % grid.x, i / grid.x});
+                table[i / 2] |= device->get_noc_unicast_encoding(*noc, core) << i % 2 * 16;
+            }
+        }
+        size_t at = places;
+        while (at < table.size() && table[at + 1] != face_rows) {
+            at += 2;
+        }
+        if (at == table.size()) {
+            table.push_back(tt::div_up(uint32_t{1} << 31, face_rows));
+            table.push_back(face_rows);
+        }
+        return word | at << 16;
     };
     // For every RISC with code of its own in the kernel, one after the other: the parts and the configurations.
-    const auto set_up_configs = [&](KernelDescriptor& kernel, std::initializer_list<FlatRisc> riscs) {
+    const auto set_up_configs = [&](KernelDescriptor& kernel,
+                                    std::initializer_list<FlatRisc> riscs,
+                                    std::optional<NOC> noc = std::nullopt) {
         constexpr size_t MOST_RISCS = 3, FIRST_PARTS = 5;
         auto& args_ct = kernel.compile_time_args;
         args_ct = {
@@ -981,17 +1090,23 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
         for (const FlatRisc* risc = riscs.begin(); risc != riscs.end(); ++risc) {
             const SharedConfigs shared(configs, *risc);
             args_ct[FIRST_PARTS + (risc - riscs.begin())] = args_ct.size();
+            std::vector<std::array<uint32_t, 3>> flat_tensors;
+            for (const auto& step : args.steps) {
+                flat_tensors.push_back(
+                    {flat_tensor(step.input, kernel, noc),
+                     step.residual ? flat_tensor(*step.residual, kernel, noc) : 0,
+                     flat_tensor(step.output, kernel, noc)});
+            }
             const uint32_t table = 2 * kernel.common_runtime_args.size();
             for (uint32_t k = 0; k < kernel_steps.size(); ++k) {
                 for (size_t s = kernel_steps[k].begin; s < kernel_steps[k].end; ++s) {  // Part in flat_conv_args.hpp
-                    const auto& step = args.steps[s];
                     args_ct.insert(
                         args_ct.end(),
                         {k,
                          shared.index[config_index[s]],
-                         flat_tensor(step.input),
-                         step.residual ? flat_tensor(*step.residual) : 0,
-                         flat_tensor(step.output),
+                         flat_tensors[s][0],
+                         flat_tensors[s][1],
+                         flat_tensors[s][2],
                          table + shared.table_offset[config_index[s]],
                          static_cast<uint32_t>(kernel_steps[k].start)});
                 }
@@ -1032,8 +1147,8 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
     for (const auto& [name, value] : defines) {
         compute.defines.emplace_back(name, value);
     }
-    set_up_configs(reader, {FlatRisc::DATA_MOVEMENT});
-    set_up_configs(writer, {FlatRisc::DATA_MOVEMENT});
+    set_up_configs(reader, {FlatRisc::DATA_MOVEMENT}, reader_noc);
+    set_up_configs(writer, {FlatRisc::DATA_MOVEMENT}, writer_noc);
     set_up_configs(compute, {FlatRisc::UNPACK, FlatRisc::MATH, FlatRisc::PACK});
     for (auto* kernel : {&reader, &writer, &compute}) {
         kernel->core_ranges = all_cores;

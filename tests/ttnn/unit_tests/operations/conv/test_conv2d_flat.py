@@ -1007,6 +1007,67 @@ def test_sequence_puts_dropped_tensors_in_l1(device, monkeypatch, convs):
     assert free() == before
 
 
+def _places(fn):
+    # Of every program of flat convs that fn launches: the face_rows_per_core of its tensors.
+    ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NORMAL)
+    out = fn()
+    params = [
+        n["arguments"][0]
+        for n in ttnn.graph.end_graph_capture()
+        if n["node_type"] == "function_start" and n.get("arguments") and "Conv2dFlatParams(" in n["arguments"][0]
+    ]
+    return out, [[int(rows) for rows in re.findall(r"\d+", p[p.rindex("{") :])] for p in params]
+
+
+@pytest.mark.parametrize("memory_config", [DRAM, L1], ids=["dram", "l1"])
+@pytest.mark.parametrize("h, w, c", [(20, 20, 64), (16, 8, 32), (40, 40, 32), (12, 28, 96)])
+def test_sequence_leaves_tensors_on_the_cores_that_write_them(device, monkeypatch, h, w, c, memory_config):
+    # Tensors between the convs, read as a whole, in windows (of whole tiles and not), as a residual, by convs that are
+    # divided between the cores in other ways than those that wrote them, with a stride and by an upsample.
+    if ttnn.get_memory_view(device, ttnn.BufferType.L1).num_banks < 4:
+        pytest.skip("too few cores for the tensors in L1")
+    torch.manual_seed(0)
+    rows, channels = h * w, 2 * c + 3 * 32
+    first, one = Conv(device, h, w, c, c), Conv(device, h, w, c, 2 * c, kernel=1)
+    half, again = Conv(device, h, w, 16, 32), Conv(device, h, w, 32, 32)
+    down, small = Conv(device, h, w, 2 * c, 2 * c, 2), Conv(device, h // 2, w // 2, 2 * c, 32)
+    last = Conv(device, h, w, channels, 64, kernel=1)
+    x = _to_device(torch.randn(1, 1, rows, c), device)
+    kept = []
+
+    def convs():
+        cat = _allocate(device, rows, channels, memory_config)
+        y = first(x, memory_config)
+        y = first(y, memory_config, residual_tensor=y)
+        one(y, output_tensor=cat)
+        z = half(y, memory_config, input_channel_offset=16)
+        again(z, residual_tensor=z, output_tensor=cat, output_channel_offset=2 * c)
+        z = small(down(cat, memory_config, input_channel_offset=0), memory_config)
+        ttnn.upsample_tiled(z, 1, h // 2, w // 2, [2, 2], channels=32, output_tensor=cat, output_channel_offset=2 * c + 32)
+        z = again(cat, memory_config, input_channel_offset=2 * c)
+        again(z, residual_tensor=cat, residual_channel_offset=2 * c + 32, output_tensor=cat, output_channel_offset=2 * c + 64)
+        if keep:
+            kept.append(y)
+        return last(cat)
+
+    def run():
+        with ttnn.conv2d_sequence():
+            return convs()  # whose variables are gone before the block ends
+
+    keep = True
+    monkeypatch.setenv("TT_CONV_FLAT_L1", "0")
+    expected, middle = ttnn.to_torch(run()), ttnn.to_torch(kept.pop())  # prepares the weights
+    monkeypatch.setenv("TT_CONV_FLAT_L1", "1")
+    for on, keep in (("0", False), ("1", False), ("1", True), ("1", False)):
+        monkeypatch.setenv("TT_CONV_FLAT_PLACES", on)
+        y, places = _places(run)
+        assert torch.equal(ttnn.to_torch(y), expected)
+        assert all(torch.equal(ttnn.to_torch(t), middle) for t in kept)  # so it is not one of them
+        kept.clear()
+        assert any(map(any, places)) == (on == "1") and places[0][0] == 0  # the input
+    assert all(conv.ran_flat() for conv in (first, one, half, again, down, small, last))
+
+
 @pytest.mark.parametrize("change", [None, "view", "contents", "in place", "little L1"])
 def test_sequence_leaves_other_tensors_in_dram(device, monkeypatch, change):
     # Two convs write a buffer, a third one reads it, and the caller drops it.  None: so it can be in L1.
