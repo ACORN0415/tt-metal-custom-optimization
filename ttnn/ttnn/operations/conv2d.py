@@ -183,6 +183,11 @@ def conv2d_sequence():
     may lie lower in L1 than without the block (ttnn.reallocate moves it up).  So that the convs still have room, they run
     before such tensors fill more than a quarter of L1, and before deallocate_activation frees one.
 
+    Tensors in DRAM that the convs pass on to each other are in L1 instead while the convs run, up to another quarter of
+    it, if nobody else can read them: those that the caller has dropped when the convs run, usually at the end of the
+    block.  So do not keep intermediate results longer than necessary.  With less than three quarters of L1 free there
+    may be fewer of them, and other programs: capture a trace with as much free L1 as in the run before it.
+
     Example:
 
         >>> with ttnn.conv2d_sequence():

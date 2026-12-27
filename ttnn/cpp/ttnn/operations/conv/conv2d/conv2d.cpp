@@ -1218,7 +1218,8 @@ struct FlatSequence {
     std::optional<QueueId> queue;  // the one they were called on
     ttnn::prim::Conv2dFlatParams params;
     ttnn::prim::Conv2dFlatInputs inputs;
-    uint64_t l1_bytes = 0;  // the most that one of them needs in a program of its own
+    uint64_t l1_bytes = 0;      // the most that one of them needs in a program of its own
+    std::vector<size_t> moved;  // the buffers among the inputs that move_flat_tensors_to_l1 made
 };
 thread_local FlatSequence g_flat_sequence;
 
@@ -1357,11 +1358,101 @@ std::vector<uint32_t> launch_flat_steps(
     }
 }
 
+// Whether move_flat_tensors_to_l1 made the buffer of the tensor.
+bool is_moved(const ttnn::Tensor& tensor, const std::vector<size_t>& moved) {
+    return std::find(moved.begin(), moved.end(), tensor.buffer()->unique_id()) != moved.end();
+}
+
+// Puts tensors of the sequence that are in DRAM into L1, before the convs that write them are launched: the convs that
+// read them then do not wait for the banks of the DRAM.  Only tensors whose contents nobody can ask for later: the
+// caller has dropped them, no other tensor shares their memory, which they own (those of unit_mesh::aggregate do not),
+// and convs of the sequence write all channels that any of them reads.  In the order in which they are written, up to a
+// quarter of L1; for the others there may be room before the next program.  TT_CONV_FLAT_L1=0 turns it off.
+void move_flat_tensors_to_l1(
+    const ttnn::prim::Conv2dFlatParams& params, ttnn::prim::Conv2dFlatInputs& inputs, std::vector<size_t>& moved) {
+    const char* env = std::getenv("TT_CONV_FLAT_L1");
+    if (env != nullptr && std::string_view(env) == "0") {
+        return;
+    }
+    auto& tensors = inputs.tensors;
+    auto* device = tensors.front().device();
+    struct Use {
+        std::vector<std::pair<uint32_t, uint32_t>> written;  // channels [first, second)
+        bool is_read = false;
+        bool is_other = false;  // a weight, or something is read that is not from the convs before
+    };
+    std::vector<Use> uses(tensors.size());
+    std::vector<uint32_t> order;  // of the first writes
+    const auto read = [&](uint32_t index, uint32_t begin, uint32_t channels) {
+        auto& use = uses[index];
+        use.is_read = true;
+        std::sort(use.written.begin(), use.written.end());
+        const uint32_t end = begin + channels;
+        for (const auto& [first, last] : use.written) {
+            if (first <= begin) {
+                begin = std::max(begin, last);
+            }
+        }
+        use.is_other |= begin < end;
+    };
+    for (const auto& step : params.steps) {
+        read(step.input, step.input_channel_offset, step.in_channels);
+        if (step.residual.has_value()) {
+            read(*step.residual, step.residual_channel_offset, step.out_channels);
+        }
+        if (step.kernel != ttnn::prim::CONV2D_FLAT_UPSAMPLE) {
+            uses[step.weights].is_other = true;
+        }
+        if (step.bias.has_value()) {
+            uses[*step.bias].is_other = true;
+        }
+        auto& written = uses[step.output].written;
+        if (written.empty()) {
+            order.push_back(step.output);
+        }
+        written.emplace_back(step.output_channel_offset, step.output_channel_offset + step.out_channels);
+    }
+    const auto& allocator = *device->allocator();
+    // Counted here, not by what is free: so that the choice, and with it the programs, is the same whatever else is in
+    // L1 (as long as half of it is left), and in a graph capture without dispatch, which allocates nothing.
+    uint64_t moved_bytes = 0;
+    for (const auto& tensor : tensors) {
+        moved_bytes += is_moved(tensor, moved) ? tensor.buffer()->aligned_size_per_bank() : 0;
+    }
+    for (const uint32_t index : order) {
+        auto& tensor = tensors[index];
+        const auto& storage = tensor.device_storage();
+        if (!uses[index].is_read || uses[index].is_other || !tensor.memory_config().is_dram() ||
+            tensor.tensor_attributes.use_count() != 1 || !storage.is_sole_owner_of_device_memory() ||
+            !storage.is_root_allocated() || !storage.get_root_mesh_buffer().unique_id().has_value() ||
+            storage.get_coords().size() != device->num_devices()) {
+            continue;
+        }
+        const auto& spec = tensor.tensor_spec();
+        const tt::tt_metal::TensorSpec in_l1(
+            spec.logical_shape(), spec.tensor_layout().with_memory_config(ttnn::L1_MEMORY_CONFIG));
+        const uint64_t bytes = in_l1.compute_consumed_memory_bytes_per_bank(
+            allocator.get_alignment(tt::tt_metal::BufferType::L1),
+            allocator.get_num_banks(tt::tt_metal::BufferType::L1));
+        const auto [l1_size, l1_free] = flat_l1(device);
+        if (moved_bytes + bytes > l1_size / 4 || bytes + std::max(g_flat_sequence.l1_bytes, l1_size / 2) > l1_free ||
+            bytes > allocator.get_statistics(tt::tt_metal::BufferType::L1).largest_free_block_bytes) {
+            continue;
+        }
+        tensor = ttnn::create_device_tensor(in_l1, device, tensor.tensor_topology());
+        moved.push_back(tensor.buffer()->unique_id());
+        moved_bytes += bytes;
+    }
+}
+
 // Launches the first program of the sequence; the steps that are not in it stay.
 void run_flat_program() {
     ttnn::set_deferred_work(nullptr);
+    // From here on an error leaves the sequence empty.
     const auto params = std::exchange(g_flat_sequence.params, {});
-    const auto inputs = std::exchange(g_flat_sequence.inputs, {});
+    auto inputs = std::exchange(g_flat_sequence.inputs, {});
+    auto moved = std::exchange(g_flat_sequence.moved, {});
+    move_flat_tensors_to_l1(params, inputs, moved);
     const auto queue = ttnn::core::with_command_queue_id(*g_flat_sequence.queue);
     const auto launched = launch_flat_steps(params, inputs);
     g_flat_sequence.params.compute_kernel_config = params.compute_kernel_config;
@@ -1381,6 +1472,11 @@ void run_flat_program() {
         }
         keep(step.output);
         g_flat_sequence.params.steps.push_back(std::move(step));
+    }
+    for (const auto& tensor : g_flat_sequence.inputs.tensors) {
+        if (is_moved(tensor, moved)) {
+            g_flat_sequence.moved.push_back(tensor.buffer()->unique_id());
+        }
     }
 }
 
@@ -1486,9 +1582,11 @@ void run_flat_step(
     }
     if (sequence.active) {
         // Tensors in L1 may take a quarter of it before the convs run.  The rest is what conv2d_flat_choose_layout
-        // plans with; and tensors that are lower because of others that the sequence still held stay there after it.
+        // plans with; and tensors that are lower because of others that the sequence still held stay there after it. If
+        // it holds some that the caller knows nothing of, the convs run before any other tensor goes there.
+        const uint64_t l1_size = flat_l1(t.input.device()).first;
         ttnn::set_deferred_work(
-            run_flat_sequence, std::max(sequence.l1_bytes, flat_l1(t.input.device()).first * 3 / 4));
+            run_flat_sequence, sequence.moved.empty() ? std::max(sequence.l1_bytes, l1_size * 3 / 4) : l1_size);
     } else {
         run_flat_sequence();
     }

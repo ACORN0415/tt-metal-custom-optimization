@@ -6,6 +6,7 @@
 # interleaved in DRAM or L1).
 
 import itertools
+import math
 import os
 import re
 from contextlib import nullcontext
@@ -960,6 +961,155 @@ def test_sequence_frees_l1_when_it_runs_out(device):
             ttnn.deallocate(filler)
     assert programs[0] > programs[-1] and programs == sorted(programs, reverse=True)
     assert free() == before
+
+
+def _tensors_in_l1(fn):
+    # How many tensors were allocated in L1 meanwhile.
+    ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NORMAL)
+    out = fn()
+    graph = ttnn.graph.end_graph_capture()
+    return out, sum(n["node_type"] == "buffer_allocate" and n["params"]["type"] == "L1" for n in graph)
+
+
+@pytest.mark.parametrize("convs", [3, 60])
+def test_sequence_puts_dropped_tensors_in_l1(device, monkeypatch, convs):
+    # Those between the convs of a chain, which nobody can read: not the input, nor the output.
+    torch.manual_seed(0)
+    layers = [Conv(device, 16, 16, 32, 32, kernel=k) for k in (3, 1, 3)]
+    x = _to_device(torch.randn(1, 1, 256, 32), device)
+
+    def chain(moved, held=None):
+        def run():
+            with ttnn.conv2d_sequence():
+                y = x
+                for i in range(convs):
+                    y = layers[i % 3](y)
+                    if i == held:
+                        kept.append(y)
+                return y
+
+        kept = []
+        monkeypatch.setenv("TT_CONV_FLAT_L1", str(int(moved)))
+        y, in_l1 = _tensors_in_l1(run)
+        assert y.memory_config() == DRAM and all(t.memory_config() == DRAM for t in kept)
+        return [ttnn.to_torch(t) for t in (y, *kept)], in_l1
+
+    free = lambda: ttnn.get_memory_view(device, ttnn.BufferType.L1).total_bytes_free_per_bank
+    [expected, middle], in_l1 = chain(False, held=1)
+    assert in_l1 == 0 and all(conv.ran_flat() for conv in layers)
+    before = free()
+    [y], in_l1 = chain(True)
+    # In the long one, some convs run while their last output is still in the caller's hands.
+    assert torch.equal(y, expected) and (in_l1 == 2 if convs == 3 else convs - 4 <= in_l1 < convs)
+    # The caller has one of them after all.
+    [y, kept], fewer = chain(True, held=1)
+    assert torch.equal(y, expected) and torch.equal(kept, middle) and fewer == in_l1 - 1
+    assert free() == before
+
+
+@pytest.mark.parametrize("change", [None, "view", "contents", "in place", "little L1"])
+def test_sequence_leaves_other_tensors_in_dram(device, monkeypatch, change):
+    # Two convs write a buffer, a third one reads it, and the caller drops it.  None: so it can be in L1.
+    torch.manual_seed(0)
+    first, last = Conv(device, 16, 16, 32, 32), Conv(device, 16, 16, 64, 32)
+    x, data = _to_device(torch.randn(1, 1, 256, 32), device), torch.randn(1, 1, 256, 64).bfloat16()
+
+    def run(moved):
+        monkeypatch.setenv("TT_CONV_FLAT_L1", str(int(moved)))
+        buffers = [_to_device(data, device)]
+        view = ttnn.view(buffers[0], [1, 2, 128, 64]) if change == "view" else None
+
+        def convs():
+            with ttnn.conv2d_sequence():
+                if change == "in place":
+                    # What it adds to is what was there.
+                    first(x, output_tensor=buffers[0], residual_tensor=buffers[0])
+                else:
+                    first(x, output_tensor=buffers[0])
+                if change != "contents":
+                    first(x, output_tensor=buffers[0], output_channel_offset=32)
+                y = last(buffers[0])
+                buffers.clear()
+                return y
+
+        y, in_l1 = _tensors_in_l1(convs)
+        assert first.ran_flat() and last.ran_flat()
+        return [ttnn.to_torch(t) for t in (y, view) if t is not None], in_l1
+
+    filler = None
+    if change == "little L1":
+        l1 = ttnn.get_memory_view(device, ttnn.BufferType.L1)
+        filler = _allocate(device, 32 * (l1.total_bytes_per_bank * 11 // 20 // 2048), 32 * l1.num_banks, L1)
+    expected, in_l1 = run(False)
+    assert in_l1 == 0
+    y, in_l1 = run(True)
+    assert all(torch.equal(a, b) for a, b in zip(y, expected))
+    assert in_l1 == (1 if change is None else 0)
+    if filler is not None:
+        ttnn.deallocate(filler)
+
+
+def test_sequence_moves_a_quarter_of_l1(device, monkeypatch):
+    # Which tensors it puts there depends on the convs only, not on what the caller has in L1: otherwise the programs
+    # would be others than in the run before, and a trace could not be captured.
+    monkeypatch.setenv("TT_CONV_FLAT_L1", "1")
+    torch.manual_seed(0)
+    l1 = ttnn.get_memory_view(device, ttnn.BufferType.L1)
+    # 20 tensors between the convs, each of up to a twentieth of L1.
+    size = int((l1.total_bytes_per_bank // 20 // 2048 * l1.num_banks / 128) ** 0.5)
+    conv = Conv(device, 32 * size, 32 * size, 128, 128, kernel=1)
+    x = _to_device(torch.randn(1, 1, (32 * size) ** 2, 128), device)
+
+    def chain():
+        with ttnn.conv2d_sequence():
+            y = x
+            for _ in range(21):
+                y = conv(y)
+            return y
+
+    y, in_l1 = _tensors_in_l1(chain)
+    expected, entries = ttnn.to_torch(y), device.num_program_cache_entries()
+    assert conv.ran_flat() and 5 <= in_l1 < 20
+    for part in (0.05, 0.2):
+        filler = _allocate(device, 32 * int(l1.total_bytes_per_bank * part / 2048), 32 * l1.num_banks, L1)
+        y, others = _tensors_in_l1(chain)
+        assert torch.equal(ttnn.to_torch(y), expected) and others == in_l1
+        assert device.num_program_cache_entries() == entries
+        ttnn.deallocate(filler)
+    # A capture that allocates nothing reports the same.
+    ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NO_DISPATCH)
+    chain()
+    graph = ttnn.graph.end_graph_capture()
+    assert sum(n["node_type"] == "buffer_allocate" and n["params"]["type"] == "L1" for n in graph) == in_l1
+
+
+def test_sequence_leaves_the_top_of_l1(device, monkeypatch):
+    # In a long sequence some tensors that it put into L1 wait there for their convs while the caller goes on.  They
+    # must not push the caller's own output down.
+    monkeypatch.setenv("TT_CONV_FLAT_L1", "1")
+    torch.manual_seed(0)
+    # Convs of many kinds, so that a program holds only some, and an output that does not fit where the tensors of a
+    # program were: they take one to three pages per bank.
+    size = 32 * math.ceil((70 * ttnn.get_memory_view(device, ttnn.BufferType.L1).num_banks / 32) ** 0.5)
+    channels = [32, 160, 64, 192, 96, 128]
+    small = [Conv(device, 16, 16, channels[i % 6], channels[(i + 1) % 6], kernel=3 - i // 6 * 2) for i in range(12)]
+    large = Conv(device, size, size, 32, 32, kernel=1)
+    x = _to_device(torch.randn(1, 1, 256, 32), device)
+    x_large = _to_device(torch.randn(1, 1, size**2, 32), device)
+    out = large(x_large, memory_config=L1)
+    top, expected = out.buffer_address(), ttnn.to_torch(out)
+    ttnn.deallocate(out)
+
+    def convs():
+        with ttnn.conv2d_sequence():
+            y = x
+            for i in range(80):
+                y = small[i % 12](y)
+            return y, large(x_large, memory_config=L1)
+
+    [_, out], in_l1 = _tensors_in_l1(convs)
+    assert all(conv.ran_flat() for conv in (*small, large)) and in_l1 > 40
+    assert out.buffer_address() == top and torch.equal(ttnn.to_torch(out), expected)
 
 
 def test_sequence_in_chunks(device):
