@@ -92,16 +92,15 @@ def _operations(fn):
     return out, [n["params"].get("name", "") for n in graph if n["node_type"] == "function_start"]
 
 
-def _flat_steps(fn):
-    # Of every program of flat convs that fn launches: (runs beside the step before, waits for its own cores only) of its
-    # steps.
+def _flat_steps(fn, *fields):
+    # Of every program of flat convs that fn launches: some numbers of its Conv2dFlatSteps.
     ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NORMAL)
     out = fn()
     programs = []
     for n in ttnn.graph.end_graph_capture():
         if n["node_type"] == "function_start" and n.get("arguments") and "Conv2dFlatParams(" in n["arguments"][0]:
             steps = re.findall(r"Conv2dFlatStep\(([\d, ]+)", n["arguments"][0])
-            programs.append([tuple(int(v) for v in step.split(", ")[17:19]) for step in steps])
+            programs.append([tuple(int(step.split(", ")[i]) for i in fields) for step in steps])
     return out, programs
 
 
@@ -661,6 +660,18 @@ def test_flat_1x1(device, monkeypatch, h, w, c, k, batch, residual):
     assert _pcc(ttnn.to_torch(z), y) > 0.9999
 
 
+@pytest.mark.parametrize("kt, flat", [(257, False), (256, True), (255, True)])
+def test_flat_1x1_with_very_many_channels(device, kt, flat):
+    # The NoC counts up to 255 reads for a transaction id, and the weights of 257 output tile columns, a prime number,
+    # cannot be split between channel groups.
+    torch.manual_seed(0)
+    conv = Conv(device, 4, 8, 32, kt * 32, 1, kernel=1)
+    x = torch.randn(1, 1, 32, 32).bfloat16()
+    y = ttnn.to_torch(conv(_to_device(x, device)))
+    assert conv.ran_flat() == flat
+    assert _pcc(y, conv.golden(x)) > 0.999
+
+
 def test_flat_1x1_windows(device):
     torch.manual_seed(0)
     keep, entries = [], None
@@ -852,6 +863,38 @@ def test_sequence_of_different_convs(device):
             assert torch.equal(a, ttnn.to_torch(b))
 
 
+def test_sequence_with_groups_of_one_core(device):
+    # Such a core reads the weights only for itself, while others may still be sending it those of the first step, for
+    # which the program has not had a step before, or, if it has nothing to do in the first step, already those of the
+    # second one.
+    torch.manual_seed(0)
+    grid = device.compute_with_storage_grid_size()
+    many = 32 * (grid.x - 1) * grid.y  # and a column of cores is left
+    x = _to_device(torch.randn(1, 1, 32, 64), device)
+    a = Conv(device, 4, 8, 64, 32, kernel=1)
+    b = Conv(device, 4, 8, 32, many, kernel=1)
+    c = Conv(device, 4, 8, many, 128, kernel=1)
+    y = a(x)
+    for convs, start in (((a, b), x), ((b, c), y)):
+
+        def run():
+            outputs = [start]
+            for conv in convs:
+                outputs.append(conv(outputs[-1]))
+            return outputs[1:]
+
+        def run_in_sequence():
+            with ttnn.conv2d_sequence():
+                return run()
+
+        alone = [ttnn.to_torch(t) for t in run()]
+        for _ in range(20):
+            outputs, programs = _flat_steps(run_in_sequence, 10)
+            assert len(programs) == 1 and (many // 32,) in programs[0]  # channel groups
+            for t, u in zip(alone, outputs):
+                assert torch.equal(t, ttnn.to_torch(u))
+
+
 def test_sequence_of_one_kind(device):
     # Convs that share their code but have other sizes; the last 16 of the input channels, or the first ones, are alone in
     # a tile.
@@ -999,7 +1042,7 @@ def test_sequence_of_chains(device, monkeypatch):
     grid = device.compute_with_storage_grid_size()
     for mode in ("0", "1", "always", "always"):
         monkeypatch.setenv("TT_CONV_FLAT_SIDE_BY_SIDE", mode)
-        outputs, programs = _flat_steps(run_in_sequence)
+        outputs, programs = _flat_steps(run_in_sequence, 17, 18)
         for a, b in zip(expected, outputs):
             assert torch.equal(a, ttnn.to_torch(b))
         assert sum(map(len, programs)) == 2 * sum(lengths) + 3

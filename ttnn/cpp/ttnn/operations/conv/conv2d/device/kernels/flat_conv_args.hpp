@@ -14,7 +14,7 @@
 // parts of the same kind with other sizes: what they do not have in common is not a constant for them but comes from a
 // table (Word).  What is of the same kind differs between the threads of the compute kernel and the data-movement
 // kernels (SharedConfigs in conv2d_flat_program_factory.cpp). Runtime: STEP_RT_ARGS words per step, about the core's
-// part of it.  Common: the table.
+// part of it; and behind those of all steps, for the writer, the cores of ARG_NEXT_SENDERS.  Common: the table.
 //
 // All steps use the same circular buffer ids over one L1 region; at the start of a step every RISC points its own
 // view of them at the places the step's configuration gives.  That is safe because no RISC of any core that this one
@@ -80,7 +80,7 @@ Derived(F) -> Derived<F>;
 // Must match config_of() in conv2d_flat_program_factory.cpp.
 template <uint32_t C>
 struct Config {
-    static constexpr uint32_t WORDS = 18 + NUM_FLAT_CBS + 4, BASE = CONFIG_CT_BASE + C * (1 + WORDS);
+    static constexpr uint32_t WORDS = 17 + NUM_FLAT_CBS + 4, BASE = CONFIG_CT_BASE + C * (1 + WORDS);
     // Bit i: the parts that share this configuration have different words i.
     static constexpr uint32_t IN_TABLE = get_compile_time_arg_val(BASE);
     // A word that decides what code there is.
@@ -114,29 +114,28 @@ struct Config {
     static constexpr auto SUBBLOCK_W = number<11>();
     static constexpr auto SUBBLOCK_H = number<12>();
     static constexpr auto CHUNK_ROWS = number<13>();  // tile rows tilized before they are multiplied
-    static constexpr auto SLICES = number<14>();      // weight slices; semaphore ids 0..
-    static constexpr bool HAS_BIAS = (arg<15> & 1) != 0;
-    static constexpr bool HAS_ACTIVATION = (arg<15> & 2) != 0;
+    static constexpr bool HAS_BIAS = (arg<14> & 1) != 0;
+    static constexpr bool HAS_ACTIVATION = (arg<14> & 2) != 0;
     // Whether CB_SRC / CB_OUT has room for all input / output tiles of a core.
-    static constexpr bool HOLDS_INPUT = (arg<15> & 4) != 0;
-    static constexpr bool HOLDS_OUTPUT = (arg<15> & 8) != 0;
+    static constexpr bool HOLDS_INPUT = (arg<14> & 4) != 0;
+    static constexpr bool HOLDS_OUTPUT = (arg<14> & 8) != 0;
     // F consists of planes of 16 channels.  Stride 1: they are multiplied as they are (flat_conv_planes.hpp), and there
     // are 16 pixels of zeros behind them.  Stride 2: the planes in CB_ACT are, which are made from F
     // (flat_conv_split.hpp).  Otherwise a single plane has all channels, and the activation matrix is tilized from it
     // and copies of it.
-    static constexpr bool IN_PLANES = (arg<15> & 16) != 0;
+    static constexpr bool IN_PLANES = (arg<14> & 16) != 0;
     // The output of some cores begins or ends with half a row of tiles: FlatGeometry::from_lower_half().
-    static constexpr bool HALF_ROWS = (arg<15> & 32) != 0;
+    static constexpr bool HALF_ROWS = (arg<14> & 32) != 0;
     // Of the last output tile there may be only the first half.
-    static constexpr bool ODD_HALVES = (arg<15> & 64) != 0;
+    static constexpr bool ODD_HALVES = (arg<14> & 64) != 0;
     // The activation matrix is so wide that the unpacker's counters do not reach its next row (flat_conv_planes.hpp).
-    static constexpr bool WIDE = (arg<15> & 128) != 0;
-    static constexpr uint32_t SCALE_W = arg<16>;  // FLAT_UPSAMPLE: pixels written per pixel read
-    static constexpr bool HAS_RESIDUAL = arg<17> != 0;
+    static constexpr bool WIDE = (arg<14> & 128) != 0;
+    static constexpr uint32_t SCALE_W = arg<15>;  // FLAT_UPSAMPLE: pixels written per pixel read
+    static constexpr bool HAS_RESIDUAL = arg<16> != 0;
     // The reader puts it into CB_OUT, where the packer adds the output to it.  CB_RESIDUAL carries a token per chunk.
-    static constexpr bool RESIDUAL_IN_OUTPUT = arg<17> == 2;
+    static constexpr bool RESIDUAL_IN_OUTPUT = arg<16> == 2;
     template <uint32_t CB>
-    static constexpr auto CB_TILES = number<18 + CB>();
+    static constexpr auto CB_TILES = number<17 + CB>();
     // Place of a circular buffer, in tiles from the end of the weight areas, where weights and bias are.  CB_SRC comes
     // first.
     template <uint32_t CB>
@@ -145,7 +144,7 @@ struct Config {
         if constexpr (CB == CB_SRC) {
             return uint32_t{0};
         } else {
-            return number<18 + NUM_FLAT_CBS + (CB == CB_F ? 0 : CB == CB_ACT ? 1 : CB == CB_RESIDUAL ? 2 : 3)>();
+            return number<17 + NUM_FLAT_CBS + (CB == CB_F ? 0 : CB == CB_ACT ? 1 : CB == CB_RESIDUAL ? 2 : 3)>();
         }
     }
 
@@ -193,12 +192,13 @@ enum FlatStepArg : uint32_t {
     ARG_BIAS_ADDR,
     ARG_OUT_ADDR,
     ARG_OUT_C0,  // first output tile column written
-    ARG_SLICE,   // weight slice this core reads; >= SLICES: none
-    ARG_OTHERS,  // the other cores of its channel group, and their multicast rectangle
-    ARG_X0,
-    ARG_Y0,
-    ARG_X1,
-    ARG_Y1,
+    // Its channel group: the number of other cores, + 256 if this one sends them the weights, + 512 * how many
+    // multicasts have to be over before (SEM_SENT); and the group's multicast rectangle: x0, y0, x1, y1, a byte each.
+    ARG_GROUP,
+    ARG_GROUP_CORES,
+    // Whom to tell when its multicast is over: how many, + 256 * the index of the first one among the runtime arguments
+    // (x + 256 * y each).
+    ARG_NEXT_SENDERS,
     WRITER_STEP_RT_ARGS
 };
 constexpr uint32_t NO_PART = 255;

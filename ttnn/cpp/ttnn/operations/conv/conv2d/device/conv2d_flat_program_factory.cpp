@@ -30,9 +30,9 @@ namespace {
 constexpr uint32_t FLAT_TILE_BYTES = 2048;
 constexpr uint32_t FLAT_DST_TILES = 8;
 constexpr uint32_t FLAT_FACE_BYTES = 512;
-constexpr uint32_t FLAT_MAX_WEIGHT_SLICES = 8;  // MAX_WEIGHT_SLICES in kernels/flat_conv_common.hpp
+constexpr uint32_t FLAT_WEIGHT_IDS = 8, FLAT_MOST_READS_PER_ID = 255;  // MOST_IDS - 1; 8 bits
 // FlatStepArg, NO_PART and FlatStart in kernels/flat_conv_args.hpp.
-constexpr uint32_t FLAT_COMPUTE_STEP_ARGS = 10, FLAT_READER_STEP_ARGS = 17, FLAT_WRITER_STEP_ARGS = 26;
+constexpr uint32_t FLAT_COMPUTE_STEP_ARGS = 10, FLAT_READER_STEP_ARGS = 17, FLAT_WRITER_STEP_ARGS = 23;
 constexpr uint32_t FLAT_ARG_PART = 8, FLAT_NO_PART = 255;
 enum class FlatStart : uint32_t { ALL, OWN, ALL_THEN_WEIGHTS };
 constexpr uint32_t FLAT_MOST_TILE_PITCH = 255;  // MOST_PITCH in kernels/flat_conv_planes.hpp
@@ -414,6 +414,11 @@ Conv2dFlatLayout conv2d_flat_layout(CoreCoord grid, const Conv2dFlatStep& step, 
     l.l1_bytes = static_cast<uint64_t>(FLAT_TILE_BYTES) *
                  (l.cb_src_tiles + l.cb_f_tiles + 2 * l.cb_ready_tiles + l.cb_act_tiles + l.cb_weights_tiles +
                   l.cb_bias_tiles + l.cb_residual_tiles + l.cb_out_tiles);
+    // WeightShape::rows_per_id() in kernels/flat_conv_writer.cpp: more reads than the NoC counts for a transaction id.
+    // Too much to fit, for the purposes of everybody who asks.
+    if (!upsample && tt::div_up(kernel * kernel * l.ct, FLAT_WEIGHT_IDS) * l.cols > FLAT_MOST_READS_PER_ID) {
+        l.l1_bytes = std::numeric_limits<uint32_t>::max();
+    }
     return l;
 }
 
@@ -568,12 +573,12 @@ uint32_t pairs_reader_pixels(
 // How many of a core's input tile rows the reader reads; the writer reads the others at the same time.  Only if the CB
 // holds them all.  A 3x3 conv cannot start before the last row is there.  A 1x1 conv multiplies them as they come,
 // and the writer has the output to write, too: it takes fewer.
-// The weights of the first step of a program are not sent ahead: at its start the writer is busy with them, if it sends
-// any.
+// The writer that sends the weights is busy with them first if they have not been sent ahead.
 uint32_t reader_rows(
     const Conv2dFlatStep& step, const Conv2dFlatLayout& l, const Conv2dFlatLayout::Core& c, bool sends_weights) {
     if (l.in_planes) {
-        const uint32_t writer_start = sends_weights ? 480 : 20;  // clocks, measured
+        // Clocks, measured: for the requests, which take turns with those of the input.
+        const uint32_t writer_start = 20 + (sends_weights ? 60 + 15 * (l.cb_weights_tiles + l.cb_bias_tiles) : 0);
         return step.stride == 1 ? planes_reader_rows(step, l, c, writer_start)
                                 : pairs_reader_pixels(step, l, c, writer_start);
     }
@@ -590,17 +595,10 @@ uint32_t reader_rows(
     return pages_read > pages_written ? c.nv - tt::div_up((pages_read - pages_written) / 2, l.ct) : c.nv;
 }
 
-uint32_t weight_slices(const Conv2dFlatStep& step, const Conv2dFlatLayout& l) {
-    if (step.kernel == CONV2D_FLAT_UPSAMPLE) {
-        return 0;
-    }
-    return std::min({l.group_cores, step.kernel * step.kernel * l.ct, FLAT_MAX_WEIGHT_SLICES});
-}
-
 // The words of a step's configuration: Config in kernels/flat_conv_args.hpp.
 constexpr uint32_t FLAT_BYTES_UNIT = 64;  // of the numbers of bytes among them
 constexpr size_t KERNEL_WORD = 0, STRIDE_WORD = 1, CHANNEL_WINDOW_WORD = 7, SUBBLOCK_W_WORD = 11, SUBBLOCK_H_WORD = 12,
-                 FLAGS_WORD = 15, SCALE_W_WORD = 16, RESIDUAL_WORD = 17, FIRST_CB_WORD = 18;
+                 FLAGS_WORD = 14, SCALE_W_WORD = 15, RESIDUAL_WORD = 16, FIRST_CB_WORD = 17;
 constexpr uint32_t FLAG_BIAS = 1, FLAG_ACTIVATION = 2, FLAG_HOLDS_INPUT = 4, FLAG_HOLDS_OUTPUT = 8, FLAG_IN_PLANES = 16,
                    FLAG_HALF_ROWS = 32, FLAG_ODD_HALVES = 64, FLAG_WIDE = 128;
 std::vector<uint32_t> config_of(const Conv2dFlatStep& step, const Conv2dFlatLayout& l) {
@@ -631,7 +629,6 @@ std::vector<uint32_t> config_of(const Conv2dFlatStep& step, const Conv2dFlatLayo
         l.subblock_w,
         l.subblock_h,
         l.chunk_rows,
-        weight_slices(step, l),
         (step.bias.has_value() ? FLAG_BIAS : 0u) | (step.activation.has_value() ? FLAG_ACTIVATION : 0u) |
             (holds_input ? FLAG_HOLDS_INPUT : 0u) | (l.chunk_rows == l.rows ? FLAG_HOLDS_OUTPUT : 0u) |
             (l.in_planes ? FLAG_IN_PLANES : 0u) | (half_rows ? FLAG_HALF_ROWS : 0u) |
@@ -945,9 +942,9 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
             .page_size = FLAT_TILE_BYTES});
     }
     desc.cbs.push_back(std::move(cbs));
-    // Two sets for the weight slices, then SEM_FINISHED, SEM_STEP, SEM_INPUT, SEM_BORDER and SEM_PART_FINISHED
+    // SEM_WEIGHTS, SEM_SENT, SEM_FINISHED, SEM_STEP, SEM_INPUT, SEM_BORDER and SEM_PART_FINISHED
     // (kernels/flat_conv_common.hpp).
-    for (uint32_t id = 0; id < 2 * FLAT_MAX_WEIGHT_SLICES / 4 + 5; ++id) {
+    for (uint32_t id = 0; id < 7; ++id) {
         desc.semaphores.push_back(SemaphoreDescriptor{.id = id, .core_ranges = all_cores, .initial_value = 0});
     }
 
@@ -1063,6 +1060,54 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
     const auto barrier_of = [&](const KernelStep& k, size_t s) {
         return k.start == FlatStart::OWN ? cores_of(args.steps[s]) : every_core;
     };
+    // The multicasts of the weights: from one core of a channel group to its others (Writer::send_weights() in
+    // kernels/flat_conv_writer.cpp).
+    const auto group_cores = [&](size_t s, uint32_t group) {
+        const auto& l = layouts[s];
+        const CoreCoord first(
+            cores_of(args.steps[s]).start_coord.x + group % l.groups_in_row * l.group_grid_cols,
+            cores_of(args.steps[s]).start_coord.y + group / l.groups_in_row * l.group_grid_rows);
+        return CoreRange(first, {first.x + l.group_grid_cols - 1, first.y + l.group_grid_rows - 1});
+    };
+    const auto sender_of = [&](const CoreRange& group) {
+        return writer_noc == NOC::NOC_1 ? group.end_coord : group.start_coord;
+    };
+    const auto multicasts_of = [&](const KernelStep& k) {
+        std::vector<CoreRange> result;
+        for (size_t s = k.begin; s < k.end; ++s) {
+            for (uint32_t g = 0; args.steps[s].kernel != CONV2D_FLAT_UPSAMPLE && g < layouts[s].groups; ++g) {
+                if (layouts[s].group_cores > 1) {
+                    result.push_back(group_cores(s, g));
+                }
+            }
+        }
+        return result;
+    };
+    // Those of a step may not meet those of the step before it.  Where the latter are not over when that step starts,
+    // their senders tell those of the former: for every kernel step, the cores that each core tells, and how many tell
+    // a core.
+    const auto is_late = [&](size_t k) { return k == 0 || kernel_steps[k].start == FlatStart::ALL_THEN_WEIGHTS; };
+    std::vector<std::map<CoreCoord, std::vector<CoreCoord>>> tells(kernel_steps.size());
+    std::vector<std::map<CoreCoord, uint32_t>> told_by(kernel_steps.size());
+    for (size_t k = 0; k + 1 < kernel_steps.size(); ++k) {
+        if (!is_late(k) || is_late(k + 1)) {
+            continue;
+        }
+        const auto next = multicasts_of(kernel_steps[k + 1]);
+        for (const auto& group : multicasts_of(kernel_steps[k])) {
+            for (const auto& next_group : next) {
+                if (group.intersects(next_group) && sender_of(group) != sender_of(next_group)) {
+                    tells[k][sender_of(group)].push_back(sender_of(next_group));
+                    ++told_by[k + 1][sender_of(next_group)];
+                }
+            }
+        }
+    }
+    const auto entry = [](const auto& map, const CoreCoord& core) {
+        const auto it = map.find(core);
+        return it == map.end() ? std::decay_t<decltype(it->second)>{} : it->second;
+    };
+
     for (uint32_t i = 0; i < num_cores; ++i) {
         const CoreCoord coord(i % grid.x, i / grid.x);
         // FlatStepArg for every step (kernels/flat_conv_args.hpp).
@@ -1070,6 +1115,9 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
         std::vector<uint32_t> compute_rt;
         // That this core has counted before a barrier, of all cores and of a part.
         std::array<uint32_t, 2> messages{};
+        // And of senders of weights; and, behind the words of the steps, those that it tells.
+        uint32_t told = 0;
+        std::vector<uint32_t> next_senders;
         for (size_t k = 0; k < kernel_steps.size(); ++k) {
             const size_t begin = kernel_steps[k].begin, s = step_of(kernel_steps[k], coord);
             if (s == NO_STEP) {
@@ -1088,7 +1136,10 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
             const auto* const core =
                 part.contains(coord) ? l.core_at(coord.x - part.start_coord.x, coord.y - part.start_coord.y) : nullptr;
             // Cores the step has no use for only take part in the barrier.
-            const auto c = core != nullptr ? *core : Conv2dFlatLayout::Core{.index = FLAT_MAX_WEIGHT_SLICES};
+            const auto c = core != nullptr ? *core : Conv2dFlatLayout::Core{};
+            const CoreRange group = group_cores(s, c.group);
+            const bool sends_weights =
+                step.kernel != CONV2D_FLAT_UPSAMPLE && core != nullptr && coord == sender_of(group);
             const std::array<uint32_t, FLAT_COMPUTE_STEP_ARGS + 1> work = {
                 static_cast<uint32_t>(c.f0),
                 c.v0,
@@ -1100,7 +1151,7 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
                 c.group * l.cols,
                 static_cast<uint32_t>(s - begin),
                 c.first_rows + (c.last_rows_first ? 256 : 0),
-                reader_rows(step, l, c, k == 0 && c.index < weight_slices(step, l))};
+                reader_rows(step, l, c, sends_weights && is_late(k))};
             // All kernels need the first ones.
             compute_rt.insert(compute_rt.end(), work.begin(), work.end() - 1);
             for (auto* const args_of : {&reader_rt, &rt}) {
@@ -1137,14 +1188,17 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
             rt.emplace_back(tensors[step.bias.value_or(step.weights)].buffer());
             rt.emplace_back(tensors[step.output].buffer());
             rt.emplace_back(step.output_channel_offset / TW);
-            rt.emplace_back(c.index);
-            rt.emplace_back(l.group_cores - 1);
-            const CoreCoord group(
-                part.start_coord.x + c.group % l.groups_in_row * l.group_grid_cols,
-                part.start_coord.y + c.group / l.groups_in_row * l.group_grid_rows);
-            const auto group_cores = rectangle(
-                writer_noc, CoreRange(group, {group.x + l.group_grid_cols - 1, group.y + l.group_grid_rows - 1}));
-            rt.insert(rt.end(), group_cores.begin(), group_cores.end());
+            told += entry(told_by[k], coord);
+            const auto to = rectangle(writer_noc, group);
+            rt.emplace_back((l.group_cores - 1) | uint32_t{sends_weights} << 8 | told << 9);
+            rt.emplace_back(to[0] | to[1] << 8 | to[2] << 16 | to[3] << 24);
+            const auto next = entry(tells[k], coord);
+            const uint32_t first_next = kernel_steps.size() * FLAT_WRITER_STEP_ARGS + next_senders.size();
+            rt.emplace_back(next.empty() ? 0u : static_cast<uint32_t>(next.size()) | first_next << 8);
+            for (const auto& sender : next) {
+                const auto to_tell = device->worker_core_from_logical_core(sender);
+                next_senders.push_back(static_cast<uint32_t>(to_tell.x) | static_cast<uint32_t>(to_tell.y) << 8);
+            }
             TT_FATAL(
                 compute_rt.size() == (k + 1) * FLAT_COMPUTE_STEP_ARGS &&
                     reader_rt.size() == (k + 1) * FLAT_READER_STEP_ARGS && rt.size() == (k + 1) * FLAT_WRITER_STEP_ARGS,
@@ -1152,6 +1206,7 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
                 k);
         }
         reader.emplace_runtime_args(coord, reader_rt);
+        rt.insert(rt.end(), next_senders.begin(), next_senders.end());
         writer.emplace_runtime_args(coord, rt);
         compute.runtime_args.emplace_back(coord, compute_rt);
     }

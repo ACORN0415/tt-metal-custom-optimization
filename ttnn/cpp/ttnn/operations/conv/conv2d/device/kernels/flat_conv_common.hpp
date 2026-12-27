@@ -29,20 +29,16 @@
 
 constexpr uint32_t FACE_BYTES = 512;
 
-// Semaphores.  A byte per weight slice and weight area, four in a semaphore: the last step whose slice has arrived,
-// plus one.  Consecutive steps use different ones because a core without work in the first step sends the second
-// step's weights at once, possibly before the first step's have reached everyone; steps two apart are kept in order by
-// the barrier.
-constexpr uint32_t MAX_WEIGHT_SLICES = 8, WEIGHT_SEMAPHORES = MAX_WEIGHT_SLICES / 4;
-static_assert(NUM_STEPS < 256);
-FORCE_INLINE uint32_t weight_semaphore(uint32_t step, uint32_t i) {
-    return get_semaphore(step % NUM_WEIGHT_AREAS * WEIGHT_SEMAPHORES + i);
-}
+// Semaphores.  The last step whose weights have arrived, plus one.  Not for a group of a single core, whose own would
+// not be in order with those that another core sends it for the step before or after.
+constexpr uint32_t SEM_WEIGHTS = 0;
+// How many of the multicasts that this core's own must not meet have been acknowledged (Writer::send_weights()).
+constexpr uint32_t SEM_SENT = 1;
 // The barrier before a step: of all cores, or only of those of a part, which goes on while the others are still busy
 // with something else (FlatStart).  Every core tells the first one of them when it has finished the step before, and
 // that one multicasts the number of the step that may start.  The first core of all may be waiting for its own part
 // while other parts are through: it counts the messages of all cores and those of a part apart.
-constexpr uint32_t SEM_FINISHED = 2 * WEIGHT_SEMAPHORES;
+constexpr uint32_t SEM_FINISHED = 2;
 constexpr uint32_t SEM_STEP = SEM_FINISHED + 1;
 // Core-local: the number of steps whose share of the input the writer has read.
 constexpr uint32_t SEM_INPUT = SEM_FINISHED + 2;
@@ -56,8 +52,9 @@ FORCE_INLINE uint32_t go_others(uint32_t go) { return go & 0xff; }
 FORCE_INLINE bool go_is_for_part(uint32_t go) { return (go & 0x100) != 0; }
 FORCE_INLINE uint32_t go_messages(uint32_t go) { return go >> 9; }
 
-// Nothing else uses the command buffers of the barrier's messages: once their registers are written, which is done
-// before it matters and only when they change, all there is to do is to request to send.
+// Hardly anything else uses the command buffers of the barrier's messages (Writer::tell_next_senders() does): once
+// their registers are written, which is done before it matters and only when they change, all there is to do is to
+// request to send.
 template <uint32_t CMD_BUF>
 FORCE_INLINE void send_again() {
     while (!noc_cmd_buf_ready(noc_index, CMD_BUF)) {
