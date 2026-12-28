@@ -203,7 +203,35 @@ std::vector<TensorTopology> Conv2dFlatOperation::compute_output_topologies(
     return {tensors.tensors.at(args.steps.back().output).tensor_topology()};
 }
 
-ttnn::Tensor conv2d_flat(const Conv2dFlatParams& params, const Conv2dFlatInputs& tensors) {
+namespace {
+// Conv2dFlatParams::memory.
+std::vector<uint32_t> memory_of(const std::vector<Tensor>& tensors) {
+    std::vector<uint32_t> memory;
+    for (uint32_t i = 0; i < tensors.size(); ++i) {
+        const auto& buffer = *tensors[i].buffer();
+        const uint64_t begin = buffer.address(), end = begin + buffer.aligned_size_per_bank();
+        uint32_t first = i;
+        for (uint32_t j = 0; j < i; ++j) {
+            const auto& other = *tensors[j].buffer();
+            if (conv2d_flat_same_buffer(buffer, other)) {
+                if (tensors[i].padded_shape()[-1] != tensors[j].padded_shape()[-1]) {
+                    return {};  // their rows and channels are not the same ones
+                }
+                first = std::min(first, j);
+            } else if (
+                buffer.buffer_type() == other.buffer_type() && begin != 0 && other.address() != 0 &&
+                begin < other.address() + other.aligned_size_per_bank() && other.address() < end) {
+                return {};
+            }
+        }
+        memory.push_back(first);
+    }
+    return memory;
+}
+}  // namespace
+
+ttnn::Tensor conv2d_flat(Conv2dFlatParams params, const Conv2dFlatInputs& tensors) {
+    params.memory = params.steps.size() > 1 ? memory_of(tensors.tensors) : std::vector<uint32_t>{};
     return ttnn::device_operation::launch<Conv2dFlatOperation>(params, tensors);
 }
 

@@ -19,10 +19,12 @@ struct Writer {
             PairSpan pairs;     // and stride 2
         };
     } next;
-    uint32_t told = 0;  // ARG_FINISHED of the last message
 
     Writer() {
         find_no_reads();
+        if (NUM_STEPS > 1) {
+            set_up_messages();
+        }
         *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_REQUESTED)) = 1;  // now the reader may begin
     }
 
@@ -53,19 +55,25 @@ struct Writer {
         const auto wait = [step]() __attribute__((always_inline)) { wait_for_step(step); };
         if (g.nt == 0) {
             wait();
+            // It gets the weights of its group all the same, and if the next step is ARG_NEAR it would go on to read
+            // others into their place.
+            if (NUM_STEPS > 1) {
+                receive_weights(step, late);
+            }
             return;
         }
         // Weights that have been sent ahead are no signal to start: the compute kernel waits for the input, too.  That
         // is read when all cores have finished the step before, and whoever sent the weights has waited until they were
-        // there before it was done with that one.
-        // Otherwise they are waited for as soon as the input has been requested.
+        // there before it was done with that one.  Not so in an ARG_NEAR step: that core may still be busy with it.
+        // Weights that are not there yet are waited for as soon as the input has been requested.
         late = late && Cfg::KERNEL != FLAT_UPSAMPLE;
-        if (!late) {
+        const bool are_here = !late && (Cfg::KERNEL == FLAT_UPSAMPLE || have_weights_arrived(step));
+        if (are_here) {
             push_weights<Cfg>();
         }
         const auto receive = [&]() __attribute__((always_inline)) {
-            if (late) {
-                receive_weights(step);
+            if (!are_here) {
+                receive_weights(step, late);
                 push_weights<Cfg>();
             }
         };
@@ -121,7 +129,8 @@ struct Writer {
 
     // Weights and bias (WeightUnits): they are sent during the step before, whose own weights are in the other area;
     // that of `step` was last used two steps ago, or even before, which all cores of the group have finished: the same
-    // barrier has let them start the step before.  Or, where it has not (weights_are_late()), after that of `step`.
+    // barrier has let them start the step before, or, if that one is ARG_NEAR, this core waits for it before it sends
+    // (sending.started).  Or, where it has not (weights_are_late()), after that of `step`.
     // (Step 0: the program has only just started.)
     //
     // A NoC of the chip can hang if a multicast comes to a router that another one is just passing through
@@ -130,7 +139,8 @@ struct Writer {
     //   packets do not leave the rectangle (from any other one they go all the way around the chip);
     // - all packets of a step are linked: one transaction;
     // - before a core sends, the multicasts of the step before have been acknowledged.  Those that were sent ahead were
-    //   so before the barrier of that step.  For one that was not, its senders tell those of the next one (SEM_SENT).
+    //   so before the barrier of that step, which this core has waited for, now at the latest.  For one that was not,
+    //   its senders tell those of the next one (SEM_SENT).
     __attribute__((noinline)) void plan_weights(uint32_t step) {
         if (const uint32_t word = step_arg(step, ARG_WEIGHTS_TO_SEND); word != 0) {
             units = WeightUnits(step, word);
@@ -139,6 +149,7 @@ struct Writer {
                 .to = get_noc_multicast_addr(cores & 0xff, cores >> 8 & 0xff, cores >> 16 & 0xff, cores >> 24, 0),
                 .others = group & 0xff,
                 .messages = group >> 9,
+                .started = step > 0 && step_arg(step - 1, ARG_NEAR) != 0 ? step - 1 : 0,
                 .l1 = region.weights(step)};
         }
     }
@@ -159,7 +170,6 @@ struct Writer {
             const uint32_t core = get_arg_val<uint32_t>(i);
             noc_semaphore_inc(get_noc_addr(core & 0xff, core >> 8, get_semaphore(SEM_SENT)), 1);
         }
-        told = 0;  // the registers were those of tell()
     }
 
     template <typename Cfg>
@@ -194,39 +204,39 @@ private:
     template <typename Cfg>
     __attribute__((noinline)) void end_as(uint32_t step, FlatTensor dst) {
         const FlatGeometry g = flat_geometry(step);
-        const uint32_t finished = step_arg(step, ARG_FINISHED);
-        if (finished != 0 && finished != told) {
-            tell(finished);
+        // Everything about the first message is known before the output is there.
+        const uint32_t finished = NUM_STEPS > 1 ? step_arg(step, ARG_FINISHED) : 0;
+        const uint32_t near_cores = NUM_STEPS > 1 ? step_arg(step, ARG_NEAR_CORES) : 0;
+        const auto address_first_core = [finished]() __attribute__((always_inline)) {
+            address_message(finished >> 16 & 0xff, finished & 0xff, finished >> 8 & 0xff);
+        };
+        if (near_cores != 0) {
+            address_message(SEM_NEAR + (step + 1) % 2, 0, 0);
+        } else if (finished != 0) {
+            address_first_core();
         }
         if (g.nt > 0) {
             write_output<Cfg>(step, dst, g);
         }
         // Output tiles and the next step's weights have landed.
         noc_async_write_barrier();
+        *semaphore(SEM_OWN_FINISHED) = step + 1;
+        if (near_cores != 0) {
+            tell_near_cores(step, near_cores);
+            address_first_core();
+        }
         if (finished != 0) {
             send_again<write_at_cmd_buf>();
             noc_nonposted_atomics_acked[noc_index] += 1;
         }
     }
 
-    // Prepares the messages to the core that waits for this one to finish a step: ARG_FINISHED is its x, its y, whether
-    // the barrier is that of a part, and a 1, a byte each.
-    __attribute__((noinline)) void tell(uint32_t finished) {
-        told = finished;
+    // A message adds one to a semaphore of another core.  What is the same in all of them, as
+    // noc_fast_atomic_increment() has it for noc_semaphore_inc().
+    static FORCE_INLINE void set_up_messages() {
         while (!noc_cmd_buf_ready(noc_index, write_at_cmd_buf)) {
         }
-        const uint64_t to = get_noc_addr(
-            finished & 0xff,
-            finished >> 8 & 0xff,
-            get_semaphore((finished >> 16 & 0xff) != 0 ? SEM_PART_FINISHED : SEM_FINISHED));
-        // As noc_fast_atomic_increment() would for noc_semaphore_inc().
-        NOC_CMD_BUF_WRITE_REG(noc_index, write_at_cmd_buf, NOC_TARG_ADDR_LO, static_cast<uint32_t>(to));
         NOC_CMD_BUF_WRITE_REG(noc_index, write_at_cmd_buf, NOC_TARG_ADDR_MID, 0);
-        NOC_CMD_BUF_WRITE_REG(
-            noc_index,
-            write_at_cmd_buf,
-            NOC_TARG_ADDR_COORDINATE,
-            static_cast<uint32_t>(to >> NOC_ADDR_COORD_SHIFT) & NOC_COORDINATE_MASK);
         NOC_CMD_BUF_WRITE_REG(
             noc_index,
             write_at_cmd_buf,
@@ -236,14 +246,54 @@ private:
             noc_index,
             write_at_cmd_buf,
             NOC_AT_LEN_BE,
-            NOC_AT_INS(NOC_AT_INS_INCR_GET) | NOC_AT_WRAP(31) | NOC_AT_IND_32((to >> 2) & 0x3) | NOC_AT_IND_32_SRC(0));
+            NOC_AT_INS(NOC_AT_INS_INCR_GET) | NOC_AT_WRAP(31) | NOC_AT_IND_32(0) | NOC_AT_IND_32_SRC(0));
         NOC_CMD_BUF_WRITE_REG(noc_index, write_at_cmd_buf, NOC_AT_DATA, 1);
+    }
+    static FORCE_INLINE void address_core(uint32_t x, uint32_t y) {
+        NOC_CMD_BUF_WRITE_REG(
+            noc_index,
+            write_at_cmd_buf,
+            NOC_TARG_ADDR_COORDINATE,
+            static_cast<uint32_t>(get_noc_addr(x, y, 0) >> NOC_ADDR_COORD_SHIFT) & NOC_COORDINATE_MASK);
+    }
+    static __attribute__((noinline)) void address_message(uint32_t semaphore_id, uint32_t x, uint32_t y) {
+        while (!noc_cmd_buf_ready(noc_index, write_at_cmd_buf)) {
+        }
+        NOC_CMD_BUF_WRITE_REG(noc_index, write_at_cmd_buf, NOC_TARG_ADDR_LO, get_semaphore(semaphore_id));
+        address_core(x, y);
+    }
+    // ARG_NEAR_CORES: they may start the next step as far as this core is concerned.
+    __attribute__((noinline)) void tell_near_cores(uint32_t step, uint32_t cores) {
+        const uint32_t grid = step_arg(step, ARG_NEAR_GRID), cols = grid & 0xff, rows = grid >> 8 & 0xff;
+        const uint32_t x0 = grid >> 16 & 0xff, count = cores >> 8 & 0xff, in_row = cores >> 24;
+        uint32_t first_x = 0, first_y = grid >> 24, groups = cores >> 16 & 0xff;  // columns from 0 on
+        noc_nonposted_atomics_acked[noc_index] += groups * count;
+        for (uint32_t of_row = in_row; groups > 0; --groups) {
+            uint32_t x = first_x + (cores & 0xf), y = first_y + (cores >> 4 & 0xf);
+            for (uint32_t i = 0; i < count; ++i) {
+                while (!noc_cmd_buf_ready(noc_index, write_at_cmd_buf)) {
+                }
+                address_core(x0 + x + (x >= COLUMNS_BEFORE_GAP ? GAP : 0), y);
+                NOC_CMD_BUF_WRITE_REG(noc_index, write_at_cmd_buf, NOC_CMD_CTRL, NOC_CTRL_SEND_REQ);
+                if (++x == first_x + cols) {
+                    x = first_x;
+                    ++y;
+                }
+            }
+            first_x += cols;
+            if (--of_row == 0) {
+                of_row = in_row;
+                first_x = 0;
+                first_y += rows;
+            }
+        }
     }
 
     WeightUnits units;  // to be sent
     struct {
         uint64_t to;
         uint32_t others, messages;  // cores besides this one; SEM_SENT before the first packet
+        uint32_t started;           // and SEM_STEP: all cores of the group have finished with what was there
         uint32_t l1;
         uint32_t tiles = 0;      // that are left of the unit; 0: it has not arrived yet
         bool has_begun = false;  // the transaction
@@ -262,8 +312,8 @@ private:
         }
         const bool sends = sending.others > 0;
         if (sends && !sending.has_begun) {
-            if (!ncrisc_noc_nonposted_writes_flushed(noc_index) ||
-                *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_SENT)) < sending.messages) {
+            if (!ncrisc_noc_nonposted_writes_flushed(noc_index) || *semaphore(SEM_SENT) < sending.messages ||
+                *semaphore(SEM_STEP) < sending.started) {
                 return;
             }
             sending.has_begun = true;
@@ -300,7 +350,7 @@ private:
         invalidate_l1_cache();
     }
     template <typename Cfg>
-    FORCE_INLINE void push_weights() {
+    __attribute__((noinline)) void push_weights() {
         if constexpr (Cfg::KERNEL != FLAT_UPSAMPLE) {
             push_tiles(CB_WEIGHTS, Cfg::WEIGHT_ROWS * Cfg::KC);
             if constexpr (Cfg::HAS_BIAS) {
@@ -308,12 +358,17 @@ private:
             }
         }
     }
-    __attribute__((noinline)) void receive_weights(uint32_t step) {
-        send_weights();
-        if ((step_arg(step, ARG_GROUP) & 0xff) == 0) {
-            return;  // It has read them itself.
+    __attribute__((noinline)) void receive_weights(uint32_t step, bool late) {
+        if (late) {
+            send_weights();
         }
-        noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_WEIGHTS)), step + 1);
+        while (!have_weights_arrived(step)) {
+        }
+    }
+    __attribute__((noinline)) bool have_weights_arrived(uint32_t step) {
+        invalidate_l1_cache();
+        return (step_arg(step, ARG_GROUP) & 0xff) == 0 ||  // It has read them itself, or gets none.
+               *semaphore(SEM_WEIGHTS) > step;
     }
 
     // Subblocks in the order the compute kernel packs them.

@@ -55,7 +55,8 @@ struct Conv2dFlatStep {
     // Runs at the same time as the step before it, on other cores.
     bool beside_previous = false;
     // Follows the step that ran on the same cores just before, as soon as those have finished it, whatever the others
-    // are doing.  Otherwise a step (and those beside it) waits for all cores.
+    // are doing.  Otherwise a step (and those beside it) waits for all cores, or, where starts_near() in
+    // conv2d_flat_program_factory.cpp allows it, for those that write what it reads.
     bool after_own_cores = false;
     std::optional<ttnn::operations::unary::UnaryWithParam> activation;
     // Indices into Conv2dFlatInputs::tensors.
@@ -74,6 +75,10 @@ inline bool same_activation(
 struct Conv2dFlatParams {
     std::vector<Conv2dFlatStep> steps;  // at most one kind of activation among them
     DeviceComputeKernelConfig compute_kernel_config;
+    // Of each of the tensors, the first one that is the same memory: which steps may overlap in time depends on it
+    // (starts_near() in conv2d_flat_program_factory.cpp), so it has to be part of what a cached program is found by.
+    // conv2d_flat() fills it in.  Empty: there is only one step, or tensors overlap in some other way.
+    std::vector<uint32_t> memory;
     // Of each of the tensors.  Not 0: it is in L1, but not interleaved: of its rows of faces (16 pixels) every core of
     // the grid, row by row, has so many, and the tiles that begin in them, with all channels.  Only for a tensor that
     // nobody but convs of a sequence reads and writes (conv2d_flat_places).  Empty: all are interleaved.
@@ -99,7 +104,7 @@ inline bool conv2d_flat_same_buffer(const tt::tt_metal::Buffer& a, const tt::tt_
 // better be interleaved.  TT_CONV_FLAT_PLACES=0: always.
 std::vector<uint32_t> conv2d_flat_places(const Conv2dFlatParams& params, const Conv2dFlatInputs& tensors);
 
-// Limits of a program: runtime arguments (up to 23 words per step, and in the writer one for every core of
+// Limits of a program: runtime arguments (up to 25 words per step, and in the writer one for every core of
 // ARG_NEXT_SENDERS; a kernel may have 4096, and they take room in the kernel config buffer, too), and kernels that fit
 // in that buffer: 69 KB, or more on a device opened with a smaller worker_l1_size.  Steps of the same kind (kernel,
 // stride, bias, activation, ...) share their code whatever their sizes are, and whether or not the packer adds their
@@ -286,6 +291,6 @@ struct Conv2dFlatOperation {
 };
 
 // Returns the output of the last step.
-ttnn::Tensor conv2d_flat(const Conv2dFlatParams& params, const Conv2dFlatInputs& tensors);
+ttnn::Tensor conv2d_flat(Conv2dFlatParams params, const Conv2dFlatInputs& tensors);
 
 }  // namespace ttnn::prim

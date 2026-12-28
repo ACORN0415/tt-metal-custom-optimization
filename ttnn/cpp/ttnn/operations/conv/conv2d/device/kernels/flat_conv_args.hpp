@@ -184,9 +184,12 @@ enum FlatStepArg : uint32_t {
     ARG_RES_HALF0,  // first residual channel / 16
     // Upsample: of the core's rows of faces of the output, how many the reader makes; the writer makes the rest.
     ARG_READER_FACES = ARG_RES_HALF0,
+    // 0: the step starts when all cores of its barrier have finished the one before.  Else already when those have that
+    // wrote something this core reads: 1 + 2 * how many messages there have been from them then (SEM_NEAR).
+    ARG_NEAR,
     DATA_MOVEMENT_STEP_RT_ARGS,
-    // The reader: the barrier before the step, if this core lets the others go, else 0 (go_others(), go_is_for_part()
-    // and go_messages() in flat_conv_common.hpp).
+    // The reader: the barrier before the step, if this core lets the others go, else 0 (go_others(), go_semaphore() and
+    // go_messages() in flat_conv_common.hpp).
     ARG_GO = DATA_MOVEMENT_STEP_RT_ARGS,
     ARG_GO_CORES,            // their multicast rectangle: x0, y0, x1, y1, a byte each
     ARG_WEIGHTS_TO_REQUEST,  // WeightUnits, 0: the core sends none
@@ -199,16 +202,25 @@ enum FlatStepArg : uint32_t {
     ARG_OUT_ADDR,
     ARG_OUT_C0,  // first output tile column written
     // Its channel group: the number of other cores, + 256 if this one sends them the weights, + 512 * how many
-    // multicasts have to be over before (SEM_SENT); and the group's multicast rectangle: x0, y0, x1, y1, a byte each.
+    // multicasts have to be over before (SEM_SENT), 0 if it gets none; and the group's multicast rectangle: x0, y0, x1,
+    // y1, a byte each.
     ARG_GROUP,
     ARG_GROUP_CORES,
     ARG_WEIGHTS_TO_SEND,  // as ARG_WEIGHTS_TO_REQUEST
     // Whom to tell when its multicast is over: how many, + 256 * the index of the first one among the runtime arguments
     // (x + 256 * y each).
     ARG_NEXT_SENDERS,
+    // The cores that read what this one writes in the step, if the next step is ARG_NEAR, 0: none.  In every channel
+    // group of that step the same ones, row by row: x + 16 * y of the first one within the group, + 256 * how many,
+    // + 2^16 * the number of groups, + 2^24 * how many of them are next to each other.
+    ARG_NEAR_CORES,
+    ARG_NEAR_GRID,  // columns and rows of a group, and the first core of the grid, x and y; a byte each
     WRITER_STEP_RT_ARGS
 };
 constexpr uint32_t NO_PART = 255;
+// The columns of the grid have consecutive x coordinates, but for the two that are no Tensix cores after so many of
+// them.
+constexpr uint32_t COLUMNS_BEFORE_GAP = 7, GAP = 2;
 // A kernel gets the words up to its last one.
 #if defined(COMPILE_FOR_TRISC)
 constexpr uint32_t STEP_RT_ARGS = COMPUTE_STEP_RT_ARGS;
@@ -361,7 +373,7 @@ inline void set_up_circular_buffers(uint32_t region, uint32_t step) {
 
 // When the parts of a step may start (FlatStart in conv2d_flat_program_factory.cpp).
 enum class FlatStart : uint32_t {
-    ALL,               // when all cores have finished the step before
+    ALL,               // when all cores have finished the step before, or those that ARG_NEAR counts
     OWN,               // when those of the part have; the other cores may be anywhere, and have no part in the step
     ALL_THEN_WEIGHTS,  // as ALL, but until then the cores were anywhere, so that no weights could be sent ahead
 };

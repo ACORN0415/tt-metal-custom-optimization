@@ -23,16 +23,19 @@ struct Reader {
             weights = {.page = step_arg(step, ARG_K0), .l1 = region.weights(step), .rows = units.rows_of_next()};
         }
     }
-    // Before anything that waits for the writer to write output: that may be waiting for these.
+    // Before anything that waits for the writer to write output: that may be waiting for these, and for all cores to
+    // start the step.
     __attribute__((noinline)) void request_weights() {
-        if (units.units == 0) {
-            return;
+        if (units.units > 0) {
+            begin_read_tiles();
+            do {
+                request_some_weights(ALL_ROWS);
+            } while (units.units > 0);
+            set_id(0);
         }
-        begin_read_tiles();
-        do {
-            request_some_weights(ALL_ROWS);
-        } while (units.units > 0);
-        set_id(0);
+        if (NUM_STEPS > 1 && step_to_start != 0) {
+            start_step(step_to_start, true);
+        }
     }
 
     template <typename Part>
@@ -94,6 +97,14 @@ private:
     }
     // The same, so few that what has arrived in the meantime does not wait long; if there are any.
     FORCE_INLINE void request_few_weights() {
+        if (units.units > 0 || (NUM_STEPS > 1 && step_to_start != 0)) {
+            start_or_request();
+        }
+    }
+    __attribute__((noinline)) void start_or_request() {
+        if (NUM_STEPS > 1 && step_to_start != 0) {
+            start_step(step_to_start, false);
+        }
         if (units.units > 0) {
             request_some_weights(units.kc < 4 ? 4 / units.kc : 1);
         }
@@ -133,7 +144,7 @@ private:
         const uint32_t Ct = Cfg::Ct;
         const FlatGeometry g = flat_geometry(step);
         if (g.nt == 0) {
-            sit_out(step);
+            wait_for_step(step);
             return;
         }
         if constexpr (Cfg::IN_PLANES) {

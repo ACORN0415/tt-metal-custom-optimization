@@ -1046,6 +1046,38 @@ def test_sequence_chooses_other_groups(device, monkeypatch):
     assert min(more) >= 0 and (max(more) > 0 or grid.x * grid.y == 1)
 
 
+def test_sequence_follows_views(device, monkeypatch):
+    # A step may start before all cores have finished the one before, but not before what it reads is there.  That may
+    # have another name: a program for tensors that are not the same memory is not good for those that are.
+    monkeypatch.setenv("TT_CONV_FLAT_SIDE_BY_SIDE", "0")
+    torch.manual_seed(0)
+    h, w, c = 32, 32, 64
+    first, second = Conv(device, h, w, c, c), Conv(device, h, w, c, c, kernel=1)
+    flat, wide = Conv(device, 2 * h, w, c // 2, c, kernel=1), Conv(device, h // 2, w, 2 * c, c, kernel=1)
+    x, other = (_to_device(torch.randn(1, 1, h * w, c), device) for _ in range(2))
+
+    def convs(conv, source):
+        y = first(x)
+        views = {
+            "other": lambda: other,
+            "same": lambda: y,
+            "view": lambda: ttnn.reshape(ttnn.reshape(y, (1, h, w, c)), (1, 1, h * w, c)),
+            "width": lambda: ttnn.experimental.view(y, (1, 1, conv.h * conv.w, conv.c)),
+        }
+        return y, conv(views[source]())
+
+    seen = set()
+    calls = [(second, source) for source in ("other", "view", "same", "other", "view")]
+    for conv, source in calls + [(flat, "width"), (wide, "width")]:
+        expected = [ttnn.to_torch(t) for t in convs(conv, source)]
+        entries = device.num_program_cache_entries()
+        with ttnn.conv2d_sequence():
+            out = convs(conv, source)
+        assert all(torch.equal(ttnn.to_torch(t), e) for t, e in zip(out, expected)), source
+        assert (device.num_program_cache_entries() > entries) == ((conv, source) not in seen), source
+        seen.add((conv, source))
+
+
 @pytest.mark.parametrize("memory_config", [DRAM, L1], ids=["dram", "l1"])
 @pytest.mark.parametrize("h, w, c", [(20, 20, 64), (16, 8, 32), (40, 40, 32), (12, 28, 96)])
 def test_sequence_leaves_tensors_on_the_cores_that_write_them(device, monkeypatch, h, w, c, memory_config):

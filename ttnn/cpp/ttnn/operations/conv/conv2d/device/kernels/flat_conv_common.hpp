@@ -38,6 +38,9 @@ constexpr uint32_t SEM_SENT = 1;
 // with something else (FlatStart).  Every core tells the first one of them when it has finished the step before, and
 // that one multicasts the number of the step that may start.  The first core of all may be waiting for its own part
 // while other parts are through: it counts the messages of all cores and those of a part apart.
+// If the step is ARG_NEAR, a core does not wait for that, but it does for the message of the step before it: no core is
+// more than one step ahead of another one.  So that the messages of two steps are not taken for each other there is one
+// semaphore for even steps and one for odd ones, SEM_FINISHED_ODD.
 constexpr uint32_t SEM_FINISHED = 2;
 constexpr uint32_t SEM_STEP = SEM_FINISHED + 1;
 // Core-local: the number of steps whose share of the input the writer has read.
@@ -47,12 +50,21 @@ constexpr uint32_t SEM_BORDER = SEM_FINISHED + 3;
 constexpr uint32_t SEM_PART_FINISHED = SEM_FINISHED + 4;
 // Core-local: what the reader has requested of the weights that this core sends, WeightUnits::requested().
 constexpr uint32_t SEM_REQUESTED = SEM_FINISHED + 5;
+constexpr uint32_t SEM_FINISHED_ODD = SEM_FINISHED + 6;
+// Core-local: the number of steps that this core has finished.
+constexpr uint32_t SEM_OWN_FINISHED = SEM_FINISHED + 7;
+// Messages that a core has finished the step before an even one, and an odd one (+ 1), and that what this one reads
+// from it has arrived: ARG_NEAR.
+constexpr uint32_t SEM_NEAR = SEM_FINISHED + 8;
+FORCE_INLINE volatile tt_l1_ptr uint32_t* semaphore(uint32_t id) {
+    return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(id));
+}
 
-// ARG_GO: the number of cores besides this one that are to start, whether they are those of a part, and how many
-// messages there have been then.
+// ARG_GO: the number of cores besides this one that are to start, the semaphore that counts the messages, and how many
+// there have been then.
 FORCE_INLINE uint32_t go_others(uint32_t go) { return go & 0xff; }
-FORCE_INLINE bool go_is_for_part(uint32_t go) { return (go & 0x100) != 0; }
-FORCE_INLINE uint32_t go_messages(uint32_t go) { return go >> 9; }
+FORCE_INLINE uint32_t go_semaphore(uint32_t go) { return go >> 8 & 0xf; }
+FORCE_INLINE uint32_t go_messages(uint32_t go) { return go >> 12; }
 
 // Hardly anything else uses the command buffers of the barrier's messages (Writer::tell_next_senders() does): once
 // their registers are written, which is done before it matters and only when they change, all there is to do is to
@@ -76,17 +88,29 @@ FORCE_INLINE void store_before_sending(uint32_t address, T value) {
 }
 
 #ifdef COMPILE_FOR_NCRISC
-// The last step that this core has let the others start, and the cores that the message went to: ARG_GO_CORES.
+// The last step whose ARG_GO this core has seen to: it has let the others start it, or will (step_to_start).  And the
+// cores that the last message went to: ARG_GO_CORES.
 static uint32_t started_step, started_cores;
+// An ARG_NEAR step that this core is in, but has not let the others start yet; or 0.
+static uint32_t step_to_start;
 
 // The reader of the first core lets the others go: it has nothing else to do before that, while a writer has just
-// finished the step before.
-__attribute__((noinline)) void start_step(uint32_t step, uint32_t go) {
+// finished the step before.  Or, in an ARG_NEAR step, it has: then it looks from time to time (!wait).
+__attribute__((noinline)) void start_step(uint32_t step, bool wait) {
+    const uint32_t go = step_arg(step, ARG_GO);
+    volatile tt_l1_ptr uint32_t* const finished = semaphore(go_semaphore(go));
+    if (!wait) {
+        invalidate_l1_cache();
+        if (*finished < go_messages(go)) {
+            return;
+        }
+    }
+    step_to_start = 0;
     const uint32_t released = get_semaphore(SEM_STEP), others = go_others(go), cores = step_arg(step, ARG_GO_CORES);
+    // This message may not set out before the last one has arrived: two multicasts can block each other's path.
+    noc_async_write_barrier();
     if (others > 0 && cores != started_cores) {
         started_cores = cores;
-        // This message may not set out before the last one has arrived: two multicasts can block each other's path.
-        noc_async_write_barrier();
         while (!noc_cmd_buf_ready(noc_index, write_reg_cmd_buf)) {
         }
         const uint64_t to =
@@ -107,10 +131,7 @@ __attribute__((noinline)) void start_step(uint32_t step, uint32_t go) {
             static_cast<uint32_t>(to >> NOC_ADDR_COORD_SHIFT) & NOC_COORDINATE_MASK);
         NOC_CMD_BUF_WRITE_REG(noc_index, write_reg_cmd_buf, NOC_AT_LEN_BE, sizeof(uint32_t));
     }
-    noc_semaphore_wait_min(
-        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
-            get_semaphore(go_is_for_part(go) ? SEM_PART_FINISHED : SEM_FINISHED)),
-        go_messages(go));
+    noc_semaphore_wait_min(finished, go_messages(go));
     store_before_sending<uint32_t>(released, step);
     if (others > 0) {
         send_again<write_reg_cmd_buf>();
@@ -122,24 +143,38 @@ __attribute__((noinline)) void start_step(uint32_t step, uint32_t go) {
 // Block until the cores of the barrier have finished the steps before this one: their outputs have arrived, so this
 // step may read them (what other cores are still busy with has nothing to do with it), and, because a core's last
 // output tile leaves L1 after everything else is done, its L1 is free on every one of them.
-FORCE_INLINE void wait_for_step(uint32_t step) {
+// ARG_NEAR: until this core has, and those have that wrote what it reads.  What others still read in the step before is
+// not what this one writes (starts_near() in conv2d_flat_program_factory.cpp), and they have all finished the step
+// before that one.
+__attribute__((noinline)) void wait_for_other_cores(uint32_t step) {
     if (step == 0) {
         return;
     }
+    const uint32_t near = step_arg(step, ARG_NEAR);
+    if (near != 0) {
+        noc_semaphore_wait_min(semaphore(SEM_OWN_FINISHED), step);
+        noc_semaphore_wait_min(semaphore(SEM_NEAR + step % 2), near / 2);
+    }
 #ifdef COMPILE_FOR_NCRISC
-    if (const uint32_t go = step_arg(step, ARG_GO); go != 0) {
+    if (step_arg(step, ARG_GO) != 0) {
         if (step != started_step) {
             started_step = step;
-            start_step(step, go);
+            if (near != 0) {
+                step_to_start = step;
+            } else {
+                start_step(step, true);
+            }
         }
         return;
     }
 #endif
-    noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_STEP)), step);
+    noc_semaphore_wait_min(semaphore(SEM_STEP), near != 0 ? step - 1 : step);
 }
-
-// A step that the core has no work in.
-__attribute__((noinline)) void sit_out(uint32_t step) { wait_for_step(step); }
+FORCE_INLINE void wait_for_step(uint32_t step) {
+    if (NUM_STEPS > 1) {
+        wait_for_other_cores(step);
+    }
+}
 
 FORCE_INLINE uint64_t self(uint32_t l1_addr) { return get_noc_addr(my_x[noc_index], my_y[noc_index], l1_addr); }
 

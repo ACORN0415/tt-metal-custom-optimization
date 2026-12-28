@@ -2,10 +2,11 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Which steps of a conv2d_flat program run side by side.  Between two steps all cores wait for the slowest one, and
-// then for the DRAM: with few clocks of work per core, as for the small images of a detection head, that takes as long
-// as the work itself, and an image of a few tile rows does not keep all cores busy anyway.  So convs that do not depend
-// on each other share the grid instead, and each share of it goes on to the next conv on its own.
+// Which steps of a conv2d_flat program run side by side.  Between two steps all cores wait for the slowest one, or, if
+// starts_near() in conv2d_flat_program_factory.cpp allows it, for those that write what they read, and then for the
+// DRAM: with few clocks of work per core, as for the small images of a detection head, that takes as long as the work
+// itself, and an image of a few tile rows does not keep all cores busy anyway.  So convs that do not depend on each
+// other share the grid instead, and each share of it goes on to the next conv on its own.
 #include "ttnn/operations/conv/conv2d/device/conv2d_flat_device_operation.hpp"
 
 #include <array>
@@ -28,7 +29,8 @@ namespace {
 // Clocks on silicon from the end of a step until the next one may read its input: the last output tiles have to arrive
 // in DRAM and be acknowledged (400), every core tells the first one (200), and that one all others (200 to 300: half of
 // what a multicast takes there and back; tt_metal/impl/experimental/noc_estimator/latencies/noc_latencies.yaml).
-// Tensors in L1 take less, but what is found with this number is as good for them.
+// Tensors in L1 take less, and so does a step that does not wait for all cores (ARG_NEAR), but what is found with this
+// number is as good for them.
 constexpr uint64_t STEP_CLKS = 800;
 
 // Channels [begin, end) of a tensor.

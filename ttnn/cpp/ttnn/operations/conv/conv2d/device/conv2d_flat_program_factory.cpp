@@ -32,9 +32,10 @@ constexpr uint32_t FLAT_FACE_BYTES = 512;
 // WeightUnits::MOST - 1; the NoC counts 255 reads for a transaction id, and a unit is rounded up to a packet of 8
 // tiles.
 constexpr uint32_t FLAT_WEIGHT_UNITS = 7, FLAT_MOST_READS_PER_UNIT = 248;
-// FlatStepArg, NO_PART and FlatStart in kernels/flat_conv_args.hpp.
-constexpr uint32_t FLAT_COMPUTE_STEP_ARGS = 10, FLAT_READER_STEP_ARGS = 21, FLAT_WRITER_STEP_ARGS = 22;
-constexpr uint32_t FLAT_ARG_PART = 8, FLAT_NO_PART = 255;
+// FlatStepArg, NO_PART, COLUMNS_BEFORE_GAP, GAP and FlatStart in kernels/flat_conv_args.hpp.
+constexpr uint32_t FLAT_COMPUTE_STEP_ARGS = 10, FLAT_READER_STEP_ARGS = 22, FLAT_WRITER_STEP_ARGS = 25;
+constexpr uint32_t FLAT_ARG_PART = 8, FLAT_NO_PART = 255, COLUMNS_BEFORE_GAP = 7, GAP = 2;
+constexpr uint32_t SEM_FINISHED = 2, SEM_PART_FINISHED = 6, SEM_FINISHED_ODD = 8, NUM_FLAT_SEMAPHORES = 12;
 enum class FlatStart : uint32_t { ALL, OWN, ALL_THEN_WEIGHTS };
 constexpr uint32_t FLAT_MOST_TILE_PITCH = 255;  // MOST_PITCH in kernels/flat_conv_planes.hpp
 
@@ -1026,6 +1027,109 @@ uint32_t conv2d_flat_code(const Conv2dFlatParams& params, const Conv2dFlatInputs
     return code_of(configs, params.steps);
 }
 
+namespace {
+// Rows of faces: 16 pixels.
+struct FaceRows {
+    uint32_t begin = 0, end = 0;
+    bool overlaps(const FaceRows& other) const { return std::max(begin, other.begin) < std::min(end, other.end); }
+};
+// Those of the input that a core needs.
+FaceRows input_of(const Conv2dFlatStep& step, const Conv2dFlatLayout::Core& core) {
+    constexpr int64_t F = tt::constants::FACE_HEIGHT;
+    if (core.first == core.end) {
+        return {};
+    }
+    if (step.kernel == 1) {
+        return {core.first, core.end};
+    }
+    const bool upsample = step.kernel == CONV2D_FLAT_UPSAMPLE;
+    const int64_t H = step.input_height, W = step.input_width, stride = step.stride;
+    const int64_t OH = upsample ? H * stride : H / stride, OW = upsample ? W * step.scale_w : W / stride;
+    // The first and the last output pixel.
+    const int64_t p0 = core.first * F, p1 = std::min(core.end * F, OH * OW) - 1;
+    int64_t begin = 0, end = 0;
+    if (upsample) {  // whole rows of the image
+        begin = p0 / OW / stride * W;
+        end = (p1 / OW / stride + 1) * W;
+    } else {
+        begin = (stride * (p0 / OW) - 1) * W + stride * (p0 % OW) - 1;
+        end = (stride * (p1 / OW) + 1) * W + stride * (p1 % OW) + 2;
+    }
+    return {
+        static_cast<uint32_t>(std::max<int64_t>(begin, 0) / F),
+        static_cast<uint32_t>(tt::div_up(std::min(end, H * W), F))};
+}
+
+// Which cores have to have finished a step before others can start the next one: those that write what these read.
+struct NearCores {
+    std::vector<bool> groups;  // channel groups of the step before that write any of it
+    // For every core of such a group, by its place in it, those of every group of the next step: the first one and how
+    // many.
+    std::vector<std::pair<uint32_t, uint32_t>> readers;
+    std::vector<uint32_t> messages;  // to every core of a group of the next step
+};
+// TT_CONV_FLAT_NEAR=0: a step always starts when all cores have finished the one before.
+bool may_start_near() {
+    const char* env = std::getenv("TT_CONV_FLAT_NEAR");
+    return env == nullptr || std::string(env) != "0";
+}
+// None: what the step writes is read or written by the one before it, or there would be more messages than it is worth.
+std::optional<NearCores> starts_near(
+    const Conv2dFlatStep& before,
+    const Conv2dFlatLayout& before_layout,
+    const Conv2dFlatStep& step,
+    const Conv2dFlatLayout& layout,
+    const std::vector<uint32_t>& memory) {
+    constexpr uint32_t MOST_MESSAGES = 24;
+    const auto overlap = [&](uint32_t a, uint32_t a0, uint32_t a1, uint32_t b, uint32_t b0, uint32_t b1) {
+        return memory[a] == memory[b] && a0 < b1 && b0 < a1;
+    };
+    const uint32_t out0 = step.output_channel_offset, out1 = out0 + tt::round_up(step.out_channels, 32);
+    const uint32_t from0 = before.output_channel_offset, from1 = from0 + tt::round_up(before.out_channels, 32);
+    const uint32_t in0 = before.input_channel_offset, res0 = before.residual_channel_offset;
+    if (overlap(step.output, out0, out1, before.output, from0, from1) ||
+        overlap(step.output, out0, out1, before.input, in0, in0 + before.in_channels) ||
+        (before.residual.has_value() &&
+         overlap(step.output, out0, out1, *before.residual, res0, res0 + before.out_channels))) {
+        return std::nullopt;
+    }
+    NearCores near;
+    bool reads_input = false, reads_residual = false;
+    for (uint32_t g = 0; g < before_layout.groups; ++g) {
+        const uint32_t first = from0 + g * before_layout.cols * 32, end = first + before_layout.cols * 32;
+        const uint32_t in = step.input_channel_offset, res = step.residual_channel_offset;
+        const bool input = overlap(before.output, first, end, step.input, in, in + step.in_channels);
+        const bool residual = step.residual.has_value() &&
+                              overlap(before.output, first, end, *step.residual, res, res + step.out_channels);
+        near.groups.push_back(input || residual);
+        reads_input |= input;
+        reads_residual |= residual;
+    }
+    near.messages.resize(layout.group_cores);
+    const uint32_t groups = std::count(near.groups.begin(), near.groups.end(), true);
+    for (uint32_t w = 0; w < before_layout.group_cores; ++w) {
+        const FaceRows written{before_layout.cores[w].first, before_layout.cores[w].end};
+        uint32_t first = 0, end = 0;
+        for (uint32_t c = 0; c < layout.group_cores; ++c) {
+            const auto& core = layout.cores[c];
+            if ((reads_input && written.overlaps(input_of(step, core))) ||
+                (reads_residual && written.overlaps({core.first, core.end}))) {
+                first = end == 0 ? c : first;
+                end = c + 1;
+            }
+        }
+        if ((end - first) * layout.groups > MOST_MESSAGES) {
+            return std::nullopt;
+        }
+        near.readers.emplace_back(first, end - first);
+        for (uint32_t c = first; c < end; ++c) {
+            near.messages[c] += groups;
+        }
+    }
+    return near;
+}
+}  // namespace
+
 ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
     const Conv2dFlatParams& args, const Conv2dFlatInputs& tensor_args, Tensor& /*output*/) {
     constexpr uint32_t TW = tt::constants::TILE_WIDTH;
@@ -1083,9 +1187,8 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
             .page_size = FLAT_TILE_BYTES});
     }
     desc.cbs.push_back(std::move(cbs));
-    // SEM_WEIGHTS, SEM_SENT, SEM_FINISHED, SEM_STEP, SEM_INPUT, SEM_BORDER, SEM_PART_FINISHED and SEM_REQUESTED
-    // (kernels/flat_conv_common.hpp).
-    for (uint32_t id = 0; id < 8; ++id) {
+    // SEM_WEIGHTS and the others of kernels/flat_conv_common.hpp.
+    for (uint32_t id = 0; id < NUM_FLAT_SEMAPHORES; ++id) {
         desc.semaphores.push_back(SemaphoreDescriptor{.id = id, .core_ranges = all_cores, .initial_value = 0});
     }
 
@@ -1300,6 +1403,41 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
         const uint32_t half = c.tile_rows() * tt::constants::FACE_HEIGHT * PIXEL;
         return tiles * REQUEST + 2 * half < half + tiles * SEND + ARRIVE;
     };
+    // The steps that a core may start as soon as those have finished the one before that it depends on; the others may
+    // still be busy with that one (wait_for_step() in kernels/flat_conv_common.hpp).
+    std::vector<std::optional<NearCores>> near(kernel_steps.size());
+    const auto noc_coord = [&](const CoreCoord& core) { return device->worker_core_from_logical_core(core); };
+    const auto has_all_cores = [&](const KernelStep& k) {
+        return k.end - k.begin == 1 && k.start != FlatStart::OWN && cores_of(args.steps[k.begin]) == every_core;
+    };
+    bool any_near = may_start_near() && !args.memory.empty();
+    // The writer goes from core to core by itself.
+    for (uint32_t x = 0; x < grid.x; ++x) {
+        any_near = any_near && noc_coord({x, 0}).x == noc_coord({0, 0}).x + x + (x >= COLUMNS_BEFORE_GAP ? GAP : 0);
+    }
+    for (uint32_t y = 0; y < grid_rows; ++y) {
+        any_near = any_near && noc_coord({0, y}).y == noc_coord({0, 0}).y + y;
+    }
+    // Weights are read during the step before: not if one of the steps writes them.
+    for (const auto& step : args.steps) {
+        for (const auto& other : args.steps) {
+            const auto writes = [&](uint32_t tensor) { return args.memory[other.output] == args.memory[tensor]; };
+            any_near = any_near && (step.kernel == CONV2D_FLAT_UPSAMPLE || !writes(step.weights)) &&
+                       (!step.bias.has_value() || !writes(*step.bias));
+        }
+    }
+    for (size_t k = 1; any_near && k < kernel_steps.size(); ++k) {
+        if (kernel_steps[k].start == FlatStart::ALL && has_all_cores(kernel_steps[k]) &&
+            has_all_cores(kernel_steps[k - 1])) {
+            const size_t s = kernel_steps[k].begin, before = kernel_steps[k - 1].begin;
+            near[k] = starts_near(args.steps[before], layouts[before], args.steps[s], layouts[s], args.memory);
+        }
+    }
+    // The semaphore of the messages to the first core of the barrier before a step.
+    const auto finished_semaphore = [&](size_t k) {
+        const uint32_t of_all = k % 2 == 0 ? SEM_FINISHED : SEM_FINISHED_ODD;
+        return kernel_steps[k].start == FlatStart::OWN ? SEM_PART_FINISHED : of_all;
+    };
     const auto entry = [](const auto& map, const CoreCoord& core) {
         const auto it = map.find(core);
         return it == map.end() ? std::decay_t<decltype(it->second)>{} : it->second;
@@ -1310,8 +1448,10 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
         // FlatStepArg for every step (kernels/flat_conv_args.hpp).
         std::vector<std::variant<uint32_t, Buffer*>> reader_rt, rt;
         std::vector<uint32_t> compute_rt;
-        // That this core has counted before a barrier, of all cores and of a part.
-        std::array<uint32_t, 2> messages{};
+        // That this core has counted before a barrier, by semaphore, and from the cores near it before even and odd
+        // steps (SEM_NEAR).
+        std::array<uint32_t, NUM_FLAT_SEMAPHORES> messages{};
+        std::array<uint32_t, 2> near_messages{};
         // And of senders of weights; and, behind the words of the steps, those that it tells.
         uint32_t told = 0;
         std::vector<uint32_t> next_senders;
@@ -1361,14 +1501,20 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
                     args_of->emplace_back(step.residual_channel_offset / 16);
                 }
             }
+            if (near[k].has_value()) {
+                near_messages[k % 2] += core != nullptr ? near[k]->messages[c.index] : 0;
+            }
+            for (auto* const args_of : {&reader_rt, &rt}) {
+                args_of->emplace_back(near[k].has_value() ? 1 + 2 * near_messages[k % 2] : 0);
+            }
             // The first core of the barrier before the step lets the others go.
             const CoreRange barrier = barrier_of(kernel_steps[k], s);
-            const bool of_part = kernel_steps[k].start == FlatStart::OWN;
             if (k > 0 && coord == barrier.start_coord) {
-                uint32_t& count = messages[of_part ? 1 : 0];
-                count += barrier.size();
+                const uint32_t semaphore = finished_semaphore(k);
+                messages[semaphore] += barrier.size();
                 const auto others = rectangle(reader_noc, barrier);
-                reader_rt.emplace_back(static_cast<uint32_t>(barrier.size() - 1) | uint32_t{of_part} << 8 | count << 9);
+                reader_rt.emplace_back(
+                    static_cast<uint32_t>(barrier.size() - 1) | semaphore << 8 | messages[semaphore] << 12);
                 reader_rt.emplace_back(others[0] | others[1] << 8 | others[2] << 16 | others[3] << 24);
             } else {
                 reader_rt.insert(reader_rt.end(), 2, uint32_t{0});
@@ -1387,7 +1533,7 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
                     const auto first =
                         device->worker_core_from_logical_core(barrier_of(kernel_steps[next], s).start_coord);
                     finished = static_cast<uint32_t>(first.x) | static_cast<uint32_t>(first.y) << 8 |
-                               uint32_t{kernel_steps[next].start == FlatStart::OWN} << 16 | 1u << 24;
+                               finished_semaphore(next) << 16 | 1u << 24;
                 }
             }
             rt.emplace_back(finished);
@@ -1395,12 +1541,27 @@ ProgramDescriptor Conv2dFlatProgramFactory::create_descriptor(
             rt.emplace_back(step.output_channel_offset / TW);
             told += entry(told_by[k], coord);
             const auto to = rectangle(writer_noc, group);
-            rt.emplace_back((l.group_cores - 1) | uint32_t{sends_weights} << 8 | told << 9);
+            const bool gets_weights = core != nullptr && step.kernel != CONV2D_FLAT_UPSAMPLE;
+            rt.emplace_back(gets_weights ? (l.group_cores - 1) | uint32_t{sends_weights} << 8 | told << 9 : 0u);
             rt.emplace_back(to[0] | to[1] << 8 | to[2] << 16 | to[3] << 24);
             rt.emplace_back(weights);
             const auto next = entry(tells[k], coord);
             const uint32_t first_next = kernel_steps.size() * FLAT_WRITER_STEP_ARGS + next_senders.size();
             rt.emplace_back(next.empty() ? 0u : static_cast<uint32_t>(next.size()) | first_next << 8);
+            // ARG_NEAR_CORES and ARG_NEAR_GRID.
+            std::array<uint32_t, 2> readers{};
+            if (k + 1 < kernel_steps.size() && near[k + 1].has_value() && core != nullptr &&
+                near[k + 1]->groups[c.group] && near[k + 1]->readers[c.index].second > 0) {
+                const auto& of = layouts[kernel_steps[k + 1].begin];
+                const auto [first, count] = near[k + 1]->readers[c.index];
+                const auto origin = noc_coord({0, 0});
+                readers = {
+                    first % of.group_grid_cols | first / of.group_grid_cols << 4 | count << 8 | of.groups << 16 |
+                        of.groups_in_row << 24,
+                    of.group_grid_cols | of.group_grid_rows << 8 | static_cast<uint32_t>(origin.x) << 16 |
+                        static_cast<uint32_t>(origin.y) << 24};
+            }
+            rt.insert(rt.end(), readers.begin(), readers.end());
             for (const auto& sender : next) {
                 const auto to_tell = device->worker_core_from_logical_core(sender);
                 next_senders.push_back(static_cast<uint32_t>(to_tell.x) | static_cast<uint32_t>(to_tell.y) << 8);
