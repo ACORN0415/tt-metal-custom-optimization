@@ -89,6 +89,11 @@ struct Accesses {
     }
 };
 
+bool is_conv(const Conv2dFlatStep& step) { return step.kernel != CONV2D_FLAT_UPSAMPLE; }
+uint64_t zero_bytes(const Conv2dFlatStep& step, const Conv2dFlatLayout& layout) {
+    return uint64_t{conv2d_flat_zero_tiles(step, layout)} * tt::constants::TILE_HW * sizeof(uint16_t);
+}
+
 // Looks for the order of the steps, and the cores for each, that take the fewest cycles by conv2d_flat_cycles().
 //
 // The steps run in phases, one after the other.  A phase is one step on the whole grid, or it divides the grid into
@@ -103,6 +108,7 @@ public:
     Scheduler(
         distributed::MeshDevice* device,
         const std::vector<Conv2dFlatStep>& steps,
+        const std::vector<bool>& inputs_in_l1,
         const Conv2dFlatConflicts& conflicts,
         uint64_t l1_size,
         uint64_t l1_free,
@@ -110,6 +116,7 @@ public:
         uint64_t step_clks) :
         device_(device),
         steps_(steps),
+        inputs_in_l1_(inputs_in_l1),
         l1_size_(l1_size),
         l1_free_(l1_free),
         step_clks_(step_clks),
@@ -118,12 +125,13 @@ public:
         choices_(steps.size(), std::vector<std::optional<Choice>>(grid_.x * grid_.y)),
         by_priority_(steps.size()) {
         for (size_t i = 0; i < steps.size(); ++i) {
-            const auto same = std::find_if(steps.begin(), steps.begin() + i, [&](const Conv2dFlatStep& other) {
-                return have_same_layouts(steps[i], other);
-            });
-            same_layouts_.push_back(same - steps.begin());
+            size_t same = 0;
+            while (same < i && (inputs_in_l1[i] != inputs_in_l1[same] || !have_same_layouts(steps[i], steps[same]))) {
+                ++same;
+            }
+            same_layouts_.push_back(same);
             const auto l = conv2d_flat_layout(grid_, steps[i], conv2d_flat_features(steps[i].activation));
-            alone_.push_back(step_clks + (is_conv(steps[i]) ? conv2d_flat_cycles(l).total() : 0));
+            alone_.push_back(step_clks + (is_conv(steps[i]) ? conv2d_flat_cycles(l, inputs_in_l1[i]).total() : 0));
             alone_needs_.push_back(
                 {.kinds = code_.kinds_of(steps[i], l),
                  .steps = 1,
@@ -282,12 +290,6 @@ private:
         return needs.steps <= CONV2D_FLAT_MAX_STEPS && code <= max_code_ &&
                needs.weights_bytes + needs.other_bytes + more_for_several <= l1_free_;
     }
-    static uint64_t zero_bytes(const Conv2dFlatStep& step, const Conv2dFlatLayout& layout) {
-        return uint64_t{conv2d_flat_zero_tiles(step, layout)} * tt::constants::TILE_HW * sizeof(uint16_t);
-    }
-
-    static bool is_conv(const Conv2dFlatStep& step) { return step.kernel != CONV2D_FLAT_UPSAMPLE; }
-
     // On as many cores: they differ in no more than their tensors, and where they are in those.
     static bool have_same_layouts(const Conv2dFlatStep& a, const Conv2dFlatStep& b) {
         const auto shape = [](const Conv2dFlatStep& s) {
@@ -370,9 +372,11 @@ private:
             Conv2dFlatStep step = steps_[i];
             step.grid_cols = cols;
             step.grid_rows = rows;
-            const auto l = is_conv(step) ? conv2d_flat_choose_layout(device_, step, l1_size_, l1_free_) : std::nullopt;
+            const bool in_l1 = inputs_in_l1_[i];
+            const auto l =
+                is_conv(step) ? conv2d_flat_choose_layout(device_, step, in_l1, l1_size_, l1_free_) : std::nullopt;
             if (l.has_value()) {
-                const auto cycles = conv2d_flat_cycles(*l);
+                const auto cycles = conv2d_flat_cycles(*l, in_l1);
                 *c = {
                     .fits = true,
                     .groups = step.groups,
@@ -518,6 +522,7 @@ private:
 
     distributed::MeshDevice* device_;
     const std::vector<Conv2dFlatStep>& steps_;
+    const std::vector<bool>& inputs_in_l1_;
     const uint64_t l1_size_, l1_free_, step_clks_;
     const uint32_t max_code_;
     const CoreCoord grid_;
@@ -564,6 +569,88 @@ Conv2dFlatConflicts conv2d_flat_conflicts(const Conv2dFlatParams& params, const 
     return conflicts;
 }
 
+std::vector<Conv2dFlatStep> conv2d_flat_choose_groups(
+    CoreCoord grid,
+    const std::vector<Conv2dFlatStep>& steps,
+    const std::vector<bool>& in_l1,
+    uint64_t l1_size,
+    uint64_t l1_free) {
+    struct Option {
+        uint32_t groups, chunk_rows;
+        uint64_t clks, weights_clks;
+        uint64_t weights_bytes, other_bytes, zero_bytes;
+        uint64_t total = 0;  // until the step before is over
+        size_t before = 0;   // the option of that one
+    };
+    const auto option = [&](size_t i, const Conv2dFlatLayout& l) {
+        const auto cycles = conv2d_flat_cycles(l, in_l1[steps[i].input]);
+        return Option{
+            .groups = l.groups,
+            .chunk_rows = l.chunk_rows,
+            .clks = cycles.total(),
+            .weights_clks = cycles.weights,
+            .weights_bytes = l.weights_bytes(),
+            .other_bytes = l.l1_bytes - l.weights_bytes(),
+            .zero_bytes = zero_bytes(steps[i], l)};
+    };
+    // In how many programs steps fit, by their L1: the weights of two of them, and the most of everything else.
+    const auto programs = [&](const std::vector<Option>& steps) {
+        uint32_t count = 0;
+        uint64_t weights = 0, other = 0, zeros = 0;
+        for (const auto& o : steps) {
+            weights = std::max(weights, o.weights_bytes);
+            other = std::max(other, o.other_bytes);
+            zeros = std::max(zeros, o.zero_bytes);
+            if (count == 0 || 2 * weights + other + zeros > l1_free) {
+                ++count;
+                weights = o.weights_bytes;
+                other = o.other_bytes;
+                zeros = o.zero_bytes;
+            }
+        }
+        return count;
+    };
+    std::vector<Option> before, after(steps.size());
+    std::vector<std::vector<Option>> options(steps.size());
+    for (size_t i = 0; i < steps.size(); ++i) {
+        const auto l = conv2d_flat_layout(grid, steps[i], conv2d_flat_features(steps[i].activation));
+        options[i].push_back(option(i, l));  // as it is
+        before.push_back(options[i].front());
+        if (is_conv(steps[i])) {
+            for (const auto& other : conv2d_flat_layouts(grid, steps[i], std::min(l1_size * 3 / 4, l1_free))) {
+                if (other.groups != steps[i].groups) {
+                    options[i].push_back(option(i, other));
+                }
+            }
+        }
+        for (auto& o : options[i]) {
+            o.total = i == 0 ? 0 : UINT64_MAX;
+            for (size_t b = 0; i > 0 && b < options[i - 1].size(); ++b) {
+                // How long an upsample takes is not known, but it is long enough.
+                const auto& p = options[i - 1][b];
+                const uint64_t total = p.total + (is_conv(steps[i - 1]) ? std::max(p.clks, o.weights_clks) : 0);
+                if (total < o.total) {
+                    o.total = total;
+                    o.before = b;
+                }
+            }
+        }
+    }
+    const auto& last = options.back();
+    size_t best = std::ranges::min_element(last, {}, [](const Option& o) { return o.total + o.clks; }) - last.begin();
+    auto chosen = steps;
+    for (size_t i = steps.size(); i-- > 0;) {
+        const auto& o = options[i][best];
+        after[i] = o;
+        if (is_conv(steps[i])) {
+            chosen[i].groups = o.groups;
+            chosen[i].chunk_rows = o.chunk_rows;
+        }
+        best = o.before;
+    }
+    return programs(after) <= programs(before) ? chosen : steps;
+}
+
 std::vector<std::pair<uint32_t, Conv2dFlatStep>> conv2d_flat_schedule(
     const Conv2dFlatParams& params,
     const Conv2dFlatInputs& tensors,
@@ -580,7 +667,19 @@ std::vector<std::pair<uint32_t, Conv2dFlatStep>> conv2d_flat_schedule(
     }
     const uint64_t step_clks =
         conv2d_flat_side_by_side() == Conv2dFlatSideBySide::ALWAYS ? Scheduler::FOREVER : STEP_CLKS;
-    return Scheduler(tensors.tensors.front().device(), params.steps, conflicts, l1_size, l1_free, max_code, step_clks)
+    std::vector<bool> inputs_in_l1;
+    for (const auto& step : params.steps) {
+        inputs_in_l1.push_back(tensors.tensors.at(step.input).memory_config().is_l1());
+    }
+    return Scheduler(
+               tensors.tensors.front().device(),
+               params.steps,
+               inputs_in_l1,
+               conflicts,
+               l1_size,
+               l1_free,
+               max_code,
+               step_clks)
         .run();
 }
 

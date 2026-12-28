@@ -179,17 +179,20 @@ Conv2dFlatLayout conv2d_flat_layout(CoreCoord grid, const Conv2dFlatStep& step, 
 // A rough cycle count on silicon, for choosing between layouts: every group reads the whole input, but more groups
 // leave fewer multiplications per core.
 struct Conv2dFlatCycles {
-    uint64_t dram = 0;  // to read the input, all cores together, at the most the DRAM can do
+    // If the input is in DRAM: until the first of it is there, and what it takes of the bandwidth, for all cores.
+    uint64_t dram_wait = 0, dram = 0;
     uint64_t core = 0;  // the busiest core, to read its part of it
     uint64_t multiply = 0;
     // A 1x1 conv multiplies as soon as the first of so many batches of rows is there; the others as a whole input.
     uint32_t batches = 1;
+    // The least that the step before takes, because its cores send the weights of this one.
+    uint64_t weights = 0;
     uint64_t total() const {
-        const uint64_t read = std::max(dram, core), first = read / batches;
+        const uint64_t read = std::max(dram_wait + dram, core), first = read / batches;
         return first + std::max(multiply, read - first);
     }
 };
-Conv2dFlatCycles conv2d_flat_cycles(const Conv2dFlatLayout& layout);
+Conv2dFlatCycles conv2d_flat_cycles(const Conv2dFlatLayout& layout, bool input_in_l1);
 // Estimates the code of programs like conv2d_flat_code(), for many sets of the same steps.
 class Conv2dFlatCode {
 public:
@@ -219,7 +222,24 @@ private:
 // or else all of it, so that they do not depend on what else is allocated; only if the free L1 is even smaller, use
 // shorter chunks, or if that is not enough other groups (more of them: less weights on each core).
 std::optional<Conv2dFlatLayout> conv2d_flat_choose_layout(
-    tt::tt_metal::distributed::MeshDevice* device, Conv2dFlatStep& step, uint64_t l1_size, uint64_t l1_free);
+    tt::tt_metal::distributed::MeshDevice* device,
+    Conv2dFlatStep& step,
+    bool input_in_l1,
+    uint64_t l1_size,
+    uint64_t l1_free);
+// The layouts of a conv with any number of groups that fit in so much L1.
+std::vector<Conv2dFlatLayout> conv2d_flat_layouts(CoreCoord grid, const Conv2dFlatStep& step, uint64_t budget);
+
+// The steps with the groups that take the fewest cycles if they follow each other as they are, on the whole grid.  A
+// step takes as long as its own work, or as it takes to send the weights of the next one, which more groups divide
+// among more senders.  in_l1: which of the tensors are there when they run.  Each step alone fits in l1_free, and all
+// of them do in no more programs than before.
+std::vector<Conv2dFlatStep> conv2d_flat_choose_groups(
+    CoreCoord grid,
+    const std::vector<Conv2dFlatStep>& steps,
+    const std::vector<bool>& in_l1,
+    uint64_t l1_size,
+    uint64_t l1_free);
 
 // TT_CONV_FLAT_SIDE_BY_SIDE=0: never; =always, for tests: with as few barriers of all cores as possible.
 enum class Conv2dFlatSideBySide : uint32_t { NEVER, IF_FASTER, ALWAYS };

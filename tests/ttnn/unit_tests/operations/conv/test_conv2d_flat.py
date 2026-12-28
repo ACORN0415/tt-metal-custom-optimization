@@ -1019,6 +1019,33 @@ def _places(fn):
     return out, [[int(rows) for rows in re.findall(r"\d+", p[p.rindex("{") :])] for p in params]
 
 
+def test_sequence_chooses_other_groups(device, monkeypatch):
+    # A conv with many weights after one with little work: more groups, so that more cores send them.
+    GROUPS = 10
+    torch.manual_seed(0)
+    monkeypatch.setenv("TT_CONV_FLAT_SIDE_BY_SIDE", "0")
+    first, x = Conv(device, 8, 8, 32, 32, kernel=1), _to_device(torch.randn(1, 1, 64, 32), device)
+    more = []
+    for h, w, c, k, stride in [(40, 40, 64, 128, 2), (20, 20, 64, 128, 2), (20, 20, 32, 256, 1)]:
+        second, y = Conv(device, h, w, c, k, stride), _to_device(torch.randn(1, 1, h * w, c), device)
+
+        def convs():
+            return first(x), second(y)
+
+        def sequence():
+            with ttnn.conv2d_sequence():
+                return convs()
+
+        expected = [ttnn.to_torch(t) for t in convs()]  # prepares the weights
+        _, [[_], [(alone,)]] = _flat_steps(convs, GROUPS)
+        out, [[_, (after_first,)]] = _flat_steps(sequence, GROUPS)
+        assert all(torch.equal(ttnn.to_torch(t), e) for t, e in zip(out, expected))
+        assert first.ran_flat() and second.ran_flat()
+        more.append(after_first - alone)
+    grid = device.compute_with_storage_grid_size()
+    assert min(more) >= 0 and (max(more) > 0 or grid.x * grid.y == 1)
+
+
 @pytest.mark.parametrize("memory_config", [DRAM, L1], ids=["dram", "l1"])
 @pytest.mark.parametrize("h, w, c", [(20, 20, 64), (16, 8, 32), (40, 40, 32), (12, 28, 96)])
 def test_sequence_leaves_tensors_on_the_cores_that_write_them(device, monkeypatch, h, w, c, memory_config):

@@ -441,65 +441,80 @@ std::vector<uint32_t> conv2d_flat_switches() {
         split_tile_rows()};
 }
 
-Conv2dFlatCycles conv2d_flat_cycles(const Conv2dFlatLayout& l) {
-    // Peak DRAM bytes per clock of the chip; a tile, half of them through each NoC port of a core; reading one from
-    // DRAM (as measured: tt_metal/impl/experimental/noc_estimator/latencies/noc_latencies.yaml).
-    constexpr uint64_t DRAM_BYTES_PER_CLK = 380, TILE_CLKS = 20, ROUND_TRIP_CLKS = 540, READ_ROWS = 4;
+Conv2dFlatCycles conv2d_flat_cycles(const Conv2dFlatLayout& l, bool input_in_l1) {
+    // What steps of all kinds took in a simulator of the chip with the latencies of
+    // tt_metal/impl/experimental/noc_estimator/latencies/noc_latencies.yaml.  DRAM: what comes from all banks per
+    // clock, once it does.  L1 of other cores: for every tile, while those read, too.
+    constexpr uint64_t DRAM_BYTES_PER_CLK = 350, DRAM_CLKS = 700, TILE_CLKS = 40, ROUND_TRIP_CLKS = 600;
+    // About what is there when a 1x1 conv begins to multiply: the kernels read 4 rows at a time, some of them both.
+    constexpr uint64_t BATCH_ROWS = 8;
+    // The sender reads its input and then the weights, sends them, and only then the output tiles it has by then.
+    constexpr uint64_t SEND_CLKS = 2000, SEND_TILE_CLKS = 37;
     uint64_t rows_read = 0, most_rows_read = 0;
     for (const auto& c : l.cores) {
         const uint32_t tile_rows = l.in_planes ? tt::div_up(c.nv, 2) : c.nv;
         rows_read += tile_rows;
         most_rows_read = std::max<uint64_t>(most_rows_read, tile_rows);
     }
-    // Faces for planes are all requested at once.
-    const uint32_t batches = l.in_planes ? 1 : tt::div_up(most_rows_read, READ_ROWS);
+    const uint64_t weight_tiles = l.weights_bytes() / FLAT_TILE_BYTES;
     return {
-        .dram = rows_read * l.ct * FLAT_TILE_BYTES / DRAM_BYTES_PER_CLK,
-        .core = batches * ROUND_TRIP_CLKS + most_rows_read * l.ct * TILE_CLKS,
+        .dram_wait = input_in_l1 ? 0 : DRAM_CLKS,
+        .dram = input_in_l1 ? 0 : rows_read * l.ct * FLAT_TILE_BYTES / DRAM_BYTES_PER_CLK,
+        .core = ROUND_TRIP_CLKS + most_rows_read * l.ct * TILE_CLKS,
         .multiply = l.multiply_clks,
-        .batches = l.cb_f_tiles == 0 ? std::max(batches, 1u) : 1};
+        .batches = l.cb_f_tiles == 0 ? std::max<uint32_t>(tt::div_up(most_rows_read, BATCH_ROWS), 1) : 1,
+        .weights = weight_tiles == 0 ? 0 : SEND_CLKS + weight_tiles * SEND_TILE_CLKS};
+}
+
+namespace {
+// Of the step with so many groups, in chunks that are short enough.
+std::optional<Conv2dFlatLayout> fitting_layout(
+    CoreCoord grid, Conv2dFlatStep step, const Conv2dFlatFeatures& features, uint32_t groups, uint64_t budget) {
+    step.groups = groups;
+    step.chunk_rows = 0;
+    auto l = conv2d_flat_layout(grid, step, features);
+    while (l.l1_bytes > budget && l.chunk_rows > 1) {
+        step.chunk_rows = tt::div_up(l.chunk_rows, 2);
+        l = conv2d_flat_layout(grid, step, features);
+    }
+    return l.l1_bytes <= budget ? std::optional(l) : std::nullopt;
+}
+}  // namespace
+
+std::vector<Conv2dFlatLayout> conv2d_flat_layouts(CoreCoord grid, const Conv2dFlatStep& step, uint64_t budget) {
+    const auto features = conv2d_flat_features(step.activation);
+    const uint32_t kt = tt::div_up(step.out_channels, tt::constants::TILE_WIDTH);
+    std::vector<Conv2dFlatLayout> layouts;
+    for (uint32_t groups = 1; groups <= kt && groups_fit(grid, groups); ++groups) {
+        if (kt % groups == 0) {
+            if (auto l = fitting_layout(grid, step, features, groups, budget)) {
+                layouts.push_back(std::move(*l));
+            }
+        }
+    }
+    return layouts;
 }
 
 std::optional<Conv2dFlatLayout> conv2d_flat_choose_layout(
-    tt::tt_metal::distributed::MeshDevice* device, Conv2dFlatStep& step, uint64_t l1_size, uint64_t l1_free) {
+    tt::tt_metal::distributed::MeshDevice* device,
+    Conv2dFlatStep& step,
+    bool input_in_l1,
+    uint64_t l1_size,
+    uint64_t l1_free) {
     const CoreCoord grid =
         step.grid_rows != 0 ? CoreCoord(step.grid_cols, step.grid_rows) : device->compute_with_storage_grid_size();
-    const auto features = conv2d_flat_features(step.activation);
-    auto fitting_layout = [&](uint32_t groups, uint64_t budget) {
-        step.groups = groups;
-        step.chunk_rows = 0;
-        auto l = conv2d_flat_layout(grid, step, features);
-        while (l.l1_bytes > budget && l.chunk_rows > 1) {
-            step.chunk_rows = tt::div_up(l.chunk_rows, 2);
-            l = conv2d_flat_layout(grid, step, features);
-        }
-        return l.l1_bytes <= budget ? std::optional(l) : std::nullopt;
-    };
-    const uint32_t kt = tt::div_up(step.out_channels, tt::constants::TILE_WIDTH);
-    auto best_layout = [&](uint64_t budget) {
-        std::optional<Conv2dFlatLayout> best;
-        uint64_t best_cycles = 0;
-        for (uint32_t groups = 1; groups <= kt && groups_fit(grid, groups); ++groups) {
-            if (kt % groups != 0) {
-                continue;
-            }
-            auto l = fitting_layout(groups, budget);
-            if (l.has_value()) {
-                const uint64_t cycles = conv2d_flat_cycles(*l).total();
-                if (!best.has_value() || cycles < best_cycles) {
-                    best = std::move(l);
-                    best_cycles = cycles;
-                }
-            }
-        }
-        return best;
+    auto best_layout = [&](uint64_t budget) -> std::optional<Conv2dFlatLayout> {
+        auto layouts = conv2d_flat_layouts(grid, step, budget);
+        const auto best = std::ranges::min_element(
+            layouts, {}, [&](const Conv2dFlatLayout& l) { return conv2d_flat_cycles(l, input_in_l1).total(); });
+        return best != layouts.end() ? std::optional(std::move(*best)) : std::nullopt;
     };
     auto best = best_layout(l1_size * 3 / 4);
     if (!best.has_value()) {
         best = best_layout(l1_size);
     }
     if (best.has_value() && best->l1_bytes > l1_free) {
-        best = fitting_layout(best->groups, l1_free);
+        best = fitting_layout(grid, step, conv2d_flat_features(step.activation), best->groups, l1_free);
         if (!best.has_value()) {
             best = best_layout(l1_free);  // more groups: less weights on each core
         }
