@@ -102,9 +102,9 @@ std::vector<uint32_t> conv2d_flat_places(const Conv2dFlatParams& params, const C
 // Limits of a program: runtime arguments (up to 23 words per step, and in the writer one for every core of
 // ARG_NEXT_SENDERS; a kernel may have 4096, and they take room in the kernel config buffer, too), and kernels that fit
 // in that buffer: 69 KB, or more on a device opened with a smaller worker_l1_size.  Steps of the same kind (kernel,
-// stride, bias, activation, residual, ...) share their code whatever their sizes are (SharedConfigs); every other kind
-// adds to it.  Both functions are in bytes.  How many it will be is only estimated: if the kernels do not fit after
-// all, ttnn::conv2d leaves steps to the next program.
+// stride, bias, activation, ...) share their code whatever their sizes are, and whether or not the packer adds their
+// output to a residual (SharedConfigs); every other kind adds to it.  Both functions are in bytes.  How many it will be
+// is only estimated: if the kernels do not fit after all, ttnn::conv2d leaves steps to the next program.
 constexpr uint32_t CONV2D_FLAT_MAX_STEPS = 48;
 uint32_t conv2d_flat_max_code(tt::tt_metal::distributed::MeshDevice* device);
 uint32_t conv2d_flat_code(const Conv2dFlatParams& params, const Conv2dFlatInputs& tensors);

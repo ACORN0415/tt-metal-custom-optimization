@@ -164,6 +164,35 @@ struct Writer {
 
     template <typename Cfg>
     __attribute__((noinline)) void end(uint32_t step, FlatTensor dst) {
+        using Output = OutputConfig<Cfg::HOLDS_OUTPUT>;
+        Output::template set<Cfg>(region);
+        end_as<Output>(step, dst);
+    }
+
+private:
+    // What of a step's configuration matters once there is output: variables, so that all kinds of steps share the
+    // code.
+    template <bool HOLDS_ALL>
+    struct OutputConfig {
+        static constexpr bool HOLDS_OUTPUT = HOLDS_ALL;
+        static constexpr bool HALF_ROWS = ANY_HALF_ROWS;
+        static constexpr bool IN_PLANES = true;  // or not, but whole rows are never taken from below
+        static inline uint32_t KC, SUBBLOCK_W, SUBBLOCK_H, CHUNK_ROWS, OUT_PIXELS, CB_START, TILES;
+
+        template <typename Cfg>
+        static FORCE_INLINE void set(const FlatRegion& region) {
+            KC = Cfg::KC;
+            SUBBLOCK_W = Cfg::SUBBLOCK_W;
+            SUBBLOCK_H = Cfg::SUBBLOCK_H;
+            CHUNK_ROWS = Cfg::CHUNK_ROWS;
+            OUT_PIXELS = Cfg::OUT_PIXELS;
+            CB_START = region.at<Cfg, CB_OUT>();
+            TILES = Cfg::template CB_TILES<CB_OUT>;
+        }
+    };
+
+    template <typename Cfg>
+    __attribute__((noinline)) void end_as(uint32_t step, FlatTensor dst) {
         const FlatGeometry g = flat_geometry(step);
         const uint32_t finished = step_arg(step, ARG_FINISHED);
         if (finished != 0 && finished != told) {
@@ -180,7 +209,6 @@ struct Writer {
         }
     }
 
-private:
     // Prepares the messages to the core that waits for this one to finish a step: ARG_FINISHED is its x, its y, whether
     // the barrier is that of a part, and a 1, a byte each.
     __attribute__((noinline)) void tell(uint32_t finished) {
@@ -295,7 +323,7 @@ private:
         const TensorAt out = tensor_at(step, ARG_OUT_ADDR, dst);
         noc_async_write_one_packet_set_state(0, TILE_BYTES);
         const uint32_t first_column = step_arg(step, ARG_OUT_C0) + step_arg(step, ARG_K0);
-        const uint32_t cb_start = region.at<Cfg, CB_OUT>();
+        const uint32_t cb_start = Cfg::CB_START;
         if constexpr (Cfg::HOLDS_OUTPUT) {
             // No tile has to make room for another one.
             volatile tt_reg_ptr uint32_t* const received = get_cb_tiles_received_ptr(CB_OUT);
@@ -321,7 +349,7 @@ private:
             *acked = before + g.nt * KC;
             return;
         }
-        const uint32_t cb_end = cb_start + Cfg::template CB_TILES<CB_OUT> * TILE_BYTES;
+        const uint32_t cb_end = cb_start + Cfg::TILES * TILE_BYTES;
         uint32_t src = cb_start;
         for (uint32_t chunk = 0; chunk < g.nt; chunk += Cfg::CHUNK_ROWS) {
             const uint32_t chunk_end = chunk + Cfg::CHUNK_ROWS < g.nt ? chunk + Cfg::CHUNK_ROWS : g.nt;

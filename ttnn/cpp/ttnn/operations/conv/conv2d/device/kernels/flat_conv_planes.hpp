@@ -109,7 +109,7 @@ FORCE_INLINE void record_weight_tiles(uint32_t w) {
 }
 
 // For blocks of h activation tiles by w weight tiles, instead of llk_unpack_AB_matmul_init.
-inline void init_unpack(const Steps& steps, uint32_t h, uint32_t w) {
+__attribute__((noinline)) void init_unpack(const Steps& steps, uint32_t h, uint32_t w) {
     using namespace ckernel;
     set_dims(steps.y_dim, 1);
     init_counters();
@@ -146,7 +146,7 @@ inline void init_unpack(const Steps& steps, uint32_t h, uint32_t w) {
 }
 // Activation tiles, `pitch` (at most MOST_PITCH) tiles from one of a product to the next: W counts those steps, Z
 // tiles.
-inline void init_unpack_tiles(uint32_t pitch, uint32_t h, uint32_t w) {
+__attribute__((noinline)) void init_unpack_tiles(uint32_t pitch, uint32_t h, uint32_t w) {
     using namespace ckernel;
     set_dims(4, pitch);
     init_counters();

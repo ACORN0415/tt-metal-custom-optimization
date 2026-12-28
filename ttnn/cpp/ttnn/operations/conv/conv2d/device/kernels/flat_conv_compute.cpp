@@ -54,9 +54,8 @@ private:
 #else
     static constexpr bool OWN_ACTIVATION = false;
 #endif
-    // On the math engine, not by the packer.
-    template <typename Cfg>
-    static constexpr bool ADDS_RESIDUAL = Cfg::HAS_RESIDUAL && !Cfg::RESIDUAL_IN_OUTPUT;
+    // At the end of a step, or of a chunk: no copy for every kind of step.
+    static __attribute__((noinline)) void pop_tiles(uint32_t cb, uint32_t tiles) { cb_pop_front(cb, tiles); }
 
     // For what a step's first product needs, or its first subblock.
     template <typename Cfg>
@@ -65,7 +64,7 @@ private:
         if constexpr (Cfg::HAS_BIAS) {
             cb_wait_front(CB_BIAS, Cfg::KC);
         }
-        if constexpr (ADDS_RESIDUAL<Cfg>) {
+        if constexpr (Cfg::MATH_ADDS_RESIDUAL) {
             cb_wait_front(CB_RESIDUAL, Cfg::template CB_TILES<CB_RESIDUAL>);
         }
         if constexpr (Cfg::IN_PLANES && Cfg::STRIDE == 1) {
@@ -132,11 +131,11 @@ private:
             auto now = subblock_at<Cfg>(g, chunk + subblocks.row, 0, subblocks.rows);
             pack_run = 0;
             if constexpr (Cfg::HAS_ACTIVATION) {
-                init_activation<ADDS_RESIDUAL<Cfg>>();
+                init_activation<Cfg::MATH_ADDS_RESIDUAL>();
             }
             prepare_products<Cfg>(now);
             set_up_products<Cfg>(planes, now, true);
-            if constexpr (Cfg::RESIDUAL_IN_OUTPUT) {
+            if (Cfg::RESIDUAL_IN_OUTPUT && Cfg::HAS_RESIDUAL) {
                 pack_reconfig_l1_acc(1);
             }
             tile_regs_acquire();
@@ -174,29 +173,29 @@ private:
                 now = next;
             }
             if constexpr (!Cfg::IN_PLANES) {
-                cb_pop_front(ACT, rows * ACT_W);
+                pop_tiles(ACT, rows * ACT_W);
             }
-            if constexpr (Cfg::RESIDUAL_IN_OUTPUT) {
+            if (Cfg::RESIDUAL_IN_OUTPUT && Cfg::HAS_RESIDUAL) {
                 pack_reconfig_l1_acc(0);
                 cb_pop_front(CB_RESIDUAL, 1);
             }
         }
 
-        cb_pop_front(CB_WEIGHTS, Cfg::WEIGHT_ROWS * KC);
+        pop_tiles(CB_WEIGHTS, Cfg::WEIGHT_ROWS * KC);
         if constexpr (Cfg::HAS_BIAS) {
-            cb_pop_front(CB_BIAS, KC);
+            pop_tiles(CB_BIAS, KC);
         }
-        if constexpr (ADDS_RESIDUAL<Cfg>) {
-            cb_pop_front(CB_RESIDUAL, Cfg::template CB_TILES<CB_RESIDUAL>);
+        if constexpr (Cfg::MATH_ADDS_RESIDUAL) {
+            pop_tiles(CB_RESIDUAL, Cfg::template CB_TILES<CB_RESIDUAL>);
         }
         if constexpr (Cfg::IN_PLANES || UNPACKS_TILES<Cfg>) {
             UNPACK((flat_planes::end_products()));
         }
         if constexpr (Cfg::IN_PLANES && Cfg::STRIDE == 1) {
-            cb_pop_front(CB_READY_READER, 1);
-            cb_pop_front(CB_READY_WRITER, 1);
+            pop_tiles(CB_READY_READER, 1);
+            pop_tiles(CB_READY_WRITER, 1);
         } else if constexpr (Cfg::IN_PLANES) {
-            cb_pop_front(CB_ACT, Split<Cfg>::STREAM_TILES);
+            pop_tiles(CB_ACT, Split<Cfg>::STREAM_TILES);
         }
     }
     // One activation tile row: 3 window rows of 3 blocks of Ct tiles (stride 1), or of 2 blocks of 2 * Ct (stride 2:
@@ -589,11 +588,11 @@ private:
             .from_lower_half = from_lower_half,
             .half_column = Cfg::ODD_HALVES && static_cast<int32_t>(2 * (column + Cfg::SUBBLOCK_W)) > out_halves,
             .has_activation = Cfg::HAS_ACTIVATION,
-            .adds_residual = ADDS_RESIDUAL<Cfg>};
+            .adds_residual = Cfg::MATH_ADDS_RESIDUAL};
     }
     // Whether nothing between the products of two subblocks undoes set_up_products().
     template <typename Cfg>
-    static constexpr bool KEEPS_SET_UP = !ADDS_RESIDUAL<Cfg> && (!Cfg::HAS_ACTIVATION || OWN_ACTIVATION);
+    static constexpr bool KEEPS_SET_UP = !Cfg::MATH_ADDS_RESIDUAL && (!Cfg::HAS_ACTIVATION || OWN_ACTIVATION);
 #ifdef TRISC_MATH
     // The math thread's MOP is for the products that there are more of.
     template <typename Cfg>
@@ -620,7 +619,6 @@ private:
 #ifdef TRISC_MATH
         // The tilizers use the replay buffer too, and activations of the LLK, or the compiler for them, all of it.
         if (all) {
-            flat_math::record();
             recorded_upper_half = false;
             flat_math::init<Cfg::IN_PLANES>(h, s.w);
             flat_math::Product::release_mop(mop_owner);
@@ -653,7 +651,7 @@ private:
     // first subblock has been multiplied: early enough before the last product of it.
     template <typename Cfg>
     static FORCE_INLINE void wait_for_residual() {
-        if constexpr (Cfg::RESIDUAL_IN_OUTPUT) {
+        if (Cfg::RESIDUAL_IN_OUTPUT && Cfg::HAS_RESIDUAL) {
             cb_wait_front(CB_RESIDUAL, 1);
         }
     }
@@ -690,7 +688,7 @@ private:
         if constexpr (Cfg::HAS_BIAS) {
             UNPACK((flat_planes::unpack_bias(
                 get_local_cb_interface(CB_BIAS).fifo_rd_ptr + s.column * (TILE_BYTES / 16), s.h, Cfg::SUBBLOCK_W)));
-            MATH((flat_math::add_bias<Cfg::IN_PLANES>(s.block())));
+            MATH((flat_math::add_bias(s.block(), Cfg::IN_PLANES)));
         }
         if constexpr (KEEPS_SET_UP<Cfg>) {
             MATH((flat_math::commit(next_dst_half)));

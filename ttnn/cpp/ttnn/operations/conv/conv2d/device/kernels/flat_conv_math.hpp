@@ -53,7 +53,7 @@ inline void record() {
 // same address modes: RIGHT_FACE takes DST from the end of a whole tile's face back to the top, here 32 rows too far.
 constexpr uint32_t UPPER = 0, UPPER_ALL = 7, UPPER_HALF_OF_INPUT = 3;
 constexpr uint32_t UPPER_HALF_OF_OUTPUT = UPPER + UPPER_ALL, UPPER_HALF = 3, UPPER_QUARTER = 1;
-inline void record_upper_half() {
+__attribute__((noinline)) void record_upper_half() {
     load_replay_buf(UPPER, UPPER_ALL + UPPER_HALF, [] {
         const auto channels = [] {
             TTI_MVMUL(p_setrwc::CLR_NONE, 0, NEXT_ROWS, 0);
@@ -73,7 +73,7 @@ inline void record_upper_half() {
 // The tiles of a block with more rows than columns are done column by column.
 FORCE_INLINE bool jumps_to_next_column(uint32_t h, uint32_t w) { return h > w && w > 1; }
 // All of init() that depends on the size of a subblock.
-FORCE_INLINE void set_size(uint32_t h, uint32_t w) {
+__attribute__((noinline)) void set_size(uint32_t h, uint32_t w) {
     constexpr auto to_tile = [](int16_t tiles) {  // so many tiles on; 0: the first one
         constexpr addr_mod_t::addr_mod_src_t CLEAR{.incr = 0, .clr = 1, .cr = 1};
         return addr_mod_t{
@@ -96,10 +96,11 @@ FORCE_INLINE void set_size(uint32_t h, uint32_t w) {
     }
 }
 
-// Whenever something else has used the address modes, for blocks of h x w tiles.  PLANES: the lower faces of SrcB come
-// right behind the upper ones (flat_conv_planes.hpp), B0 B2 B1 B3.
+// Whenever something else has used the replay buffer or the address modes, for blocks of h x w tiles.  PLANES: the
+// lower faces of SrcB come right behind the upper ones (flat_conv_planes.hpp), B0 B2 B1 B3.
 template <bool PLANES>
-inline void init(uint32_t h, uint32_t w) {
+__attribute__((noinline)) void init(uint32_t h, uint32_t w) {
+    record();
     using Src = addr_mod_t::addr_mod_src_t;
     constexpr Src CLEAR{.incr = 0, .clr = 1, .cr = 1};
     addr_mod_t{.srcb = {.incr = 8}, .dest = {.incr = 8}}.set(NEXT_ROWS);
@@ -248,7 +249,10 @@ class Product {
         }
         length = end - words;
     }
-    __attribute__((noinline)) void program_mop() const {
+    __attribute__((noinline)) void program_mop(Product*& owner) {
+        release_mop(owner);
+        in_mop = true;
+        owner = this;
         ckernel_template mop(tiles, PHASES, words[0], words[1]);
         mop.set_last_inner_loop_instr(words[2]);
         mop.set_last_outer_loop_instr(words[3]);
@@ -268,10 +272,7 @@ public:
     // Before products are run.  owner: whose the MOP is.
     FORCE_INLINE void set_up(Product*& owner) {
         if (tiles != 0 && !in_mop) {
-            release_mop(owner);
-            program_mop();
-            in_mop = true;
-            owner = this;
+            program_mop(owner);
         }
     }
     // Whenever something else has used the MOP.
@@ -347,14 +348,22 @@ FORCE_INLINE void move_face() {
     TTI_MOVD2B(0, p_movd2b::SRC_ZERO_OFFSET + TO + 8, STAY, p_movd2b::MOV_4_ROWS, ROW + 8);
     TTI_MOVD2B(0, p_movd2b::SRC_ZERO_OFFSET + TO + 12, STAY, p_movd2b::MOV_4_ROWS, ROW + 12);
 }
+// Four rows of DST to rows `to`.. of SrcB.
+constexpr uint32_t move_rows(uint32_t row, uint32_t to) {
+    return TT_OP_MOVD2B(0, p_movd2b::SRC_ZERO_OFFSET + to, STAY, p_movd2b::MOV_4_ROWS, row);
+}
 constexpr uint32_t add_rows(uint32_t then) {
     return TT_OP_ELWADD(p_setrwc::CLR_NONE, 0, p_elwise::SRCB_NO_BCAST, then, 0);
 }
-template <bool PLANES>
-FORCE_INLINE void add_bias_tile(bool whole, uint32_t then) {
-    constexpr auto add_half = [](uint32_t last) __attribute__((always_inline)) {
+// move_lower_face: the first instruction that moves the lower face of DST to where LOWER_FACE goes in SrcB.
+FORCE_INLINE void add_bias_tile(bool whole, uint32_t then, uint32_t move_lower_face) {
+    const auto add_half = [move_lower_face](uint32_t last) __attribute__((always_inline)) {
+        constexpr uint32_t NEXT = move_rows(4, 4) - move_rows(0, 0);
         move_face<0, 0>();
-        move_face<32, PLANES ? 16 : 32>();  // where LOWER_FACE goes
+        issue(move_lower_face);
+        issue(move_lower_face + NEXT);
+        issue(move_lower_face + 2 * NEXT);
+        issue(move_lower_face + 3 * NEXT);
         TTI_ELWADD(p_setrwc::CLR_NONE, 0, p_elwise::SRCB_NO_BCAST, NEXT_ROWS, 0);
         TTI_ELWADD(p_setrwc::CLR_NONE, 0, p_elwise::SRCB_NO_BCAST, LOWER_FACE, 0);
         TTI_ELWADD(p_setrwc::CLR_NONE, 0, p_elwise::SRCB_NO_BCAST, NEXT_ROWS, 0);
@@ -378,16 +387,16 @@ FORCE_INLINE void add_bias_upper_half(bool whole, uint32_t then) {
     TTI_ELWADD(p_setrwc::CLR_NONE, 0, p_elwise::SRCB_NO_BCAST, NEXT_ROWS, 0);
     issue(add_rows(NEXT_TILE) + then);
 }
-template <bool PLANES>
-__attribute__((noinline, noclone)) void add_bias(const Block& block) {
+__attribute__((noinline, noclone)) void add_bias(const Block& block, bool planes) {
     TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::MATH | p_stall::SRCB_VLD);  // MOVD2B does not wait for the bank
+    const uint32_t move_lower_face = planes ? move_rows(32, 16) : move_rows(32, 32);
     const uint32_t first_tile = for_each_tile<RELEASE_A, RELEASE_A, 0, RELEASE_A, RELEASE_B>(
         block.h, block.w, [&](uint32_t r, bool last_column, uint32_t then) __attribute__((always_inline)) {
             const bool whole = !(last_column && block.half_of_last_column);
             if ((block.half_rows >> r & 1) != 0) {
                 add_bias_upper_half(whole, then);
             } else {
-                add_bias_tile<PLANES>(whole, then);
+                add_bias_tile(whole, then, move_lower_face);
             }
         });
     if (first_tile != 0) {

@@ -154,23 +154,23 @@ private:
         // All that can be done before the step may start.
         InputRows in = input_rows(step, input, 0);
         begin_read_tiles();
-        constexpr bool INPUT_FIRST = !Cfg::HAS_RESIDUAL && !(Cfg::KERNEL == 3 && Cfg::STRIDE == 1);
-        if (!INPUT_FIRST || rows == 0) {
+        const bool input_first = !(Cfg::KERNEL == 3 && Cfg::STRIDE == 1) && !Cfg::HAS_RESIDUAL;
+        if (!input_first || rows == 0) {
             wait_for_step(step);
         }
         const auto wait = [&](uint32_t r) __attribute__((always_inline)) {
-            if (INPUT_FIRST && r == 0) {
+            if (input_first && r == 0) {
                 wait_for_step(step);
             }
         };
-        if constexpr (Cfg::RESIDUAL_IN_OUTPUT && !Cfg::HOLDS_OUTPUT) {
+        if constexpr (RESIDUAL_CHUNKS<Cfg>) {
             output_written = *get_cb_tiles_acked_ptr(CB_OUT);
         }
         if (has_border) {
             clear_border<Cfg>(span, region.at<Cfg, CB_F>());  // the barriers below cover it
             begin_read_tiles();
         }
-        if constexpr (Cfg::KERNEL == 1 && Cfg::HAS_RESIDUAL) {
+        if (Cfg::KERNEL == 1 && Cfg::HAS_RESIDUAL) {
             // First: the compute kernel wants it before it frees any activation.
             read_residual<Cfg>(step, residual, g, 0);
             begin_read_tiles();
@@ -220,7 +220,7 @@ private:
                 }
                 if constexpr (Cfg::KERNEL == 1 && RESIDUAL_CHUNKS<Cfg>) {
                     // CB_SRC holds a chunk.  All of the last one has to leave first.
-                    if (r > 0 && cb_row == 0 && batch > 0) {
+                    if (Cfg::HAS_RESIDUAL && r > 0 && cb_row == 0 && batch > 0) {
                         if (arrived == r) {
                             request_weights();
                             set_id(0);
@@ -271,7 +271,7 @@ private:
             push_tiles(CB_READY_READER, 1);
         }
         if constexpr (Cfg::KERNEL == 3) {
-            if constexpr (Cfg::HAS_RESIDUAL) {
+            if (Cfg::HAS_RESIDUAL) {
                 read_residual<Cfg>(step, residual, g, 0);
             }
             const uint32_t f = region.at<Cfg, CB_F>();
@@ -281,7 +281,9 @@ private:
                 make_images_stride2<Cfg, 0>(g, f, f + Cfg::F_BYTES, f + Cfg::F_BYTES + Cfg::IMG_BYTES);
             }
             push_tiles(CB_READY_READER, 1);
-            read_other_residual_chunks<Cfg>(step, residual, g);
+            if (Cfg::HAS_RESIDUAL) {
+                read_other_residual_chunks<Cfg>(step, residual, g);
+            }
         }
     }
 
@@ -312,7 +314,7 @@ private:
             write_matrix(region.at<Cfg, CB_ACT>() + S::MATRIX);
         }
         push_tiles(CB_READY_READER, 1);
-        if constexpr (Cfg::HAS_RESIDUAL) {
+        if (Cfg::HAS_RESIDUAL) {
             if constexpr (RESIDUAL_CHUNKS<Cfg>) {
                 output_written = *get_cb_tiles_acked_ptr(CB_OUT);  // the first output waits for this chunk
             }

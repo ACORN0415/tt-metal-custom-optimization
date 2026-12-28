@@ -611,10 +611,13 @@ uint32_t reader_rows(
 
 // The words of a step's configuration: Config in kernels/flat_conv_args.hpp.
 constexpr uint32_t FLAT_BYTES_UNIT = 64;  // of the numbers of bytes among them
-constexpr size_t KERNEL_WORD = 0, STRIDE_WORD = 1, CHANNEL_WINDOW_WORD = 7, SUBBLOCK_W_WORD = 11, SUBBLOCK_H_WORD = 12,
-                 FLAGS_WORD = 14, SCALE_W_WORD = 15, RESIDUAL_WORD = 16, FIRST_CB_WORD = 17;
+constexpr size_t KERNEL_WORD = 0, STRIDE_WORD = 1, CT_WORD = 2, F_BYTES_WORD = 5, PLANE_BYTES_WORD = 6,
+                 CHANNEL_WINDOW_WORD = 7, KT_WORD = 9, SUBBLOCK_W_WORD = 11, SUBBLOCK_H_WORD = 12, FLAGS_WORD = 14,
+                 SCALE_W_WORD = 15, RESIDUAL_WORD = 16, FIRST_CB_WORD = 17,
+                 CB_STARTS_WORD = FIRST_CB_WORD + NUM_FLAT_CBS;  // of CB_F, CB_ACT, CB_RESIDUAL, CB_OUT
 constexpr uint32_t FLAG_BIAS = 1, FLAG_ACTIVATION = 2, FLAG_HOLDS_INPUT = 4, FLAG_HOLDS_OUTPUT = 8, FLAG_IN_PLANES = 16,
                    FLAG_HALF_ROWS = 32, FLAG_ODD_HALVES = 64, FLAG_WIDE = 128;
+constexpr uint32_t NO_RESIDUAL = 0, RESIDUAL_BY_MATH = 1, RESIDUAL_IN_OUTPUT = 2;
 std::vector<uint32_t> config_of(const Conv2dFlatStep& step, const Conv2dFlatLayout& l) {
     constexpr uint32_t TW = tt::constants::TILE_WIDTH;
     const uint32_t first_half = step.input_channel_offset % TW;
@@ -648,9 +651,9 @@ std::vector<uint32_t> config_of(const Conv2dFlatStep& step, const Conv2dFlatLayo
             (l.in_planes ? FLAG_IN_PLANES : 0u) | (half_rows ? FLAG_HALF_ROWS : 0u) |
             (out_halves % 2 != 0 ? FLAG_ODD_HALVES : 0u) | (!l.in_planes && act_width > 255 ? FLAG_WIDE : 0u),
         step.scale_w,
-        !step.residual.has_value() ? 0u
-        : l.residual_in_output     ? 2u
-                                   : 1u,
+        !step.residual.has_value() ? NO_RESIDUAL
+        : l.residual_in_output     ? RESIDUAL_IN_OUTPUT
+                                   : RESIDUAL_BY_MATH,
         l.cb_src_tiles,
         l.cb_f_tiles,
         l.cb_ready_tiles,
@@ -744,8 +747,32 @@ void SharedConfigs::drop_unused(std::vector<uint32_t>& config, FlatRisc risc) {
         case FlatRisc::MATH:
             drop(FLAG_HOLDS_INPUT | FLAG_WIDE, {});
             std::fill(config.begin() + FIRST_CB_WORD, config.end(), 0);
+            if (config[RESIDUAL_WORD] == RESIDUAL_IN_OUTPUT) {
+                config[RESIDUAL_WORD] = NO_RESIDUAL;
+            }
             break;
-        case FlatRisc::PACK: drop(FLAG_BIAS | FLAG_HOLDS_INPUT | FLAG_WIDE, {2, 3, 5, 6}); break;
+        case FlatRisc::PACK: {
+            drop(FLAG_BIAS | FLAG_HOLDS_INPUT | FLAG_WIDE, {2, 3, 5, 6, 7});
+            config[CB_STARTS_WORD + 2] = 0;
+            const bool from_planes = config[KERNEL_WORD] == 3 && (config[FLAGS_WORD] & FLAG_IN_PLANES) != 0;
+            if (config[KERNEL_WORD] == 1 || (from_planes && config[STRIDE_WORD] == 1)) {
+                // The thread only packs the output, so all of these are the same to it: planes.
+                config[KERNEL_WORD] = 3;
+                config[FLAGS_WORD] |= FLAG_IN_PLANES;
+                for (const size_t word :
+                     {CT_WORD,
+                      F_BYTES_WORD,
+                      PLANE_BYTES_WORD,
+                      CHANNEL_WINDOW_WORD,
+                      KT_WORD,
+                      CB_STARTS_WORD,
+                      CB_STARTS_WORD + 1}) {
+                    config[word] = 0;
+                }
+                drop(0, {0, 1, 4});
+            }
+            break;
+        }
     }
 }
 
@@ -754,13 +781,13 @@ bool SharedConfigs::same_kind(const std::vector<uint32_t>& a, const std::vector<
         return true;
     }
     // Words that decide what code there is.
-    for (const size_t word : {KERNEL_WORD, STRIDE_WORD, CHANNEL_WINDOW_WORD, SCALE_W_WORD, RESIDUAL_WORD}) {
+    for (const size_t word : {KERNEL_WORD, STRIDE_WORD, CHANNEL_WINDOW_WORD, SCALE_W_WORD}) {
         if (a[word] != b[word]) {
             return false;
         }
     }
-    // Products are unpacked by other code if no subblock has more than one row.
-    if (risc == FlatRisc::UNPACK && (a[SUBBLOCK_H_WORD] == 1) != (b[SUBBLOCK_H_WORD] == 1)) {
+    // The code for a residual in the output does for a step without any, too.
+    if ((a[RESIDUAL_WORD] == RESIDUAL_BY_MATH) != (b[RESIDUAL_WORD] == RESIDUAL_BY_MATH)) {
         return false;
     }
     // The LLK's tilizer and untilizer are compiled for the width of a block.
@@ -777,15 +804,17 @@ bool SharedConfigs::same_kind(const std::vector<uint32_t>& a, const std::vector<
 }  // namespace
 
 namespace {
-// Bytes in the kernel config buffer of a program of several steps, about: fitted to 50 programs of 2 to 39 steps that
-// YOLOv8n makes with buffers of 70 to 200 KB; two thirds are less than 3 KB larger or smaller, all of them 8 KB.
+// Bytes in the kernel config buffer of a program of several steps, about.  Of the 50 programs of 4 to 39 steps that
+// YOLOv8n makes with buffers of 60 to 200 KB, most take 2 to 9 KB less, and none that this lets into the buffer more:
+// one that turns out too large costs more than room to spare (launch_flat_steps).
 uint32_t code_of_steps(uint32_t steps, bool side_by_side) { return 17000 + 870 * steps + (side_by_side ? 6600 : 0); }
-// Of a kind of step.  The other threads have as many kinds as the data-movement kernels, or a few more.
+// Of a kind of step, with its share of the other threads' code: the math thread has about as many kinds as the
+// data-movement kernels, the pack thread mostly fewer (drop_unused).
 constexpr std::array CODE_RISCS = {FlatRisc::UNPACK, FlatRisc::DATA_MOVEMENT};
 uint32_t code_of_kind(const std::vector<uint32_t>& config, FlatRisc risc) {
     const uint32_t kernel = config[KERNEL_WORD];
     if (risc == FlatRisc::UNPACK) {
-        return kernel == 1 ? 2100 : kernel != 3 ? 6300 : config[SUBBLOCK_H_WORD] == 1 ? 3900 : 7500;
+        return kernel == 1 ? 2100 : kernel == 3 ? 7500 : 6300;
     }
     return kernel == 1 ? 1600 : kernel == 3 ? 2900 : 0;
 }
@@ -966,8 +995,8 @@ uint32_t conv2d_flat_max_code(tt::tt_metal::distributed::MeshDevice* device) {
         device->allocator()->get_base_allocator_addr(HalMemType::L1) +
         tt::tt_metal::experimental::get_device_properties(*device).max_worker_node_local_mem_unreserved_size() -
         device->l1_size_per_core();
-    // If a program turns out too large, a smaller one takes its place (launch_flat_steps), but one that could have held
-    // more is not noticed: so code_of() is no upper bound.
+    // code_of() is an estimate, rather too high than too low, but no upper bound: if a program turns out too large
+    // after all, a smaller one takes its place (launch_flat_steps).
     return buffer;
 }
 

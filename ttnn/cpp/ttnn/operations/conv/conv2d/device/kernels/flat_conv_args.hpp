@@ -94,7 +94,8 @@ struct Config {
         }
     }
 
-    static constexpr uint32_t KERNEL = arg<0>;  // 1 or 3; FLAT_UPSAMPLE: no conv, but a nearest upsample
+    // 1 or 3; FLAT_UPSAMPLE: no conv, but a nearest upsample.  The pack thread is told 3 for 1x1 convs, too.
+    static constexpr uint32_t KERNEL = arg<0>;
     static constexpr uint32_t STRIDE = arg<1>;  // FLAT_UPSAMPLE: rows written per row read
     static constexpr auto Ct = number<2>();     // activation stick width in tiles
     static constexpr auto H = number<3>();
@@ -129,9 +130,12 @@ struct Config {
     // The activation matrix is so wide that the unpacker's counters do not reach its next row (flat_conv_planes.hpp).
     static constexpr bool WIDE = (arg<14> & 128) != 0;
     static constexpr uint32_t SCALE_W = arg<15>;  // FLAT_UPSAMPLE: pixels written per pixel read
-    static constexpr bool HAS_RESIDUAL = arg<16> != 0;
-    // The reader puts it into CB_OUT, where the packer adds the output to it.  CB_RESIDUAL carries a token per chunk.
-    static constexpr bool RESIDUAL_IN_OUTPUT = arg<16> == 2;
+    // A residual that the math thread adds, from CB_RESIDUAL.
+    static constexpr bool MATH_ADDS_RESIDUAL = arg<16> == 1;
+    // One that the reader puts into CB_OUT, where the packer adds the output to it.  CB_RESIDUAL carries a token per
+    // chunk.  Parts with one and parts without any share their code: only some of those with this may have it.
+    static constexpr bool RESIDUAL_IN_OUTPUT = arg<16> == 2 || (IN_TABLE >> 16 & 1) != 0;
+    static constexpr Derived HAS_RESIDUAL{[]() constexpr { return number<16>() != 0; }};
     template <uint32_t CB>
     static constexpr auto CB_TILES = number<17 + CB>();
     // Place of a circular buffer, in tiles from the end of the weight areas, where weights and bias are.  CB_SRC comes
@@ -345,7 +349,7 @@ inline void set_up_circular_buffers(uint32_t region, uint32_t step) {
     if constexpr (Cfg::HAS_BIAS) {
         set(CB_BIAS, weights + Cfg::template CB_TILES<CB_WEIGHTS> * TILE, Cfg::template CB_TILES<CB_BIAS>);
     }
-    if constexpr (Cfg::HAS_RESIDUAL) {
+    if constexpr (Cfg::MATH_ADDS_RESIDUAL || Cfg::RESIDUAL_IN_OUTPUT) {
         set(CB_RESIDUAL, others + Cfg::template cb_start<CB_RESIDUAL>() * TILE, Cfg::template CB_TILES<CB_RESIDUAL>);
     }
 #else
@@ -395,6 +399,10 @@ constexpr uint32_t TENSORS_IN = []<size_t... P>(std::index_sequence<P...>) {
         return t.width() == 0 ? 0 : t.place() != 0 ? IN_PLACE : t.in_l1() ? IN_L1 : IN_DRAM;  // 0: no residual
     };
     return ((in(Part<P>::SRC) | in(Part<P>::RESIDUAL) | in(Part<P>::DST)) | ...);
+}(std::make_index_sequence<NUM_PARTS>{});
+// Whether any of them has Config::HALF_ROWS: code for those does for the others, too.
+constexpr bool ANY_HALF_ROWS = []<size_t... P>(std::index_sequence<P...>) {
+    return (Part<P>::Cfg::HALF_ROWS || ...);
 }(std::make_index_sequence<NUM_PARTS>{});
 // The number of parts of the steps before STEP.
 template <uint32_t STEP>
